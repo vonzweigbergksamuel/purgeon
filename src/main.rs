@@ -877,7 +877,7 @@ mod lister {
         };
         let m = fs::symlink_metadata(&p)?;
         if !m.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::Other, "not a directory"));
+            return Err(io::Error::other("not a directory"));
         }
         Ok(fs::File::open(p)?.into())
     }
