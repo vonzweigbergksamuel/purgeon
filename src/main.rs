@@ -9,7 +9,7 @@
 //!
 //! No dependencies beyond `std` (+ a few libc symbols declared by hand).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -472,9 +472,9 @@ fn parse_size(s: &str) -> Option<u64> {
     Some((n * mul as f64) as u64)
 }
 
-fn parse_args() -> Opts {
-    let interactive = is_tty(0) && is_tty(1);
-    let mut o = Opts {
+/// Defaults before any argument is read.
+fn base_opts(interactive: bool) -> Opts {
+    Opts {
         root: PathBuf::from("."),
         targets: profile_targets("node").unwrap(),
         excludes: Vec::new(),
@@ -502,7 +502,12 @@ fn parse_args() -> Opts {
         paths: Vec::new(),
         wait: false,
         no_index: false,
-    };
+    }
+}
+
+fn parse_args() -> Opts {
+    let interactive = is_tty(0) && is_tty(1);
+    let mut o = base_opts(interactive);
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
         Some("scan" | "list" | "ls") => {
@@ -1002,8 +1007,14 @@ fn unlink_at(fd: &OwnedFd, name: &CString, flags: c_int) -> io::Result<()> {
 }
 
 enum Event {
+    /// A folder was found: id, path, size-cache signature. Its size follows.
     Found(usize, PathBuf, u64),
+    /// Size of a found folder (from the walker; `start_scan` turns it into `Known`).
     Sized(usize, u64),
+    /// Everything about a found folder: id, path, signature, bytes, project mtime.
+    Known(usize, PathBuf, u64, u64, Option<u64>),
+    /// How this scan was done: "incremental" (change journal), "full" or "off".
+    Index(&'static str),
     ScanDone(Duration),
     Key(Vec<u8>),
     Deleted(usize, Result<(), String>),
@@ -1017,6 +1028,8 @@ struct Shared {
     next_id: AtomicUsize,
     tx: Sender<Event>,
     opts: Arc<Opts>,
+    /// Folders already reported by an incremental scan: the walker skips them.
+    known: HashSet<PathBuf>,
 }
 
 impl Shared {
@@ -1091,11 +1104,7 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
     drop(loc);
     let mut subdirs: Vec<Vec<u8>> = Vec::new();
     let mut hits: Vec<(Vec<u8>, usize)> = Vec::new();
-    let enterable = |name: &[u8]| {
-        !(o.exclude_hidden && name.first() == Some(&b'.'))
-            && !o.ignored.iter().any(|e| e == name)
-            && (o.include_sensitive || !sensitive_dir(o, dir, name))
-    };
+    let enterable = |name: &[u8]| enterable(o, dir, name);
     let _ = lister::list_fd(&fd, buf, false, |name, is_dir, _| {
         if !is_dir || name == trash::MARK.as_bytes() || o.excludes.iter().any(|e| e == name) {
             return;
@@ -1120,6 +1129,9 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
     let fd = Arc::new(fd);
     for (name, _) in hits {
         let path = dir.join(OsStr::from_bytes(&name));
+        if !sh.known.is_empty() && sh.known.contains(&path) {
+            continue; // reported by the incremental scan already
+        }
         let id = sh.next_id.fetch_add(1, SeqCst);
         let found = Arc::new(Found {
             id,
@@ -1151,6 +1163,14 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
             local,
         );
     }
+}
+
+/// Would the walker enter folder `name` inside `parent`? (Not for TARGET names or
+/// `-E` excludes, which `scan` checks first.)
+fn enterable(o: &Opts, parent: &Path, name: &[u8]) -> bool {
+    !(o.exclude_hidden && name.first() == Some(&b'.'))
+        && !o.ignored.iter().any(|e| e == name)
+        && (o.include_sensitive || !sensitive_dir(o, parent, name))
 }
 
 fn size(sh: &Shared, found: Arc<Found>, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
@@ -1258,9 +1278,47 @@ enum Start {
     Measure(Vec<PathBuf>),
     /// Delete these folders, all at once (ids = their index).
     Remove(Vec<PathBuf>),
+    /// Report what the change journal says is unchanged, and walk only what changed.
+    Incremental(index::Plan),
+}
+
+/// Report a found folder (or queue its measurement), as `scan` does for a new hit.
+fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
+    let id = sh.next_id.fetch_add(1, SeqCst);
+    let sig = cache::signature(&path);
+    let cached = use_cache
+        .then(|| sh.opts.cache.get(&path))
+        .flatten()
+        .filter(|(s, _)| *s == sig && sig != 0)
+        .map(|c| c.1);
+    let loc = Loc::root(&path);
+    let _ = sh.tx.send(Event::Found(id, path, sig));
+    match cached {
+        Some(bytes) => {
+            let _ = sh.tx.send(Event::Sized(id, bytes));
+        }
+        None => sh.push(Job::Size(
+            Arc::new(Found {
+                id,
+                bytes: AtomicU64::new(0),
+                pending: AtomicUsize::new(1),
+            }),
+            loc,
+        )),
+    }
 }
 
 fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
+    let known: HashSet<PathBuf> = match &start {
+        Start::Incremental(p) => p
+            .known
+            .iter()
+            .map(|k| k.0.clone())
+            .chain(p.resize.iter().cloned())
+            .chain(p.new_hits.iter().cloned())
+            .collect(),
+        _ => HashSet::new(),
+    };
     let sh = Arc::new(Shared {
         queue: Mutex::new(VecDeque::new()),
         cv: Condvar::new(),
@@ -1269,8 +1327,27 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         next_id: AtomicUsize::new(0),
         tx: tx.clone(),
         opts: opts.clone(),
+        known,
     });
     match start {
+        Start::Incremental(plan) => {
+            for (path, e) in plan.known {
+                let id = sh.next_id.fetch_add(1, SeqCst);
+                let _ = tx.send(Event::Found(id, path.clone(), e.sig));
+                let _ = tx.send(Event::Known(id, path, e.sig, e.bytes, e.mtime));
+            }
+            // Something changed inside these: measure again, never from the size cache.
+            for path in plan.resize {
+                report_hit(&sh, path, false);
+            }
+            for path in plan.new_hits {
+                report_hit(&sh, path, true);
+            }
+            for dir in plan.deep {
+                let loc = Loc::root(&dir);
+                sh.push(Job::Scan(dir, loc));
+            }
+        }
         Start::Scan(root) => {
             let loc = Loc::root(&root);
             sh.push(Job::Scan(root, loc))
@@ -1336,6 +1413,63 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
     });
 }
 
+/// Search `opts.root` for TARGET folders. Uses the change journal when an index from an
+/// earlier run is valid (macOS), and writes a fresh index when the search is done.
+/// Sends `Index` first, then `Found` + `Known` per folder (never `Sized`), then `ScanDone`.
+fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
+    thread::spawn(move || {
+        // Captured before the walk: whatever changes from here on is replayed next time.
+        let stamp = index::enabled(&opts)
+            .then(|| index::stamp(&opts.root))
+            .flatten();
+        let plan = stamp.as_ref().and_then(|st| index::plan(&opts, st));
+        let _ = tx.send(Event::Index(match (&stamp, &plan) {
+            (None, _) => "off",
+            (Some(_), None) => "full",
+            (Some(_), Some(_)) => "incremental",
+        }));
+        let (itx, irx) = channel();
+        let start = match plan {
+            Some(p) => Start::Incremental(p),
+            None => Start::Scan(opts.root.clone()),
+        };
+        start_search(opts.clone(), itx, start);
+        let mut pending: HashMap<usize, (PathBuf, u64)> = HashMap::new();
+        let mut done: Vec<(PathBuf, u64, u64, Option<u64>)> = Vec::new();
+        for ev in irx {
+            match ev {
+                Event::Found(id, p, sig) => {
+                    pending.insert(id, (p.clone(), sig));
+                    let _ = tx.send(Event::Found(id, p, sig));
+                }
+                Event::Sized(id, bytes) => {
+                    if let Some((p, sig)) = pending.remove(&id) {
+                        let m = project_mtime(&p);
+                        done.push((p.clone(), sig, bytes, m));
+                        let _ = tx.send(Event::Known(id, p, sig, bytes, m));
+                    }
+                }
+                Event::Known(id, p, sig, bytes, m) => {
+                    pending.remove(&id);
+                    done.push((p.clone(), sig, bytes, m));
+                    let _ = tx.send(Event::Known(id, p, sig, bytes, m));
+                }
+                Event::ScanDone(d) => {
+                    // Written before ScanDone is passed on: the caller may exit right after.
+                    if let Some(st) = &stamp {
+                        index::save(&opts, st, &done);
+                    }
+                    let _ = tx.send(Event::ScanDone(d));
+                    break;
+                }
+                other => {
+                    let _ = tx.send(other);
+                }
+            }
+        }
+    });
+}
+
 // ───────────────────────────── deletion ─────────────────────────────
 
 /// Delete all `paths` in parallel; one result per path, in order.
@@ -1362,24 +1496,37 @@ fn remove_many(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
 /// same filesystem (one syscall, instant) and a detached background process frees the
 /// space. Folders that cannot be moved are deleted in place, as with `--wait`.
 fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
+    // Results may come from an index or a scan that ran a while ago (TUI): check each
+    // folder again right before it goes. `delete --force` may name non-targets.
+    let check_target = !(opts.mode == Mode::Delete && opts.force);
+    let mut res: Vec<Result<(), String>> = paths
+        .iter()
+        .map(|p| match changed_reason(opts, p, check_target) {
+            Some(why) => Err(format!("{}: {why}", p.display())),
+            None => Ok(()),
+        })
+        .collect();
     if opts.wait {
-        return remove_many(opts, paths);
+        let ok: Vec<usize> = (0..paths.len()).filter(|&i| res[i].is_ok()).collect();
+        let slow: Vec<PathBuf> = ok.iter().map(|&i| paths[i].clone()).collect();
+        for (i, r) in ok.into_iter().zip(remove_many(opts, &slow)) {
+            res[i] = r;
+        }
+        return res;
     }
-    let mut res: Vec<Result<(), String>> = Vec::with_capacity(paths.len());
     let mut in_place: Vec<usize> = Vec::new();
     let mut trash_dirs: Vec<PathBuf> = Vec::new();
     for (i, p) in paths.iter().enumerate() {
+        if res[i].is_err() {
+            continue;
+        }
         match trash::move_in(p) {
             Ok(t) => {
                 if !trash_dirs.contains(&t) {
                     trash_dirs.push(t);
                 }
-                res.push(Ok(()));
             }
-            Err(_) => {
-                in_place.push(i);
-                res.push(Err(String::new()));
-            }
+            Err(_) => in_place.push(i),
         }
     }
     if !trash_dirs.is_empty() {
@@ -1392,6 +1539,29 @@ fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> 
         }
     }
     res
+}
+
+/// Is `p` no longer something we may delete? A real directory (never a symlink), and,
+/// with `check_target`, still named like a TARGET whose rules hold.
+fn changed_reason(opts: &Opts, p: &Path, check_target: bool) -> Option<String> {
+    let m = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) => return Some(format!("cannot access: {e}")),
+    };
+    if m.file_type().is_symlink() {
+        return Some("is a symlink".into());
+    }
+    if !m.is_dir() {
+        return Some("not a directory".into());
+    }
+    if check_target {
+        let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+        match opts.targets.iter().find(|t| t.name == name) {
+            Some(t) if t.matches(p) => {}
+            _ => return Some("no longer looks like a build folder".into()),
+        }
+    }
+    None
 }
 
 /// Trash folders are named `.purgeon-trash` and hold a marker file of the same name.
@@ -1568,6 +1738,756 @@ mod trash {
             }
         }
         0
+    }
+}
+
+// ───────────────────── incremental rescans (change journal) ─────────────────────
+
+/// An index of the folders one scan found, so the next scan only has to look at
+/// what the file system's change journal (macOS FSEvents) says has changed since.
+///
+/// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the
+/// volume's journal UUID, the journal event id captured *before* the walk, the save
+/// time and the root; then one `bytes \t mtime \t signature \t path` line per folder.
+/// It is used only when the UUID matches, it is less than 3 days old, and none of
+/// `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay cannot
+/// account for (dropped events, ids wrapped, root moved, mounts) means a full walk.
+mod index {
+    use super::*;
+
+    // FSEvents event flags (FSEvents.h). The planner itself is platform independent.
+    pub const MUST_SCAN_SUB_DIRS: u32 = 0x1;
+    pub const USER_DROPPED: u32 = 0x2;
+    pub const KERNEL_DROPPED: u32 = 0x4;
+    pub const IDS_WRAPPED: u32 = 0x8;
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const HISTORY_DONE: u32 = 0x10;
+    pub const ROOT_CHANGED: u32 = 0x20;
+    pub const MOUNT: u32 = 0x40;
+    pub const UNMOUNT: u32 = 0x80;
+    pub const CREATED: u32 = 0x100;
+    pub const REMOVED: u32 = 0x200;
+    pub const RENAMED: u32 = 0x800;
+    pub const IS_DIR: u32 = 0x20000;
+    const FULL_SCAN: u32 =
+        USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
+
+    const MAX_AGE_SECS: u64 = 3 * 86400;
+    const MAGIC: &str = "purgeon-index\t1";
+
+    /// Journal position: which journal (volume UUID) and where in it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Stamp {
+        pub uuid: String,
+        pub event_id: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Entry {
+        pub bytes: u64,
+        pub mtime: Option<u64>,
+        pub sig: u64,
+    }
+
+    pub struct Index {
+        pub stamp: Stamp,
+        pub saved: u64,
+        pub root: PathBuf,
+        pub hits: HashMap<PathBuf, Entry>,
+    }
+
+    /// What an incremental scan reports and walks.
+    #[derive(Default, Debug)]
+    pub struct Plan {
+        /// unchanged: reported as they are
+        pub known: Vec<(PathBuf, Entry)>,
+        /// changed inside: measured again (never from the size cache)
+        pub resize: Vec<PathBuf>,
+        /// newly matching folders
+        pub new_hits: Vec<PathBuf>,
+        /// new or changed folders to walk like a normal scan does
+        pub deep: Vec<PathBuf>,
+    }
+
+    pub fn enabled(o: &Opts) -> bool {
+        cfg!(target_os = "macos") && !o.no_index && !o.no_cache && !o.no_size
+    }
+
+    fn mix(h: u64, bytes: &[u8]) -> u64 {
+        let mut h = h;
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        (h ^ 0xff).wrapping_mul(0x100_0000_01b3) // separator
+    }
+
+    /// Everything that changes which folders a scan finds.
+    fn fingerprint(o: &Opts) -> u64 {
+        let mut h = mix(0xcbf2_9ce4_8422_2325, MAGIC.as_bytes());
+        h = mix(h, o.root.as_os_str().as_bytes());
+        for t in &o.targets {
+            h = mix(h, &t.name);
+            for r in &t.rules {
+                h = mix(h, format!("{:?}{:?}", r.next_to, r.contains).as_bytes());
+            }
+        }
+        for e in &o.excludes {
+            h = mix(h, b"-E");
+            h = mix(h, e);
+        }
+        for e in &o.ignored {
+            h = mix(h, b"-I");
+            h = mix(h, e);
+        }
+        h = mix(h, &[o.exclude_hidden as u8, o.include_sensitive as u8]);
+        if let Some(l) = &o.home_library {
+            h = mix(h, l.as_os_str().as_bytes());
+        }
+        h
+    }
+
+    fn file(o: &Opts) -> Option<PathBuf> {
+        cache::dir().map(|d| d.join(format!("index-{:016x}.tsv", fingerprint(o))))
+    }
+
+    pub fn load(o: &Opts) -> Option<Index> {
+        let text = fs::read_to_string(file(o)?).ok()?;
+        let mut lines = text.lines();
+        let head = lines.next()?.strip_prefix(MAGIC)?.strip_prefix('\t')?;
+        let mut it = head.splitn(4, '\t');
+        let (uuid, event_id, saved, root) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let mut hits = HashMap::new();
+        for line in lines {
+            let mut it = line.splitn(4, '\t');
+            let (Some(b), Some(m), Some(s), Some(p)) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                return None;
+            };
+            let e = Entry {
+                bytes: b.parse().ok()?,
+                mtime: if m == "-" {
+                    None
+                } else {
+                    Some(m.parse().ok()?)
+                },
+                sig: s.parse().ok()?,
+            };
+            hits.insert(PathBuf::from(p), e);
+        }
+        Some(Index {
+            stamp: Stamp {
+                uuid: uuid.to_string(),
+                event_id: event_id.parse().ok()?,
+            },
+            saved: saved.parse().ok()?,
+            root: PathBuf::from(root),
+            hits,
+        })
+    }
+
+    pub fn save(o: &Opts, st: &Stamp, hits: &[(PathBuf, u64, u64, Option<u64>)]) {
+        let Some(f) = file(o) else { return };
+        let ok = |s: &str| !s.contains('\n') && !s.contains('\t');
+        let root = o.root.to_string_lossy();
+        if !ok(&st.uuid) || !ok(&root) {
+            return;
+        }
+        let mut out = format!(
+            "{MAGIC}\t{}\t{}\t{}\t{root}\n",
+            st.uuid,
+            st.event_id,
+            now_secs()
+        );
+        for (p, sig, bytes, m) in hits {
+            let ps = p.to_string_lossy();
+            if !ok(&ps) || p.to_str().is_none() {
+                // a path we cannot write back exactly: no index, full walk next time
+                let _ = fs::remove_file(&f);
+                return;
+            }
+            let m = m.map_or("-".to_string(), |m| m.to_string());
+            out.push_str(&format!("{bytes}\t{m}\t{sig}\t{ps}\n"));
+        }
+        if let Some(dir) = f.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let tmp = f.with_extension(format!("tmp{}", std::process::id()));
+        if fs::write(&tmp, out).is_ok() && fs::rename(&tmp, &f).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    pub fn stamp(root: &Path) -> Option<Stamp> {
+        fsevents::stamp(root)
+    }
+
+    /// Load the index, replay the journal since it was written, and plan the scan.
+    /// None = do a full walk.
+    pub fn plan(o: &Opts, now: &Stamp) -> Option<Plan> {
+        let idx = load(o)?;
+        if idx.stamp.uuid != now.uuid
+            || idx.root != o.root
+            || idx.stamp.event_id > now.event_id
+            || now_secs().saturating_sub(idx.saved) > MAX_AGE_SECS
+        {
+            return None;
+        }
+        let mut exclude: Vec<PathBuf> = Vec::new();
+        if let Some(d) = cache::dir() {
+            exclude.push(fs::canonicalize(&d).unwrap_or(d).join(trash::MARK));
+        }
+        if let Some(lib) = o.home_library.as_ref().filter(|_| !o.include_sensitive) {
+            if lib.starts_with(&o.root) && lib != &o.root {
+                exclude.push(lib.clone());
+            }
+        }
+        let events = fsevents::replay(&o.root, idx.stamp.event_id, &exclude)?;
+        plan_from(o, idx.hits, &events)
+    }
+
+    /// Mirrors what `scan` would do for the path components between the root and `p`.
+    struct Walk<'a> {
+        o: &'a Opts,
+        hits: &'a HashMap<PathBuf, Entry>,
+        memo: HashMap<PathBuf, bool>,
+    }
+
+    impl Walk<'_> {
+        fn target(&self, name: &[u8]) -> Option<&Target> {
+            self.o.targets.iter().find(|t| t.name == name)
+        }
+
+        /// Would a full scan enter directory `p`? (Every component from the root down
+        /// to and including `p`: a real directory, not excluded, not a found folder.)
+        fn enters(&mut self, p: &Path) -> bool {
+            let root = &self.o.root;
+            if p == root {
+                return true;
+            }
+            if !p.starts_with(root) {
+                return false;
+            }
+            if let Some(&v) = self.memo.get(p) {
+                return v;
+            }
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+                return false;
+            };
+            let name = name.as_bytes();
+            let v = self.enters(parent)
+                && name != trash::MARK.as_bytes()
+                && !self.o.excludes.iter().any(|e| e == name)
+                && !self.hits.contains_key(p)
+                && match self.target(name) {
+                    Some(t) if t.matches(p) => false, // a found folder is never entered
+                    _ => enterable(self.o, parent, name),
+                }
+                && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            self.memo.insert(p.to_path_buf(), v);
+            v
+        }
+
+        /// Would a full scan report `p` as a found folder?
+        fn reports(&mut self, p: &Path) -> bool {
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+                return false;
+            };
+            let name = name.as_bytes();
+            p.starts_with(&self.o.root)
+                && p != self.o.root
+                && name != trash::MARK.as_bytes()
+                && !self.o.excludes.iter().any(|e| e == name)
+                && self.target(name).is_some_and(|t| t.matches(p))
+                && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+                && self.enters(parent)
+        }
+    }
+
+    /// The known folder `p` is inside of (or is), if any.
+    fn hit_of<'a>(
+        hits: &'a HashMap<PathBuf, Entry>,
+        root: &Path,
+        p: &Path,
+        last: &mut Option<&'a Path>,
+    ) -> Option<&'a Path> {
+        if let Some(l) = *last {
+            if p.starts_with(l) {
+                return Some(l);
+            }
+        }
+        let mut a = Some(p);
+        while let Some(d) = a {
+            if d == root || !d.starts_with(root) {
+                break;
+            }
+            if let Some((k, _)) = hits.get_key_value(d) {
+                *last = Some(k.as_path());
+                return Some(k.as_path());
+            }
+            a = d.parent();
+        }
+        None
+    }
+
+    /// Paths in `set` (sorted, component-wise) at or below `p`.
+    fn under<'a>(set: &'a BTreeSet<PathBuf>, p: &Path) -> Vec<&'a PathBuf> {
+        set.range::<Path, _>((std::ops::Bound::Included(p), std::ops::Bound::Unbounded))
+            .take_while(|k| k.starts_with(p))
+            .collect()
+    }
+
+    /// Turn the index + the journal events since into a plan. None = full walk.
+    pub fn plan_from(
+        o: &Opts,
+        mut hits: HashMap<PathBuf, Entry>,
+        events: &[(PathBuf, u32)],
+    ) -> Option<Plan> {
+        let root = &o.root;
+        let mut dirty: HashSet<PathBuf> = HashSet::new(); // re-measure (and re-check)
+        let mut recheck: HashSet<PathBuf> = HashSet::new();
+        let mut deep: Vec<PathBuf> = Vec::new();
+        let mut shallow: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut gone: HashSet<&Path> = HashSet::new();
+        {
+            let mut last: Option<&Path> = None;
+            for (p, f) in events {
+                let f = *f;
+                if f & FULL_SCAN != 0 {
+                    return None;
+                }
+                if !p.starts_with(root) {
+                    if root.starts_with(p) && f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
+                        return None; // something above the root changed
+                    }
+                    continue;
+                }
+                if let Some(h) = hit_of(&hits, root, p, &mut last) {
+                    // measure again, and check it again (contains rules look inside it)
+                    if !dirty.contains(h) {
+                        dirty.insert(h.to_path_buf());
+                        recheck.insert(h.to_path_buf());
+                    }
+                    continue;
+                }
+                if f & MUST_SCAN_SUB_DIRS != 0 || (f & IS_DIR != 0 && f & (CREATED | RENAMED) != 0)
+                {
+                    deep.push(p.clone());
+                }
+                if f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
+                    gone.insert(p);
+                }
+                // A folder's rules look at its siblings (next_to) and its children
+                // (contains): look at the parent and grandparent of every change again.
+                if let Some(par) = p.parent().filter(|d| d.starts_with(root)) {
+                    shallow.insert(par.to_path_buf());
+                    if let Some(g) = par.parent().filter(|d| d.starts_with(root)) {
+                        shallow.insert(g.to_path_buf());
+                    }
+                }
+            }
+        }
+        let sorted: BTreeSet<PathBuf> = hits.keys().cloned().collect();
+        // Removed or renamed folders: re-check every known folder below them.
+        for d in gone {
+            recheck.extend(under(&sorted, d).into_iter().cloned());
+        }
+        let mut new_hits: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut w = Walk {
+            o,
+            hits: &hits,
+            memo: HashMap::new(),
+        };
+        // Shallow rescans: new matches among the children, re-check known ones.
+        for d in &shallow {
+            for k in under(&sorted, d) {
+                if k.parent() == Some(d.as_path()) {
+                    recheck.insert(k.clone());
+                }
+            }
+            if !w.enters(d) {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(d) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name();
+                if o.targets.iter().any(|t| t.name == name.as_bytes()) {
+                    let p = e.path();
+                    if !hits.contains_key(&p) && w.reports(&p) {
+                        new_hits.insert(p);
+                    }
+                }
+            }
+        }
+        // Re-check known folders: one whose rules now fail is a normal folder to walk.
+        let mut dropped: Vec<PathBuf> = Vec::new();
+        let mut fresh: Vec<(PathBuf, Option<u64>, u64)> = Vec::new();
+        for h in &recheck {
+            if !hits.contains_key(h) {
+                continue;
+            }
+            if w.reports(h) {
+                // its project may have changed: age and size-cache signature again
+                fresh.push((h.clone(), project_mtime(h), cache::signature(h)));
+            } else {
+                dropped.push(h.clone());
+            }
+        }
+        for (h, mtime, sig) in fresh {
+            if let Some(e) = hits.get_mut(&h) {
+                e.mtime = mtime;
+                e.sig = sig;
+            }
+        }
+        for h in dropped {
+            hits.remove(&h);
+            dirty.remove(&h);
+            deep.push(h);
+        }
+        let mut w = Walk {
+            o,
+            hits: &hits,
+            memo: HashMap::new(),
+        };
+        // New (or newly created / renamed) folders to walk.
+        let mut walk: Vec<PathBuf> = Vec::new();
+        for p in deep {
+            if hits.contains_key(&p) || new_hits.contains(&p) {
+                continue;
+            }
+            if w.reports(&p) {
+                new_hits.insert(p);
+            } else if w.enters(&p) {
+                walk.push(p);
+            }
+        }
+        // A new match hides whatever was found below it (a scan never enters it).
+        let sorted: BTreeSet<PathBuf> = hits.keys().cloned().collect();
+        for n in &new_hits {
+            for k in under(&sorted, n) {
+                hits.remove(k);
+                dirty.remove(k);
+            }
+        }
+        walk.retain(|p| !new_hits.iter().any(|n| p.starts_with(n)));
+        // Walk each subtree once.
+        walk.sort();
+        walk.dedup();
+        let mut deep: Vec<PathBuf> = Vec::new();
+        for p in walk {
+            if !deep.last().is_some_and(|d| p.starts_with(d)) {
+                deep.push(p);
+            }
+        }
+        let mut plan = Plan {
+            new_hits: new_hits.into_iter().collect(),
+            deep,
+            ..Plan::default()
+        };
+        for (p, e) in hits {
+            if dirty.contains(&p) {
+                plan.resize.push(p);
+            } else {
+                plan.known.push((p, e));
+            }
+        }
+        Some(plan)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    mod fsevents {
+        use super::*;
+        pub fn stamp(_root: &Path) -> Option<Stamp> {
+            None
+        }
+        pub fn replay(_: &Path, _: u64, _: &[PathBuf]) -> Option<Vec<(PathBuf, u32)>> {
+            None
+        }
+    }
+
+    /// FSEvents through hand-declared CoreServices / CoreFoundation / libdispatch symbols.
+    #[cfg(target_os = "macos")]
+    mod fsevents {
+        use super::*;
+        use std::ffi::{c_void, CStr};
+        use std::os::raw::c_char;
+        use std::os::unix::fs::MetadataExt;
+
+        type CFRef = *const c_void;
+        type Stream = *mut c_void;
+        type Callback =
+            extern "C" fn(Stream, *mut c_void, usize, *mut c_void, *const u32, *const u64);
+
+        #[repr(C)]
+        struct Context {
+            version: isize,
+            info: *mut c_void,
+            retain: *const c_void,
+            release: *const c_void,
+            copy_description: *const c_void,
+        }
+
+        #[repr(C)]
+        struct CFArrayCallBacks {
+            version: isize,
+            retain: *const c_void,
+            release: *const c_void,
+            copy_description: *const c_void,
+            equal: *const c_void,
+        }
+
+        const UTF8: u32 = 0x0800_0100;
+        const NO_DEFER: u32 = 0x2;
+        const WATCH_ROOT: u32 = 0x4;
+        const FILE_EVENTS: u32 = 0x10;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            static kCFTypeArrayCallBacks: CFArrayCallBacks;
+            fn CFStringCreateWithCString(alloc: CFRef, s: *const c_char, enc: u32) -> CFRef;
+            fn CFArrayCreate(
+                alloc: CFRef,
+                v: *const CFRef,
+                n: isize,
+                cb: *const CFArrayCallBacks,
+            ) -> CFRef;
+            fn CFRelease(x: CFRef);
+            fn CFUUIDCreateString(alloc: CFRef, uuid: CFRef) -> CFRef;
+            fn CFStringGetCString(s: CFRef, buf: *mut c_char, size: isize, enc: u32) -> u8;
+        }
+
+        #[link(name = "CoreServices", kind = "framework")]
+        extern "C" {
+            fn FSEventsGetCurrentEventId() -> u64;
+            fn FSEventsCopyUUIDForDevice(dev: i32) -> CFRef;
+            fn FSEventStreamCreate(
+                alloc: CFRef,
+                cb: Callback,
+                ctx: *mut Context,
+                paths: CFRef,
+                since: u64,
+                latency: f64,
+                flags: u32,
+            ) -> Stream;
+            fn FSEventStreamSetDispatchQueue(s: Stream, q: *mut c_void);
+            fn FSEventStreamSetExclusionPaths(s: Stream, paths: CFRef) -> u8;
+            fn FSEventStreamStart(s: Stream) -> u8;
+            fn FSEventStreamFlushSync(s: Stream);
+            fn FSEventStreamStop(s: Stream);
+            fn FSEventStreamInvalidate(s: Stream);
+            fn FSEventStreamRelease(s: Stream);
+        }
+
+        extern "C" {
+            fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+            fn dispatch_sync_f(q: *mut c_void, ctx: *mut c_void, f: extern "C" fn(*mut c_void));
+            fn dispatch_release(o: *mut c_void);
+        }
+
+        pub fn stamp(root: &Path) -> Option<Stamp> {
+            let dev = fs::metadata(root).ok()?.dev() as i32;
+            let event_id = unsafe { FSEventsGetCurrentEventId() };
+            let uuid = unsafe { FSEventsCopyUUIDForDevice(dev) };
+            if uuid.is_null() {
+                return None; // this volume keeps no journal
+            }
+            let s = unsafe { CFUUIDCreateString(std::ptr::null(), uuid) };
+            unsafe { CFRelease(uuid) };
+            if s.is_null() {
+                return None;
+            }
+            let mut buf = [0 as c_char; 64];
+            let ok = unsafe { CFStringGetCString(s, buf.as_mut_ptr(), 64, UTF8) } != 0;
+            unsafe { CFRelease(s) };
+            let uuid = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().ok()?;
+            (ok && !uuid.is_empty()).then(|| Stamp {
+                uuid: uuid.to_string(),
+                event_id,
+            })
+        }
+
+        /// Most events one replay may collect before giving up (memory bound).
+        const MAX_EVENTS: usize = 4_000_000;
+
+        #[derive(Default)]
+        struct State {
+            events: Vec<(PathBuf, u32)>,
+            history_done: bool,
+            synced: bool,
+            overflow: bool,
+        }
+
+        struct Ctx {
+            state: Mutex<State>,
+            cv: Condvar,
+            sync_name: Vec<u8>,
+        }
+
+        extern "C" fn callback(
+            _s: Stream,
+            info: *mut c_void,
+            n: usize,
+            paths: *mut c_void,
+            flags: *const u32,
+            _ids: *const u64,
+        ) {
+            let ctx = unsafe { &*(info as *const Ctx) };
+            let paths = paths as *const *const c_char;
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..n {
+                let f = unsafe { *flags.add(i) };
+                let p = unsafe { CStr::from_ptr(*paths.add(i)) }.to_bytes();
+                if f & HISTORY_DONE != 0 {
+                    st.history_done = true;
+                    continue;
+                }
+                if p.ends_with(&ctx.sync_name) {
+                    st.synced = st.history_done;
+                    continue;
+                }
+                if st.events.len() >= MAX_EVENTS {
+                    st.overflow = true;
+                    continue;
+                }
+                st.events.push((PathBuf::from(OsStr::from_bytes(p)), f));
+            }
+            ctx.cv.notify_all();
+        }
+
+        extern "C" fn noop(_: *mut c_void) {}
+
+        fn cf_paths(paths: &[&Path]) -> CFRef {
+            let strs: Vec<CFRef> = paths
+                .iter()
+                .filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok())
+                .map(|c| unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+                .filter(|s| !s.is_null())
+                .collect();
+            let arr = unsafe {
+                CFArrayCreate(
+                    std::ptr::null(),
+                    strs.as_ptr(),
+                    strs.len() as isize,
+                    &kCFTypeArrayCallBacks,
+                )
+            };
+            for s in strs {
+                unsafe { CFRelease(s) };
+            }
+            arr
+        }
+
+        /// The journal may name paths through the data volume; map them back.
+        fn normalize(p: PathBuf) -> PathBuf {
+            match p.strip_prefix("/System/Volumes/Data") {
+                Ok(rest) if !rest.as_os_str().is_empty() => Path::new("/").join(rest),
+                _ => p,
+            }
+        }
+
+        /// Every event under `root` since `since`, ending with a barrier: a file created in
+        /// purgeon's cache folder after the history is done. Its event comes after every
+        /// change made before this call, so none of those can be missed.
+        pub fn replay(root: &Path, since: u64, exclude: &[PathBuf]) -> Option<Vec<(PathBuf, u32)>> {
+            let sync_dir = cache::dir()?;
+            fs::create_dir_all(&sync_dir).ok()?;
+            let sync_dir = fs::canonicalize(&sync_dir).ok()?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let sync_name = format!(".journal-sync-{}-{nanos}", std::process::id());
+            let sync_file = sync_dir.join(&sync_name);
+            let ctx = Arc::new(Ctx {
+                state: Mutex::new(State::default()),
+                cv: Condvar::new(),
+                sync_name: format!("/{sync_name}").into_bytes(),
+            });
+            let mut cctx = Context {
+                version: 0,
+                info: Arc::as_ptr(&ctx) as *mut c_void,
+                retain: std::ptr::null(),
+                release: std::ptr::null(),
+                copy_description: std::ptr::null(),
+            };
+            let watch = cf_paths(&[root, &sync_dir]);
+            if watch.is_null() {
+                return None;
+            }
+            let stream = unsafe {
+                FSEventStreamCreate(
+                    std::ptr::null(),
+                    callback,
+                    &mut cctx,
+                    watch,
+                    since,
+                    0.01,
+                    NO_DEFER | WATCH_ROOT | FILE_EVENTS,
+                )
+            };
+            unsafe { CFRelease(watch) };
+            if stream.is_null() {
+                return None;
+            }
+            if !exclude.is_empty() {
+                let ex: Vec<&Path> = exclude.iter().take(8).map(PathBuf::as_path).collect();
+                let arr = cf_paths(&ex);
+                if !arr.is_null() {
+                    unsafe {
+                        FSEventStreamSetExclusionPaths(stream, arr);
+                        CFRelease(arr);
+                    }
+                }
+            }
+            let label = CString::new("purgeon.fsevents").unwrap_or_default();
+            let queue = unsafe { dispatch_queue_create(label.as_ptr(), std::ptr::null()) };
+            unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
+            let started = unsafe { FSEventStreamStart(stream) } != 0;
+            let wait = |pred: &dyn Fn(&State) -> bool, secs: u64| -> bool {
+                let deadline = Instant::now() + Duration::from_secs(secs);
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !pred(&st) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    st = ctx
+                        .cv
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                true
+            };
+            let mut ok = started && wait(&|s| s.history_done || s.overflow, 10);
+            if ok {
+                ok = fs::write(&sync_file, b"").is_ok();
+                if ok {
+                    unsafe { FSEventStreamFlushSync(stream) };
+                    ok = wait(&|s| s.synced || s.overflow, 5);
+                }
+                let _ = fs::remove_file(&sync_file);
+            }
+            unsafe {
+                if started {
+                    FSEventStreamStop(stream);
+                }
+                FSEventStreamInvalidate(stream);
+                FSEventStreamRelease(stream);
+                // Wait for a callback that may still be running before `ctx` goes away.
+                dispatch_sync_f(queue, std::ptr::null_mut(), noop);
+                dispatch_release(queue);
+            }
+            let st = std::mem::take(&mut *ctx.state.lock().unwrap_or_else(|e| e.into_inner()));
+            if !ok || st.overflow {
+                return None;
+            }
+            Some(
+                st.events
+                    .into_iter()
+                    .map(|(p, f)| (normalize(p), f))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -1888,33 +2808,31 @@ mod cache {
 
 /// Run a search to completion and return every hit that passes the filters, sorted and limited.
 /// With `--ndjson`, also streams each hit to stdout as soon as its size is known.
-fn collect_all(opts: &Arc<Opts>) -> (Vec<Hit>, Duration, usize) {
+struct Collected {
+    hits: Vec<Hit>,
+    took: Duration,
+    seen: usize,
+    index: &'static str,
+}
+
+fn collect_all(opts: &Arc<Opts>) -> Collected {
     let (tx, rx) = channel();
-    start_search(opts.clone(), tx, Start::Scan(opts.root.clone()));
-    let mut paths: Vec<Option<(PathBuf, u64)>> = Vec::new();
+    start_scan(opts.clone(), tx);
     let mut measured: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let mut took = Duration::ZERO;
     let mut seen = 0usize;
+    let mut index = "off";
     let stream = opts.format == Format::Ndjson;
     let mut out = io::stdout().lock();
     for ev in rx {
         match ev {
-            Event::Found(id, p, sig) => {
-                if paths.len() <= id {
-                    paths.resize(id + 1, None);
-                }
-                paths[id] = Some((p, sig));
-                seen += 1;
-            }
-            Event::Sized(id, bytes) => {
-                // Found is always sent before its Size job is queued, so the path is known.
-                let Some((path, sig)) = paths.get_mut(id).and_then(Option::take) else {
-                    continue;
-                };
+            Event::Index(i) => index = i,
+            Event::Found(..) => seen += 1,
+            Event::Known(_, path, sig, bytes, mtime) => {
                 measured.push((path.clone(), sig, bytes));
                 let h = Hit {
-                    mtime: project_mtime(&path),
+                    mtime,
                     risky: is_risky(&path),
                     path,
                     bytes,
@@ -1953,7 +2871,12 @@ fn collect_all(opts: &Arc<Opts>) -> (Vec<Hit>, Duration, usize) {
     if let Some(n) = opts.limit {
         hits.truncate(n);
     }
-    (hits, took, seen)
+    Collected {
+        hits,
+        took,
+        seen,
+        index,
+    }
 }
 
 // ───────────────────────────── batch modes ─────────────────────────────
@@ -1992,7 +2915,12 @@ fn npkill_document(results: &[String], took: Duration) -> String {
 }
 
 fn run_scan(opts: &Arc<Opts>) -> i32 {
-    let (hits, took, seen) = collect_all(opts);
+    let Collected {
+        hits,
+        took,
+        seen,
+        index,
+    } = collect_all(opts);
     if opts.npkill_format && opts.format != Format::Text {
         let rs: Vec<String> = hits.iter().map(|h| npkill_result(h, None)).collect();
         if opts.format == Format::Json {
@@ -2004,9 +2932,9 @@ fn run_scan(opts: &Arc<Opts>) -> i32 {
     let mut out = io::BufWriter::new(io::stdout().lock());
     match opts.format {
         Format::Json => {
-            let _ = write!(out, "{{\"root\":{},\"target\":{},\"count\":{},\"total_bytes\":{},\"total\":{},\"scanned_matches\":{},\"elapsed_ms\":{},\"results\":[",
+            let _ = write!(out, "{{\"root\":{},\"target\":{},\"count\":{},\"total_bytes\":{},\"total\":{},\"scanned_matches\":{},\"elapsed_ms\":{},\"index\":{},\"results\":[",
                 json_str(&opts.root.to_string_lossy()), json_str(&target_names(opts)),
-                hits.len(), total, json_str(&human(total)), seen, took.as_millis());
+                hits.len(), total, json_str(&human(total)), seen, took.as_millis(), json_str(index));
             for (i, h) in hits.iter().enumerate() {
                 let _ = write!(out, "{}{}", if i > 0 { "," } else { "" }, h.json());
             }
@@ -2015,10 +2943,11 @@ fn run_scan(opts: &Arc<Opts>) -> i32 {
         Format::Ndjson => {
             let _ = writeln!(
                 out,
-                "{{\"event\":\"done\",\"count\":{},\"total_bytes\":{},\"elapsed_ms\":{}}}",
+                "{{\"event\":\"done\",\"count\":{},\"total_bytes\":{},\"elapsed_ms\":{},\"index\":{}}}",
                 hits.len(),
                 total,
-                took.as_millis()
+                took.as_millis(),
+                json_str(index)
             );
         }
         Format::Text => {
@@ -2038,10 +2967,15 @@ fn run_scan(opts: &Arc<Opts>) -> i32 {
             }
             let _ = out.flush();
             eprintln!(
-                "{} folders, {} total, searched in {:.0?}",
+                "{} folders, {} total, searched in {:.0?}{}",
                 hits.len(),
                 human(total),
-                took
+                took,
+                if index == "incremental" {
+                    " (change journal)"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -2223,7 +3157,24 @@ fn run_delete(opts: &Arc<Opts>) -> i32 {
             Some(r) => refused.push((abs, r)),
         }
     }
-    let sizes = measure(opts, &ok);
+    // Sizes: from the size cache when the folder is unchanged, else measured.
+    let mut sizes: Vec<u64> = vec![0; ok.len()];
+    let mut todo: Vec<usize> = Vec::new();
+    for (i, p) in ok.iter().enumerate() {
+        let sig = if opts.no_cache {
+            0
+        } else {
+            cache::signature(p)
+        };
+        match opts.cache.get(p).filter(|(s, _)| *s == sig && sig != 0) {
+            Some((_, b)) => sizes[i] = *b,
+            None => todo.push(i),
+        }
+    }
+    let want: Vec<PathBuf> = todo.iter().map(|&i| ok[i].clone()).collect();
+    for (i, b) in todo.into_iter().zip(measure(opts, &want)) {
+        sizes[i] = b;
+    }
     let hits = ok
         .into_iter()
         .zip(sizes)
@@ -2241,7 +3192,7 @@ fn run_delete_all(opts: &Arc<Opts>) -> i32 {
     if !opts.yes && !opts.dry_run {
         die("delete-all needs -y (or --dry-run to preview)");
     }
-    let (hits, _, _) = collect_all(opts);
+    let hits = collect_all(opts).hits;
     let (risky, safe): (Vec<Hit>, Vec<Hit>) =
         hits.into_iter().partition(|h| h.risky && !opts.force);
     let refused = risky
@@ -2295,6 +3246,8 @@ struct Tui {
     quitting: bool,
     tx: Sender<Event>,
     message: String,
+    /// results came from the change journal
+    journal: bool,
 }
 
 impl Tui {
@@ -2615,7 +3568,11 @@ impl Tui {
                 self.started.elapsed().as_secs_f64()
             )
         } else {
-            format!("\x1b[32m✓ {:.0?}\x1b[0m", self.took)
+            format!(
+                "\x1b[32m✓ {:.0?}{}\x1b[0m",
+                self.took,
+                if self.journal { " (journal)" } else { "" }
+            )
         };
         let mut s = String::with_capacity(8192);
         s.push_str("\x1b[H");
@@ -2805,7 +3762,7 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
             }
         });
     }
-    start_search(opts.clone(), tx.clone(), Start::Scan(opts.root.clone()));
+    start_scan(opts.clone(), tx.clone());
 
     let mut ui = Tui {
         sort: opts.sort,
@@ -2825,6 +3782,7 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
         quitting: false,
         tx,
         message: String::new(),
+        journal: false,
     };
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut dirty = true;
@@ -2854,12 +3812,14 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
                     it.path = p;
                     need_sort = true;
                 }
-                Event::Sized(id, b) => {
+                Event::Known(id, _, _, b, mtime) => {
                     let it = ui.item_mut(id);
                     it.bytes = Some(b);
-                    it.mtime = project_mtime(&it.path);
+                    it.mtime = mtime;
                     need_sort = true;
                 }
+                Event::Index(i) => ui.journal = i == "incremental",
+                Event::Sized(..) => {}
                 Event::ScanDone(d) => {
                     ui.scanning = false;
                     ui.took = d;
@@ -2944,4 +3904,519 @@ fn main() {
         Mode::Reap => trash::reap(&opts),
     };
     std::process::exit(code)
+}
+
+// ───────────────────────────── unit tests ─────────────────────────────
+//
+// The incremental planner, driven with the events FSEvents delivers for each change,
+// must give exactly what a full walk of the changed tree gives. These run on every OS;
+// tests/incremental.rs checks the real journal on macOS.
+
+#[cfg(test)]
+mod tests {
+    use super::index::*;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
+
+    const FILE: u32 = 0x10000;
+    const MODIFIED: u32 = 0x1000;
+    const SYMLINK: u32 = 0x40000;
+
+    /// A throwaway tree under $TMPDIR/purgeon-tests, removed on drop.
+    struct Tree(PathBuf);
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let d = std::env::temp_dir().join("purgeon-tests").join(format!(
+                "unit-{name}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, SeqCst)
+            ));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(".purgeon-fixture"), "safe to delete").unwrap();
+            Tree(fs::canonicalize(d).unwrap())
+        }
+        /// A path inside the tree; anything that could leave it is a test bug.
+        fn p(&self, rel: &str) -> PathBuf {
+            let rel = Path::new(rel.trim_start_matches("./"));
+            assert!(
+                rel.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "fixture path must stay inside the tree: {rel:?}"
+            );
+            self.0.join(rel)
+        }
+        fn file(&self, rel: &str, size: usize) -> PathBuf {
+            let p = self.p(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, vec![b'x'; size]).unwrap();
+            p
+        }
+        /// A fake npm project in `rel` ("." = the tree itself).
+        fn project(&self, rel: &str, pkgs: usize) -> PathBuf {
+            self.file(&format!("{rel}/package.json"), 20);
+            for i in 0..pkgs {
+                self.file(
+                    &format!("{rel}/node_modules/pkg{i}/index.js"),
+                    1000 + i * 4096,
+                );
+            }
+            self.file(&format!("{rel}/node_modules/.package-lock.json"), 50);
+            self.p(&format!("{rel}/node_modules"))
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn opts(t: &Tree, profiles: &str) -> Arc<Opts> {
+        let mut o = base_opts(false);
+        o.root = t.0.clone();
+        o.targets = Vec::new();
+        for p in profiles.split(',') {
+            for x in profile_targets(p).unwrap() {
+                add_target(&mut o.targets, x);
+            }
+        }
+        o.ignored = DEFAULT_IGNORED
+            .iter()
+            .map(|d| d.as_bytes().to_vec())
+            .collect();
+        o.home_library = None;
+        o.threads = 2;
+        Arc::new(o)
+    }
+
+    type Result = BTreeMap<PathBuf, (u64, Option<u64>)>;
+
+    fn run(o: &Arc<Opts>, start: Start) -> Result {
+        let (tx, rx) = channel();
+        start_search(o.clone(), tx, start);
+        let mut paths: HashMap<usize, PathBuf> = HashMap::new();
+        let mut out = Result::new();
+        for ev in rx {
+            match ev {
+                Event::Found(id, p, _) => {
+                    assert!(paths.insert(id, p).is_none(), "id reported twice");
+                }
+                Event::Sized(id, b) => {
+                    let p = paths[&id].clone();
+                    let m = project_mtime(&p);
+                    assert!(out.insert(p, (b, m)).is_none(), "path reported twice");
+                }
+                Event::Known(_, p, _, b, m) => {
+                    assert!(out.insert(p, (b, m)).is_none(), "path reported twice");
+                }
+                Event::ScanDone(_) => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn full(o: &Arc<Opts>) -> Result {
+        run(o, Start::Scan(o.root.clone()))
+    }
+
+    fn index_of(o: &Arc<Opts>) -> HashMap<PathBuf, Entry> {
+        full(o)
+            .into_iter()
+            .map(|(p, (bytes, mtime))| {
+                let sig = cache::signature(&p);
+                (p, Entry { bytes, mtime, sig })
+            })
+            .collect()
+    }
+
+    /// Replay `events` against `idx` and check the result equals a fresh full walk.
+    fn check(o: &Arc<Opts>, idx: HashMap<PathBuf, Entry>, events: &[(PathBuf, u32)]) -> Plan {
+        let plan = plan_from(o, idx, events).expect("no full scan needed");
+        let summary = format!("{plan:?}");
+        let got = run(o, Start::Incremental(plan_clone(&plan)));
+        assert_eq!(got, full(o), "incremental != full walk\nplan: {summary}");
+        plan
+    }
+
+    fn plan_clone(p: &Plan) -> Plan {
+        Plan {
+            known: p.known.clone(),
+            resize: p.resize.clone(),
+            new_hits: p.new_hits.clone(),
+            deep: p.deep.clone(),
+        }
+    }
+
+    fn ev(p: &Path, f: u32) -> (PathBuf, u32) {
+        (p.to_path_buf(), f)
+    }
+
+    /// What the journal reports for a tree that was just created (or removed): one event
+    /// per entry, the folder itself first.
+    fn tree_events(p: &Path, what: u32) -> Vec<(PathBuf, u32)> {
+        let mut v = Vec::new();
+        let m = fs::symlink_metadata(p).unwrap();
+        if m.is_dir() {
+            v.push(ev(p, what | IS_DIR));
+            let mut kids: Vec<_> = fs::read_dir(p)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            kids.sort();
+            for k in kids {
+                v.extend(tree_events(&k, what));
+            }
+        } else {
+            v.push(ev(
+                p,
+                what | if m.file_type().is_symlink() {
+                    SYMLINK
+                } else {
+                    FILE
+                },
+            ));
+        }
+        v
+    }
+
+    fn rm_tree(p: &Path) -> Vec<(PathBuf, u32)> {
+        let v = tree_events(p, REMOVED);
+        fs::remove_dir_all(p).unwrap();
+        v
+    }
+
+    fn base(t: &Tree) {
+        t.project("a", 2);
+        t.project("b", 3);
+        t.project("c/inner", 1);
+        t.project("deep/x/y/z", 1);
+    }
+
+    #[test]
+    fn nothing_changed_means_nothing_is_walked() {
+        let t = Tree::new("noop");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        let plan = check(&o, idx, &[]);
+        assert_eq!(plan.known.len(), 4);
+        assert!(plan.deep.is_empty() && plan.resize.is_empty() && plan.new_hits.is_empty());
+    }
+
+    #[test]
+    fn add_a_project() {
+        let t = Tree::new("add");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        t.project("new/proj", 2);
+        let plan = check(&o, idx, &tree_events(&t.p("new"), CREATED));
+        assert_eq!(plan.known.len(), 4);
+        // only the new folder is walked
+        assert_eq!(plan.deep, vec![t.p("new")]);
+    }
+
+    #[test]
+    fn install_into_an_existing_project() {
+        let t = Tree::new("install");
+        t.file("p/package.json", 10);
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        t.project("p", 2);
+        check(&o, idx, &tree_events(&t.p("p/node_modules"), CREATED));
+    }
+
+    #[test]
+    fn delete_one() {
+        let t = Tree::new("del");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        let evs = rm_tree(&t.p("b/node_modules"));
+        let plan = check(&o, idx, &evs);
+        assert_eq!(plan.known.len(), 3);
+    }
+
+    #[test]
+    fn grow_one() {
+        let t = Tree::new("grow");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        let f = t.file("a/node_modules/pkg0/big.js", 300_000);
+        let g = t.p("a/node_modules/pkg0/index.js");
+        fs::write(&g, vec![b'y'; 70_000]).unwrap();
+        let plan = check(&o, idx, &[ev(&f, CREATED | FILE), ev(&g, MODIFIED | FILE)]);
+        assert_eq!(plan.resize, vec![t.p("a/node_modules")]);
+    }
+
+    #[test]
+    fn rename_a_folder_holding_projects() {
+        let t = Tree::new("rename");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        fs::rename(t.p("c"), t.p("c2")).unwrap();
+        fs::rename(t.p("deep/x"), t.p("x-moved")).unwrap();
+        check(
+            &o,
+            idx,
+            &[
+                ev(&t.p("c"), RENAMED | IS_DIR),
+                ev(&t.p("c2"), RENAMED | IS_DIR),
+                ev(&t.p("deep/x"), RENAMED | IS_DIR),
+                ev(&t.p("x-moved"), RENAMED | IS_DIR),
+            ],
+        );
+    }
+
+    #[test]
+    fn rename_away_and_back() {
+        let t = Tree::new("roundtrip");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        fs::rename(t.p("c"), t.p("tmp")).unwrap();
+        fs::rename(t.p("tmp"), t.p("c")).unwrap();
+        let r = RENAMED | IS_DIR;
+        check(
+            &o,
+            idx,
+            &[
+                ev(&t.p("c"), r),
+                ev(&t.p("tmp"), r),
+                ev(&t.p("tmp"), r),
+                ev(&t.p("c"), r),
+            ],
+        );
+    }
+
+    #[test]
+    fn rename_a_found_folder() {
+        let t = Tree::new("rename-hit");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        // node_modules → nm-old (a normal folder now), and a nested one appears inside it
+        fs::rename(t.p("a/node_modules"), t.p("a/nm-old")).unwrap();
+        t.project("a/nm-old/pkg0", 1);
+        let mut evs = vec![
+            ev(&t.p("a/node_modules"), RENAMED | IS_DIR),
+            ev(&t.p("a/nm-old"), RENAMED | IS_DIR),
+        ];
+        evs.extend(tree_events(&t.p("a/nm-old/pkg0/node_modules"), CREATED));
+        check(&o, idx, &evs);
+    }
+
+    #[test]
+    fn remove_package_json_under_a_rule_based_target() {
+        // `.next` counts only next to package.json; without it, it is a normal folder
+        // that is walked (and the node_modules inside it is found).
+        let t = Tree::new("rules");
+        base(&t);
+        t.file("web/package.json", 10);
+        t.file("web/.next/cache/x.js", 5000);
+        t.project("web/.next/server", 1);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        assert!(idx.contains_key(&t.p("web/.next")));
+        assert!(!idx.contains_key(&t.p("web/.next/server/node_modules")));
+        fs::remove_file(t.p("web/package.json")).unwrap();
+        let plan = check(&o, idx, &[ev(&t.p("web/package.json"), REMOVED | FILE)]);
+        assert_eq!(plan.deep, vec![t.p("web/.next")]);
+        // and back: package.json again → .next is found again, the inner one is hidden
+        let idx = index_of(&o);
+        t.file("web/package.json", 10);
+        check(&o, idx, &[ev(&t.p("web/package.json"), CREATED | FILE)]);
+    }
+
+    #[test]
+    fn rust_target_appears_when_cargo_toml_is_added() {
+        let t = Tree::new("cargo");
+        t.file("r/target/debug/app", 9000);
+        t.project("r/target/x", 1); // found while `target` is a normal folder
+        let o = opts(&t, "node,rust");
+        let idx = index_of(&o);
+        assert!(idx.contains_key(&t.p("r/target/x/node_modules")));
+        t.file("r/Cargo.toml", 10);
+        let plan = check(&o, idx, &[ev(&t.p("r/Cargo.toml"), CREATED | FILE)]);
+        assert_eq!(plan.new_hits, vec![t.p("r/target")]);
+    }
+
+    #[test]
+    fn contains_rule_satisfied_later() {
+        // dotnet `obj` counts only when it contains project.assets.json
+        let t = Tree::new("contains");
+        t.file("d/obj/Debug/x.dll", 7000);
+        let o = opts(&t, "dotnet,node");
+        let idx = index_of(&o);
+        assert!(idx.is_empty());
+        let f = t.file("d/obj/project.assets.json", 100);
+        check(&o, idx, &[ev(&f, CREATED | FILE)]);
+        // and removing it again
+        let o2 = opts(&t, "dotnet,node");
+        let idx = index_of(&o2);
+        assert_eq!(idx.len(), 1);
+        fs::remove_file(&f).unwrap();
+        check(&o2, idx, &[ev(&f, REMOVED | FILE)]);
+    }
+
+    #[test]
+    fn touching_a_project_updates_its_age() {
+        let t = Tree::new("age");
+        base(&t);
+        let o = opts(&t, "node");
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for f in ["a/package.json", "a"] {
+            fs::File::options()
+                .write(true)
+                .open(t.p(f))
+                .or_else(|_| fs::File::open(t.p(f)))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let idx = index_of(&o);
+        assert_eq!(idx[&t.p("a/node_modules")].mtime, Some(1_000_000_000));
+        fs::write(t.p("a/package.json"), "{}").unwrap();
+        check(&o, idx, &[ev(&t.p("a/package.json"), MODIFIED | FILE)]);
+    }
+
+    #[test]
+    fn changes_in_ignored_or_hidden_folders_change_nothing() {
+        let t = Tree::new("ignored");
+        base(&t);
+        let mut o = opts(&t, "node");
+        Arc::get_mut(&mut o).unwrap().exclude_hidden = true;
+        let idx = index_of(&o);
+        t.project(".hidden/p", 1);
+        t.file(".git/objects/ab/cdef", 100);
+        t.project("venv/q", 1);
+        let mut evs = tree_events(&t.p(".hidden"), CREATED);
+        evs.extend(tree_events(&t.p(".git"), CREATED));
+        evs.extend(tree_events(&t.p("venv"), CREATED));
+        let plan = check(&o, idx, &evs);
+        assert!(plan.deep.is_empty() && plan.new_hits.is_empty());
+    }
+
+    #[test]
+    fn symlinks_are_not_followed() {
+        let t = Tree::new("links");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        symlink(t.p("b"), t.p("link-to-b")).unwrap();
+        symlink(t.p("b/node_modules"), t.p("c/node_modules")).unwrap();
+        check(
+            &o,
+            idx,
+            &[
+                ev(&t.p("link-to-b"), CREATED | SYMLINK),
+                ev(&t.p("c/node_modules"), CREATED | SYMLINK),
+            ],
+        );
+    }
+
+    #[test]
+    fn replaced_found_folder_is_measured_again() {
+        let t = Tree::new("replace");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        let mut evs = rm_tree(&t.p("a/node_modules"));
+        t.project("a", 6);
+        evs.extend(tree_events(&t.p("a/node_modules"), CREATED));
+        check(&o, idx, &evs);
+    }
+
+    #[test]
+    fn must_scan_sub_dirs_walks_that_folder() {
+        let t = Tree::new("mustscan");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        t.project("deep/x/new", 1);
+        fs::remove_dir_all(t.p("deep/x/y")).unwrap();
+        let plan = check(&o, idx, &[ev(&t.p("deep/x"), MUST_SCAN_SUB_DIRS)]);
+        assert_eq!(plan.deep, vec![t.p("deep/x")]);
+    }
+
+    #[test]
+    fn root_level_changes() {
+        let t = Tree::new("rootlevel");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        t.project(".", 1); // the root itself becomes a project
+        check(&o, idx, &tree_events(&t.p("node_modules"), CREATED));
+    }
+
+    #[test]
+    fn lost_or_moved_history_means_a_full_walk() {
+        let t = Tree::new("full");
+        base(&t);
+        let o = opts(&t, "node");
+        for f in [
+            USER_DROPPED,
+            KERNEL_DROPPED,
+            IDS_WRAPPED,
+            ROOT_CHANGED,
+            MOUNT,
+            UNMOUNT,
+        ] {
+            assert!(plan_from(&o, index_of(&o), &[ev(&t.p("a"), f)]).is_none());
+        }
+        // the root (or a folder above it) was moved or removed
+        let up = t.0.parent().unwrap();
+        assert!(plan_from(&o, index_of(&o), &[ev(up, RENAMED | IS_DIR)]).is_none());
+        // unrelated paths elsewhere are ignored
+        let other = Path::new("/somewhere/else/node_modules");
+        assert!(plan_from(&o, index_of(&o), &[ev(other, CREATED | IS_DIR)]).is_some());
+    }
+
+    #[test]
+    fn index_file_round_trip() {
+        let t = Tree::new("file");
+        base(&t);
+        let cache = t.p("cache");
+        let o = opts(&t, "node");
+        // index::save/load use cache::dir(), which reads XDG_CACHE_HOME
+        // (only this test sets it, to a folder inside its own tree).
+        std::env::set_var("XDG_CACHE_HOME", &cache);
+        let st = Stamp {
+            uuid: "ABC-123".into(),
+            event_id: 42,
+        };
+        let hits: Vec<_> = full(&o)
+            .into_iter()
+            .map(|(p, (b, m))| (p.clone(), cache::signature(&p), b, m))
+            .collect();
+        index::save(&o, &st, &hits);
+        let idx = index::load(&o).expect("index written");
+        std::env::remove_var("XDG_CACHE_HOME");
+        assert_eq!(idx.stamp, st);
+        assert_eq!(idx.root, o.root);
+        assert_eq!(idx.hits.len(), 4);
+        for (p, sig, b, m) in hits {
+            assert_eq!(
+                idx.hits[&p],
+                Entry {
+                    bytes: b,
+                    mtime: m,
+                    sig
+                }
+            );
+        }
+        assert!(fs::read_dir(cache.join("purgeon"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("index-")));
+    }
 }

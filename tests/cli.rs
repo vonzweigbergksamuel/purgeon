@@ -292,10 +292,20 @@ fn json_schema_scan() {
         "total_bytes",
         "total",
         "elapsed_ms",
+        "index",
         "results",
     ] {
         assert!(j.has(k), "missing {k}");
     }
+    // first run: a full walk that writes an index (macOS), or no index at all (Linux)
+    let want = if cfg!(target_os = "macos") {
+        "full"
+    } else {
+        "off"
+    };
+    assert_eq!(j.get("index").str(), want);
+    let (j, _) = fx.json(&["scan", "-t", "node_modules", "--no-index"]);
+    assert_eq!(j.get("index").str(), "off");
     let r = &j.get("results").arr()[0];
     for k in [
         "path",

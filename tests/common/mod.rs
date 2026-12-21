@@ -42,7 +42,14 @@ impl Fx {
         self.root.join("work")
     }
 
+    /// A path inside the fixture's work folder; anything that could leave it is a test bug.
     pub fn p(&self, rel: &str) -> PathBuf {
+        assert!(
+            Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "fixture path must stay inside the fixture: {rel:?}"
+        );
         self.work().join(rel)
     }
 
