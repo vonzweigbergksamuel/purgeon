@@ -79,3 +79,7 @@ bench/bench.sh small|large     # search + deletion: purgeon vs npkill vs rm -rf
   - no secrets, no `pull_request_target`;
   - timeouts on every job.
 - `bench.yml`: weekly / manual benchmark. Not a merge gate, because shared runners are too noisy for timing thresholds.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
