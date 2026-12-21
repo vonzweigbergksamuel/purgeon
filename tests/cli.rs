@@ -584,6 +584,18 @@ fn delete_all_in_background() {
 }
 
 #[test]
+fn delete_all_without_sizes() {
+    let fx = Fx::new("bg-nosize");
+    let a = fx.project("a", 2, 2);
+    let (j, code) = fx.json(&["delete-all", "-y", "-t", "node_modules", "--no-size"]);
+    assert_eq!(code, 0);
+    assert!(!exists(&a) && exists(&fx.p("a/package.json")));
+    assert_eq!(j.get("deleted").paths(), vec![s(&a)]);
+    assert_eq!(j.get("freed_bytes").u64(), 0);
+    assert!(wait_trash_empty(&fx.trash(), WAIT));
+}
+
+#[test]
 fn wait_deletes_in_place_without_a_trash() {
     let fx = Fx::new("wait");
     let a = fx.project("a", 3, 3);
@@ -678,6 +690,28 @@ fn reaper_unlinks_symlinks_in_the_trash_without_following_them() {
     assert!(fx.run(&["__reap", &s(&t)]).status.success());
     assert!(trash_entries(&t).is_empty() || !exists(&t));
     assert_eq!(fs::read(&precious).unwrap().len(), 100);
+}
+
+#[test]
+fn reaper_big_files_first_keeps_links_targets_and_hard_links() {
+    // Big files are unlinked in a pass of their own: it must be as careful as the full one.
+    const BIG: usize = 2_000_000;
+    let fx = Fx::new("reap-big");
+    let keep = Fx::new("reap-big-keep");
+    let behind_dir = keep.file("precious/big.bin", BIG);
+    let behind_file = keep.file("single.bin", BIG);
+    let shared = keep.file("store/shared.bin", BIG);
+    let nm = fx.project("a", 2, 2);
+    fx.file("a/node_modules/pkg0/native.node", BIG);
+    symlink(keep.p("precious"), nm.join("pkg0/dirlink")).unwrap();
+    symlink(&behind_file, nm.join("pkg1/filelink")).unwrap();
+    fs::hard_link(&shared, nm.join("pkg1/hard.bin")).unwrap();
+    let (_, code) = fx.json(&["delete", &s(&nm)]);
+    assert_eq!(code, 0);
+    assert!(wait_trash_empty(&fx.trash(), WAIT));
+    for f in [&behind_dir, &behind_file, &shared] {
+        assert_eq!(fs::read(f).unwrap().len(), BIG, "{f:?}");
+    }
 }
 
 #[test]

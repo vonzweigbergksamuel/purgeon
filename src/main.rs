@@ -405,7 +405,8 @@ WHAT TO FIND
       --no-ignore-default   Also look inside .git, .Trash, Library/Caches etc.
       --include-sensitive   Also show folders apps need (inside ~/Library,
                             .app bundles, editor extensions, global npm); ⚠
-      --no-size             Don't compute sizes (fastest)
+      --no-size             Don't compute sizes (fastest; also for delete-all,
+                            which then reports 0 bytes freed)
       --no-index            Walk the whole tree. Default on macOS: after a first
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
@@ -972,6 +973,8 @@ enum Job {
     Scan(PathBuf, Loc),
     Size(Arc<Found>, Loc),
     Remove(Arc<RmNode>),
+    /// First pass of the reaper: unlink only the big files below this directory.
+    Big(Loc),
 }
 
 /// One directory being deleted. It is removed (rmdir) once all of its children are gone.
@@ -1100,6 +1103,7 @@ fn worker(sh: Arc<Shared>) {
             Job::Scan(dir, loc) => scan(&sh, &dir, loc, &mut buf, &mut local),
             Job::Size(found, loc) => size(&sh, found, loc, &mut buf, &mut local),
             Job::Remove(node) => remove(&sh, node, &mut buf, &mut local),
+            Job::Big(loc) => remove_big(&sh, loc, &mut buf, &mut local),
         }
         sh.finish_one();
         sh.share(&mut local);
@@ -1209,6 +1213,38 @@ fn size(sh: &Shared, found: Arc<Found>, loc: Loc, buf: &mut lister::Buf, local: 
     }
 }
 
+/// Files at least this big go first when the trash is emptied.
+const BIG_FILE: u64 = 256 * 1024;
+
+/// Unlink the big files of one directory and queue its subdirectories. In real installs
+/// half of the bytes sit in well under 1 % of the files, so this gives most of the space
+/// back long before every small file is unlinked. Errors are left to the full pass.
+/// Same safety as `remove`: opened with O_NOFOLLOW relative to the parent, links not followed.
+fn remove_big(sh: &Shared, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
+    let Ok(fd) = lister::open_dir(&loc) else {
+        return;
+    };
+    drop(loc);
+    let mut big: Vec<CString> = Vec::new();
+    let mut dirs: Vec<Vec<u8>> = Vec::new();
+    let _ = lister::list_fd(&fd, buf, true, |name, is_dir, alloc| {
+        if is_dir {
+            dirs.push(name.to_vec());
+        } else if alloc >= BIG_FILE {
+            big.extend(CString::new(name));
+        }
+    });
+    for f in &big {
+        let _ = unlink_at(&fd, f, 0);
+    }
+    if !dirs.is_empty() {
+        let fd = Arc::new(fd);
+        for d in dirs {
+            sh.spawn(Job::Big(Loc::child(&fd, &d)), local);
+        }
+    }
+}
+
 /// Delete one directory: unlink its files, queue its subdirectories, rmdir when they are done.
 /// Opening uses O_NOFOLLOW relative to the parent fd, and symlinks are unlinked, never followed.
 fn remove(sh: &Shared, node: Arc<RmNode>, buf: &mut lister::Buf, local: &mut Vec<Job>) {
@@ -1288,6 +1324,8 @@ enum Start {
     Measure(Vec<PathBuf>),
     /// Delete these folders, all at once (ids = their index).
     Remove(Vec<PathBuf>),
+    /// Unlink only the big files below these folders (the reaper's first pass).
+    RemoveBig(Vec<PathBuf>),
     /// Report what the change journal says is unchanged, and walk only what changed.
     Incremental(index::Plan),
 }
@@ -1322,7 +1360,7 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
 const DELETE_THREADS: usize = 16;
 
 fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
-    let is_remove = matches!(start, Start::Remove(_));
+    let is_remove = matches!(start, Start::Remove(_) | Start::RemoveBig(_));
     let known: HashSet<PathBuf> = match &start {
         Start::Incremental(p) => p
             .known
@@ -1400,6 +1438,11 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
                 sh.push(Job::Remove(node));
             }
         }
+        Start::RemoveBig(paths) => {
+            for path in paths {
+                sh.push(Job::Big(Loc::root(&path)));
+            }
+        }
         Start::Measure(paths) => {
             sh.next_id.store(paths.len(), SeqCst);
             for (id, path) in paths.into_iter().enumerate() {
@@ -1414,7 +1457,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
     }
     let t0 = Instant::now();
     // unlink(2) mostly waits on the file system: more threads than CPUs keep it busy
-    // (~25 % faster than 6 in our measurements, also with 4 CPUs).
+    // (~25 % faster than 6 on a small tree on Linux with 4 CPUs).
     let threads = if is_remove && !opts.threads_set {
         opts.threads.max(DELETE_THREADS)
     } else {
@@ -1732,6 +1775,11 @@ mod trash {
                     .partition(|p| fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false));
                 for o in other {
                     let _ = fs::remove_file(o);
+                }
+                if stuck == 0 {
+                    let (tx, rx) = channel();
+                    start_search(opts.clone(), tx, Start::RemoveBig(dirs.clone()));
+                    while !matches!(rx.recv(), Ok(Event::ScanDone(_)) | Err(_)) {}
                 }
                 let res = remove_many(opts, &dirs);
                 let failed: Vec<&PathBuf> = dirs

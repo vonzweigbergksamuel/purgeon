@@ -15,7 +15,7 @@ purgeon delete <path>... --json      # agent-safe delete
 
 ## How it is fast
 
-- **Deleting is a rename.** `delete`, `delete-all` and the TUI move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)` per folder, so the folder is gone from the project at once. A detached `purgeon __reap` process then frees the space in parallel. `--wait` deletes in place instead and returns once the space is free. The reaper only ever empties folders named `.purgeon-trash` that hold the marker file, never follows symlinks, and an interrupted reaper is resumed by the next purgeon command.
+- **Deleting is a rename.** `delete`, `delete-all` and the TUI move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)` per folder, so the folder is gone from the project at once. A detached `purgeon __reap` process then frees the space in parallel, big files first. `--wait` deletes in place instead and returns once the space is free. The reaper only ever empties folders named `.purgeon-trash` that hold the marker file, never follows symlinks, and an interrupted reaper is resumed by the next purgeon command.
 - **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the index is more than 3 days old, or you pass `--no-index`, `--no-cache` or `--no-size`. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
@@ -39,7 +39,28 @@ Each metric is reported on its own. Some are limited by the file system, and tho
 
 ### Synthetic fixture, macOS (GitHub runner, arm64)
 
-MACOS_TABLE
+`bench/bench.sh large 1`: the same tree, **one run** on a shared runner with a slow and noisy disk. Measured before the reaper got 16 threads and its big-files-first pass.
+
+| metric | npkill 1.0.0 | purgeon | `rm -rf` | speedup |
+|---|---|---|---|---|
+| cold scan | 10.1 s | **6.2 s** | – | 1.6x |
+| warm rescan, change journal | 16.6 s | **0.096 s** | – | 173x |
+| warm rescan, `--no-index` (size cache only) | 16.6 s | **0.053 s** | – | 314x |
+| `delete-all`: until the command returns | 11.7 s | **3.2 s** | 15.3 s | 3.7x |
+| `delete-all` after a scan: until the command returns | 11.7 s | **0.12 s** | – | 95x |
+| until the disk space is actually free | **17.0 s** | 18.6 s | 23.5 s | 0.9x |
+
+The journal has a fixed cost (~0.1 s here), so on a small tree like this one the plain walk is faster. The journal is meant for big trees such as a home folder, where the walk itself takes seconds.
+
+### How soon the space comes back, real packages, Linux
+
+In a real install (Next, MUI, TypeScript, webpack, Prisma, …: 55k files, 1.09 GB) half of the bytes sit in 0.3 % of the files. The reaper unlinks files of 256 KB and up first. `bench/space_curve.py`, medians of 3-4 runs:
+
+| | npkill 1.0.0 | purgeon | `rm -rf` | speedup |
+|---|---|---|---|---|
+| half of the space is free | 6.6 s | **0.15 s** | 5.9 s | 43x |
+
+Freeing the rest is bound by the file system, and too noisy on this disk to claim a difference.
 
 ### Home folder (MacBook, ~/, 805 node_modules, 171 GB), before this change
 
@@ -53,10 +74,12 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 
 ### What is and is not 100x
 
-- **Deleting, as you experience it: yes.** The command returns, and the folders are gone from your projects, 140x sooner than npkill on a cold cache and ~1600x sooner after a scan.
-- **Rescans: yes on macOS** (the journal makes them independent of tree size), **65x on Linux** (size cache only).
-- **Cold first scan: no.** It has to read every directory (4x here; 2.6x on the old home-folder run).
-- **The disk space coming back: no.** Unlinking ~190k files takes as long as the file system needs, for purgeon, npkill and `rm -rf` alike. purgeon just does it in the background.
+- **Folders gone and command back, after a scan: yes.** ~1600x on Linux, 95x on the macOS runner. Deleting from the TUI is the same rename.
+- **The same with nothing cached: 140x on Linux, but 3.7x on macOS,** because every folder is measured first. `delete-all --no-size` skips that (3 ms instead of 55 ms on a 42k-file tree on Linux); sizes are then reported as 0.
+- **Half of the disk space back: 43x** with real packages. Trees without big files gain nothing here.
+- **All of the disk space back: no, about 1x.** Every file has to be unlinked, whichever tool does it.
+- **Cold first scan: no, 1.6-4x.** Every directory has to be read.
+- **Warm rescans: 65x on Linux, 173x on the macOS runner.**
 
 ## Parity with npkill 1.0
 
@@ -79,11 +102,12 @@ Agent skill: `skills/purgeon/SKILL.md` (copy it to `~/.claude/skills/purgeon/`).
 
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # 44 tests of our own (~0.5 s)
+cargo test --test cli          # 46 tests of our own (~0.5 s)
 cargo test --bin purgeon       # 20 unit tests (the incremental planner, on every OS)
 cargo test --test incremental  # 10 macOS tests against the real FSEvents journal
 cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, space freed: purgeon vs npkill vs rm -rf
+bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
 - **Every test builds its own fixture trees** in `$TMPDIR/purgeon-tests`. `HOME` and `XDG_CACHE_HOME` point inside the fixture, so no test ever reads your real files or cache. The benchmark only works in a fresh `mktemp` directory that has a sentinel file.
