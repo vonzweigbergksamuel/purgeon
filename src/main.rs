@@ -32,6 +32,8 @@ enum Mode {
     Scan,
     Delete,
     DeleteAll,
+    /// internal: free the space of folders moved into a trash folder
+    Reap,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -372,6 +374,10 @@ struct Opts {
     older_than_days: Option<u64>,
     limit: Option<usize>,
     paths: Vec<PathBuf>,
+    /// delete in place and wait, instead of move-to-trash + background reaper
+    wait: bool,
+    /// always walk the whole tree, ignore the change journal
+    no_index: bool,
 }
 
 const HELP: &str = "\
@@ -398,6 +404,7 @@ WHAT TO FIND
       --include-sensitive   Also show folders apps need (inside ~/Library,
                             .app bundles, editor extensions, global npm); ⚠
       --no-size             Don't compute sizes (fastest)
+      --no-index            Walk the whole tree (don't use the change journal)
       --no-cache            Re-measure everything (sizes of unchanged folders
                             are normally reused from ~/.cache/purgeon)
   -s, --sort size|path|age|none
@@ -417,6 +424,10 @@ DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
       --force               delete: allow paths not named TARGET or flagged risky
+      --wait                Delete in place and wait until the space is free.
+                            Default: folders are moved into a trash folder on the
+                            same disk (instant) and a background process frees
+                            the space.
 
 AGENT USAGE
   purgeon scan ~/code --json --min-size 50MB
@@ -489,6 +500,8 @@ fn parse_args() -> Opts {
         older_than_days: None,
         limit: None,
         paths: Vec::new(),
+        wait: false,
+        no_index: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
@@ -502,6 +515,10 @@ fn parse_args() -> Opts {
         }
         Some("delete-all") => {
             o.mode = Mode::DeleteAll;
+            args.next();
+        }
+        Some("__reap") => {
+            o.mode = Mode::Reap;
             args.next();
         }
         Some("tui") => {
@@ -562,6 +579,8 @@ fn parse_args() -> Opts {
             "-a" | "--select-all" => o.select_all = true,
             "--no-size" | "--no-stats" => o.no_size = true,
             "--no-cache" => o.no_cache = true,
+            "--wait" => o.wait = true,
+            "--no-index" => o.no_index = true,
             "--npkill-format" => o.npkill_format = true,
             "-e" | "--hide-errors" => {}
             "-E" | "--exclude" => o.excludes.extend(
@@ -620,7 +639,9 @@ fn parse_args() -> Opts {
     if o.mode == Mode::Tui && !interactive {
         o.mode = Mode::Scan;
     }
-    if o.mode == Mode::Delete {
+    if o.mode == Mode::Reap {
+        o.paths = positional.into_iter().map(PathBuf::from).collect();
+    } else if o.mode == Mode::Delete {
         if positional.is_empty() {
             die("delete needs at least one PATH")
         }
@@ -1076,7 +1097,7 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
             && (o.include_sensitive || !sensitive_dir(o, dir, name))
     };
     let _ = lister::list_fd(&fd, buf, false, |name, is_dir, _| {
-        if !is_dir || o.excludes.iter().any(|e| e == name) {
+        if !is_dir || name == trash::MARK.as_bytes() || o.excludes.iter().any(|e| e == name) {
             return;
         }
         if let Some(ti) = o.targets.iter().position(|t| t.name == name) {
@@ -1337,6 +1358,215 @@ fn remove_many(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
     res
 }
 
+/// Delete `paths`. Unless `--wait`, each folder is renamed into a trash folder on the
+/// same filesystem (one syscall, instant) and a detached background process frees the
+/// space. Folders that cannot be moved are deleted in place, as with `--wait`.
+fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
+    if opts.wait {
+        return remove_many(opts, paths);
+    }
+    let mut res: Vec<Result<(), String>> = Vec::with_capacity(paths.len());
+    let mut in_place: Vec<usize> = Vec::new();
+    let mut trash_dirs: Vec<PathBuf> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        match trash::move_in(p) {
+            Ok(t) => {
+                if !trash_dirs.contains(&t) {
+                    trash_dirs.push(t);
+                }
+                res.push(Ok(()));
+            }
+            Err(_) => {
+                in_place.push(i);
+                res.push(Err(String::new()));
+            }
+        }
+    }
+    if !trash_dirs.is_empty() {
+        trash::spawn_reaper(&trash_dirs);
+    }
+    if !in_place.is_empty() {
+        let slow: Vec<PathBuf> = in_place.iter().map(|&i| paths[i].clone()).collect();
+        for (i, r) in in_place.into_iter().zip(remove_many(opts, &slow)) {
+            res[i] = r;
+        }
+    }
+    res
+}
+
+/// Trash folders are named `.purgeon-trash` and hold a marker file of the same name.
+/// The reaper only ever deletes entries of a folder that has both.
+mod trash {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+
+    pub const MARK: &str = ".purgeon-trash";
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" {
+        fn setsid() -> c_int;
+        fn flock(fd: c_int, op: c_int) -> c_int;
+    }
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    fn home_trash() -> Option<PathBuf> {
+        cache::dir().map(|d| d.join(MARK))
+    }
+
+    fn ensure(dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let m = dir.join(MARK);
+        if !m.is_file() {
+            fs::write(
+                &m,
+                "purgeon: everything else in this folder is being deleted in the background\n",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A trash folder on the same filesystem as `p` (rename cannot cross filesystems):
+    /// the one in purgeon's cache folder, or else one next to `p`.
+    fn dir_for(p: &Path) -> io::Result<PathBuf> {
+        let parent = p.parent().ok_or_else(|| io::Error::other("no parent"))?;
+        let dev = fs::symlink_metadata(parent)?.dev();
+        if let Some(t) = home_trash() {
+            if ensure(&t).is_ok() && fs::metadata(&t).map(|m| m.dev()).ok() == Some(dev) {
+                return Ok(t);
+            }
+        }
+        let t = parent.join(MARK);
+        ensure(&t)?;
+        Ok(t)
+    }
+
+    /// Rename `p` into a trash folder; returns that trash folder.
+    pub fn move_in(p: &Path) -> io::Result<PathBuf> {
+        let t = dir_for(p)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dest = t.join(format!(
+            "{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, SeqCst)
+        ));
+        // rename(2) moves a symlink itself, never what it points to.
+        fs::rename(p, &dest)?;
+        Ok(t)
+    }
+
+    /// Start a detached `purgeon __reap DIR...` that outlives this process.
+    pub fn spawn_reaper(dirs: &[PathBuf]) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut c = Command::new(exe);
+        c.arg("__reap")
+            .args(dirs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            c.pre_exec(|| {
+                setsid();
+                Ok(())
+            });
+        }
+        if let Ok(mut child) = c.spawn() {
+            // Reap the zombie if we are still around when it finishes (TUI).
+            thread::spawn(move || child.wait());
+        }
+    }
+
+    /// Finish what an earlier run left (e.g. after a reboot).
+    pub fn resume_leftovers() {
+        let Some(t) = home_trash() else { return };
+        let Ok(rd) = fs::read_dir(&t) else { return };
+        if rd.flatten().any(|e| e.file_name() != MARK) {
+            spawn_reaper(&[t]);
+        }
+    }
+
+    /// Make every directory below `p` writable again so its entries can be unlinked.
+    /// Only directories are touched (never files: they may have other hard links).
+    fn unlock(p: &Path) {
+        let Ok(m) = fs::symlink_metadata(p) else {
+            return;
+        };
+        if !m.is_dir() {
+            return;
+        }
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.mode() & 0o7777 | 0o700));
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                unlock(&e.path());
+            }
+        }
+    }
+
+    pub fn reap(opts: &Arc<Opts>) -> i32 {
+        for d in &opts.paths {
+            if d.file_name() != Some(OsStr::new(MARK)) || !d.join(MARK).is_file() {
+                continue; // not a trash folder: never touch it
+            }
+            let Ok(lock) = fs::File::open(d.join(MARK)) else {
+                continue;
+            };
+            if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                continue; // another reaper is on it
+            }
+            let mut stuck = 0;
+            loop {
+                let Ok(rd) = fs::read_dir(d) else { break };
+                let entries: Vec<PathBuf> = rd
+                    .flatten()
+                    .filter(|e| e.file_name() != MARK)
+                    .map(|e| e.path())
+                    .collect();
+                if entries.is_empty() {
+                    break;
+                }
+                let (dirs, other): (Vec<PathBuf>, Vec<PathBuf>) = entries
+                    .into_iter()
+                    .partition(|p| fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false));
+                for o in other {
+                    let _ = fs::remove_file(o);
+                }
+                let res = remove_many(opts, &dirs);
+                let failed: Vec<&PathBuf> = dirs
+                    .iter()
+                    .zip(&res)
+                    .filter(|(_, r)| r.is_err())
+                    .map(|(p, _)| p)
+                    .collect();
+                if failed.is_empty() {
+                    stuck = 0;
+                } else {
+                    failed.into_iter().for_each(|p| unlock(p));
+                    stuck += 1;
+                    if stuck > 2 {
+                        break;
+                    }
+                }
+            }
+            // A trash folder next to a project is removed when it is empty.
+            if Some(d) != home_trash().as_ref() {
+                let _ = fs::remove_file(d.join(MARK));
+                if fs::remove_dir(d).is_err() {
+                    let _ = ensure(d);
+                }
+            }
+        }
+        0
+    }
+}
+
 // ───────────────────────────── shared helpers ─────────────────────────────
 
 fn human(bytes: u64) -> String {
@@ -1538,6 +1768,10 @@ mod cache {
         ".yarn-state.yml",
         ".yarn-integrity",
     ];
+
+    pub fn dir() -> Option<PathBuf> {
+        file().and_then(|f| f.parent().map(Path::to_path_buf))
+    }
 
     fn file() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CACHE_HOME")
@@ -1870,7 +2104,7 @@ fn delete_and_report(
     let t0 = Instant::now();
     if !opts.dry_run {
         let paths: Vec<PathBuf> = candidates.iter().map(|h| h.path.clone()).collect();
-        for (h, r) in candidates.iter().zip(remove_many(opts, &paths)) {
+        for (h, r) in candidates.iter().zip(delete_paths(opts, &paths)) {
             match r {
                 Ok(()) => deleted.push(h),
                 Err(e) => failed.push((h, e)),
@@ -1932,17 +2166,22 @@ fn delete_and_report(
             );
         } else {
             eprintln!(
-                "deleted {} folders, freed {} in {:.0?}",
+                "deleted {} folders, freed {} in {:.0?}{}",
                 deleted.len(),
                 human(freed),
-                t0.elapsed()
+                t0.elapsed(),
+                if opts.wait {
+                    ""
+                } else {
+                    " (disk space is released in the background)"
+                }
             );
         }
     } else {
         let list = |v: Vec<String>| v.join(",");
         let _ = writeln!(out,
-            "{{\"dry_run\":{},\"freed_bytes\":{},\"freed\":{},\"would_free_bytes\":{},\"elapsed_ms\":{},\"deleted\":[{}],\"would_delete\":[{}],\"refused\":[{}],\"failed\":[{}]}}",
-            opts.dry_run, freed, json_str(&human(freed)), would, t0.elapsed().as_millis(),
+            "{{\"dry_run\":{},\"background\":{},\"freed_bytes\":{},\"freed\":{},\"would_free_bytes\":{},\"elapsed_ms\":{},\"deleted\":[{}],\"would_delete\":[{}],\"refused\":[{}],\"failed\":[{}]}}",
+            opts.dry_run, !opts.wait && !opts.dry_run, freed, json_str(&human(freed)), would, t0.elapsed().as_millis(),
             list(deleted.iter().map(|h| h.json()).collect()),
             list(if opts.dry_run { candidates.iter().map(|h| h.json()).collect() } else { vec![] }),
             list(refused.iter().map(|(p, r)| format!("{{\"path\":{},\"reason\":{}}}", json_str(&p.to_string_lossy()), json_str(r))).collect()),
@@ -2160,7 +2399,7 @@ impl Tui {
                 return;
             }
             let paths: Vec<PathBuf> = batch.iter().map(|b| b.1.clone()).collect();
-            for ((id, _), r) in batch.into_iter().zip(remove_many(&opts, &paths)) {
+            for ((id, _), r) in batch.into_iter().zip(delete_paths(&opts, &paths)) {
                 let _ = tx.send(Event::Deleted(id, r));
             }
         });
@@ -2690,11 +2929,15 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
 fn main() {
     raise_fd_limit();
     let opts = Arc::new(parse_args());
+    if opts.mode != Mode::Reap && !opts.dry_run {
+        trash::resume_leftovers();
+    }
     let code = match opts.mode {
         Mode::Tui => run_tui(opts),
         Mode::Scan => run_scan(&opts),
         Mode::Delete => run_delete(&opts),
         Mode::DeleteAll => run_delete_all(&opts),
+        Mode::Reap => trash::reap(&opts),
     };
     std::process::exit(code)
 }
