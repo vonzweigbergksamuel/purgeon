@@ -21,7 +21,7 @@ The deletion rules are the product's core promise. Keep them intact:
 
 - **Zero crate dependencies.** OS APIs are declared by hand with `extern "C"`: `getattrlistbulk`, `openat` and `unlinkat`, and FSEvents. `ci.sh` and CI fail on any dependency.
 - **One file.** `src/main.rs` holds everything, in sections marked by `// ─── name ───` banners.
-- **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.rs` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures. `analysis/npkill/RULES.md` lists every npkill rule and purgeon's status for it. Update that file when behaviour changes on purpose.
+- **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.rs` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
 - **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Some of these are filesystem-bound; say so instead of folding them into one speedup number.
 
 ## Done means
