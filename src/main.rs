@@ -1937,12 +1937,16 @@ mod index {
         {
             return None;
         }
+        // Fewer events to replay: purgeon's own trash, and ~/Library (never walked).
+        let cache_dir = cache::dir().map(|d| fs::canonicalize(&d).unwrap_or(d));
         let mut exclude: Vec<PathBuf> = Vec::new();
-        if let Some(d) = cache::dir() {
-            exclude.push(fs::canonicalize(&d).unwrap_or(d).join(trash::MARK));
+        if let Some(d) = &cache_dir {
+            exclude.push(d.join(trash::MARK));
         }
         if let Some(lib) = o.home_library.as_ref().filter(|_| !o.include_sensitive) {
-            if lib.starts_with(&o.root) && lib != &o.root {
+            // never the cache folder itself: the replay's barrier file is written there
+            let holds_cache = cache_dir.as_ref().is_some_and(|d| d.starts_with(lib));
+            if lib.starts_with(&o.root) && lib != &o.root && !holds_cache {
                 exclude.push(lib.clone());
             }
         }
@@ -2311,7 +2315,7 @@ mod index {
         }
 
         /// Most events one replay may collect before giving up (memory bound).
-        const MAX_EVENTS: usize = 4_000_000;
+        const MAX_EVENTS: usize = 500_000;
 
         #[derive(Default)]
         struct State {
