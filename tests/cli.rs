@@ -7,6 +7,8 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::time::Duration;
 
+const WAIT: Duration = Duration::from_secs(20);
+
 fn s(p: &std::path::Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -436,35 +438,42 @@ fn force_allows_risky_but_never_symlinks() {
 #[test]
 fn deleting_never_follows_symlinks_inside_the_folder() {
     // The single most important safety property: content reachable through a
-    // symlink inside node_modules must survive.
-    let fx = Fx::new("inner-link");
-    let nm = fx.project("a", 2, 2);
-    let keep = Fx::new("inner-link-keep");
-    let precious_dir = keep.dir("precious");
-    let precious_file = keep.file("precious/data.txt", 100);
-    let precious_single = keep.file("single.txt", 100);
-    symlink(&precious_dir, nm.join("linked-dir")).unwrap();
-    symlink(&precious_dir, nm.join("pkg0/lib/linked-dir")).unwrap();
-    symlink(&precious_single, nm.join("pkg1/linked-file")).unwrap();
-    let (_, code) = fx.json(&["delete", &s(&nm)]);
-    assert_eq!(code, 0);
-    assert!(!exists(&nm));
-    assert!(
-        exists(&precious_file) && exists(&precious_single),
-        "symlink target was deleted!"
-    );
+    // symlink inside node_modules must survive, in place (--wait) and after the
+    // background reaper has emptied the trash.
+    for mode in [&["--wait"][..], &[][..]] {
+        let fx = Fx::new("inner-link");
+        let nm = fx.project("a", 2, 2);
+        let keep = Fx::new("inner-link-keep");
+        let precious_dir = keep.dir("precious");
+        let precious_file = keep.file("precious/data.txt", 100);
+        let precious_single = keep.file("single.txt", 100);
+        symlink(&precious_dir, nm.join("linked-dir")).unwrap();
+        symlink(&precious_dir, nm.join("pkg0/lib/linked-dir")).unwrap();
+        symlink(&precious_single, nm.join("pkg1/linked-file")).unwrap();
+        let (_, code) = fx.json(&[&["delete", &s(&nm)][..], mode].concat());
+        assert_eq!(code, 0);
+        assert!(!exists(&nm));
+        assert!(wait_trash_empty(&fx.trash(), WAIT), "reaper did not finish");
+        assert!(
+            exists(&precious_file) && exists(&precious_single),
+            "symlink target was deleted! ({mode:?})"
+        );
+    }
 }
 
 #[test]
 fn deleting_with_hardlinks_keeps_the_other_link() {
-    let fx = Fx::new("hardlink");
-    let nm = fx.project("a", 1, 1);
-    let keep = Fx::new("hardlink-keep");
-    let original = keep.file("store/file.js", 500);
-    fs::hard_link(&original, nm.join("pkg0/lib/hard.js")).unwrap();
-    let (_, code) = fx.json(&["delete", &s(&nm)]);
-    assert_eq!(code, 0);
-    assert_eq!(fs::read(&original).unwrap().len(), 500);
+    for mode in [&["--wait"][..], &[][..]] {
+        let fx = Fx::new("hardlink");
+        let nm = fx.project("a", 1, 1);
+        let keep = Fx::new("hardlink-keep");
+        let original = keep.file("store/file.js", 500);
+        fs::hard_link(&original, nm.join("pkg0/lib/hard.js")).unwrap();
+        let (_, code) = fx.json(&[&["delete", &s(&nm)][..], mode].concat());
+        assert_eq!(code, 0);
+        assert!(wait_trash_empty(&fx.trash(), WAIT), "reaper did not finish");
+        assert_eq!(fs::read(&original).unwrap().len(), 500, "{mode:?}");
+    }
 }
 
 #[test]
@@ -514,14 +523,217 @@ fn delete_reports_partial_failure() {
     let a = fx.project("a", 2, 2);
     let locked = a.join("pkg0/lib");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-    let (j, code) = fx.json(&["delete", &s(&a)]);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let (j, code) = fx.json(&["delete", "--wait", &s(&a)]);
+    assert!(!j.get("background").bool());
     if unsafe_is_root() {
         return; // root can delete anyway
     }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code, 1);
     assert_eq!(j.get("failed").arr().len(), 1);
     assert!(exists(&locked));
+}
+
+// ───────────── background deletion (trash + reaper) ─────────────
+
+#[test]
+fn background_delete_is_instant_and_the_reaper_frees_the_space() {
+    let fx = Fx::new("bg");
+    let a = fx.project("a", 5, 20);
+    let b = fx.project("b", 2, 2);
+    let size = du_files(&a);
+    let (j, code) = fx.json(&["delete", &s(&a)]);
+    assert_eq!(code, 0);
+    assert!(j.get("background").bool());
+    assert_eq!(j.get("freed_bytes").u64(), size);
+    // gone from the project right away …
+    assert!(!exists(&a));
+    assert!(exists(&fx.p("a/package.json")) && exists(&b));
+    // … moved into the trash folder in the (fixture) cache, which has a marker file …
+    assert!(fx.trash().join(".purgeon-trash").is_file());
+    // … and the detached reaper empties it.
+    assert!(wait_trash_empty(&fx.trash(), WAIT), "trash not emptied");
+    assert!(exists(&b) && du_files(&b) > 0);
+    // no trash folder is ever left next to the project in this case
+    assert!(!exists(&fx.p("a/.purgeon-trash")));
+}
+
+#[test]
+fn delete_all_in_background() {
+    let fx = Fx::new("bg-all");
+    let ps: Vec<_> = (0..8).map(|i| fx.project(&format!("p{i}"), 2, 3)).collect();
+    let (j, code) = fx.json(&["delete-all", "-y", "-t", "node_modules"]);
+    assert_eq!(code, 0);
+    assert!(j.get("background").bool());
+    assert_eq!(j.get("deleted").arr().len(), 8);
+    assert!(ps.iter().all(|p| !exists(p)));
+    assert!(wait_trash_empty(&fx.trash(), WAIT));
+    // a scan afterwards finds nothing (and never reports the trash)
+    let (j, _) = fx.json(&["scan", "-t", "node_modules"]);
+    assert_eq!(j.get("count").u64(), 0);
+}
+
+#[test]
+fn wait_deletes_in_place_without_a_trash() {
+    let fx = Fx::new("wait");
+    let a = fx.project("a", 3, 3);
+    let size = du_files(&a);
+    let (j, code) = fx.json(&["delete", "--wait", &s(&a)]);
+    assert_eq!(code, 0);
+    assert!(!j.get("background").bool());
+    assert_eq!(j.get("freed_bytes").u64(), size);
+    assert!(!exists(&a));
+    assert!(!exists(&fx.trash()));
+    assert!(!exists(&fx.p("a/.purgeon-trash")));
+}
+
+#[test]
+fn sibling_trash_when_the_cache_folder_is_unusable() {
+    // XDG_CACHE_HOME is a regular file, so no trash folder can be made there:
+    // the folder is moved into a trash folder next to it, which the reaper
+    // empties and then removes.
+    let fx = Fx::new("sibling");
+    let a = fx.project("a", 3, 5);
+    let b = fx.project("b", 1, 1);
+    let bogus = fx.root.join("not-a-dir");
+    fs::write(&bogus, "x").unwrap();
+    let out = fx.run_env(
+        &fx.work(),
+        &["delete", &s(&a), "--json"],
+        &[("XDG_CACHE_HOME", &bogus)],
+    );
+    let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(j.get("background").bool());
+    assert!(!exists(&a));
+    let sib = fx.p("a/.purgeon-trash");
+    assert!(wait_gone(&sib, WAIT), "sibling trash not removed");
+    assert!(exists(&fx.p("a/package.json")) && exists(&b));
+    assert_eq!(fs::read(&bogus).unwrap(), b"x");
+}
+
+#[test]
+fn scans_never_report_or_enter_trash_folders() {
+    let fx = Fx::new("skip-trash");
+    let t = fx.dir("a/.purgeon-trash");
+    fs::write(t.join(".purgeon-trash"), "marker").unwrap();
+    fx.project("a/.purgeon-trash/123", 1, 1);
+    fx.dir("a/.purgeon-trash/node_modules");
+    let (j, _) = fx.json(&["scan", "-t", "node_modules", "--no-ignore-default"]);
+    assert_eq!(j.get("count").u64(), 0);
+}
+
+#[test]
+fn reaper_never_touches_a_folder_without_the_marker() {
+    let fx = Fx::new("reap-safety");
+    // right name, no marker
+    let no_mark = fx.dir("x/.purgeon-trash");
+    fx.file("x/.purgeon-trash/keep/a.js", 10);
+    // marker, wrong name
+    let wrong = fx.dir("y/trash");
+    fx.file("y/trash/.purgeon-trash", 5);
+    fx.file("y/trash/keep/b.js", 10);
+    // marker is a symlink to a file, not a file
+    let fake = fx.dir("z/.purgeon-trash");
+    let real_file = fx.file("z/realfile", 5);
+    symlink(&real_file, fake.join(".purgeon-trash")).unwrap();
+    fx.file("z/.purgeon-trash/keep/c.js", 10);
+    // the trash folder itself is a symlink to a real trash folder
+    let real = fx.dir("w/real");
+    fx.file("w/real/.purgeon-trash", 5);
+    fx.file("w/real/keep/d.js", 10);
+    symlink(&real, fx.p("w/.purgeon-trash")).unwrap();
+    for d in [&no_mark, &wrong, &fake, &fx.p("w/.purgeon-trash")] {
+        let out = fx.run(&["__reap", &s(d)]);
+        assert!(out.status.success());
+    }
+    assert!(exists(&fx.p("x/.purgeon-trash/keep/a.js")));
+    assert!(exists(&fx.p("y/trash/keep/b.js")));
+    assert!(exists(&fx.p("z/.purgeon-trash/keep/c.js")));
+    assert!(exists(&fx.p("z/realfile")));
+    assert!(exists(&fx.p("w/real/keep/d.js")));
+}
+
+#[test]
+fn reaper_unlinks_symlinks_in_the_trash_without_following_them() {
+    let fx = Fx::new("reap-links");
+    let keep = Fx::new("reap-links-keep");
+    let precious = keep.file("precious/data.txt", 100);
+    let t = fx.dir("t/.purgeon-trash");
+    fs::write(t.join(".purgeon-trash"), "marker").unwrap();
+    symlink(keep.p("precious"), t.join("1-dirlink")).unwrap();
+    symlink(&precious, t.join("2-filelink")).unwrap();
+    fx.file("t/.purgeon-trash/3-dir/x.js", 10);
+    symlink(keep.p("precious"), t.join("3-dir/inner-link")).unwrap();
+    assert!(fx.run(&["__reap", &s(&t)]).status.success());
+    assert!(trash_entries(&t).is_empty() || !exists(&t));
+    assert_eq!(fs::read(&precious).unwrap().len(), 100);
+}
+
+#[test]
+fn reaper_unlocks_read_only_folders() {
+    let fx = Fx::new("reap-ro");
+    let a = fx.project("a", 2, 2);
+    for d in ["pkg0/lib", "pkg0", "pkg1/lib"] {
+        fs::set_permissions(a.join(d), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let (j, code) = fx.json(&["delete", &s(&a)]);
+    assert_eq!(code, 0, "{j:?}");
+    assert!(!exists(&a));
+    assert!(
+        wait_trash_empty(&fx.trash(), WAIT),
+        "read-only folder left in trash"
+    );
+}
+
+#[test]
+fn read_only_top_folder_is_reported_not_lost() {
+    // Moving a read-only directory to another parent needs write access to it (Linux);
+    // then the in-place delete runs, and whatever it cannot delete is reported.
+    let fx = Fx::new("ro-top");
+    let a = fx.project("a", 1, 1);
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o555)).unwrap();
+    let (j, code) = fx.json(&["delete", &s(&a)]);
+    if unsafe_is_root() {
+        assert_eq!(code, 0);
+        return;
+    }
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap_or(());
+    let gone = !exists(&a);
+    // either it was moved (macOS allows it) and the reaper empties it, or it failed loudly
+    if gone {
+        assert_eq!(code, 0);
+        assert!(wait_trash_empty(&fx.trash(), WAIT));
+    } else {
+        assert_eq!(code, 1);
+        assert_eq!(j.get("failed").arr().len(), 1);
+    }
+}
+
+#[test]
+fn leftovers_are_resumed_at_startup() {
+    let fx = Fx::new("resume");
+    let keep = Fx::new("resume-keep");
+    let precious = keep.file("precious.txt", 100);
+    let t = fx.trash();
+    fs::create_dir_all(t.join("111-old/pkg/lib")).unwrap();
+    fs::write(t.join(".purgeon-trash"), "marker").unwrap();
+    fs::write(t.join("111-old/pkg/lib/a.js"), vec![b'x'; 5000]).unwrap();
+    symlink(&precious, t.join("111-old/pkg/link")).unwrap();
+    // any normal command notices the leftovers and starts a reaper
+    assert!(fx.run(&["scan"]).status.success());
+    assert!(wait_trash_empty(&t, WAIT), "leftovers not resumed");
+    assert!(t.join(".purgeon-trash").is_file(), "marker must stay");
+    assert_eq!(fs::read(&precious).unwrap().len(), 100);
+}
+
+#[test]
+fn dry_run_never_moves_anything_to_the_trash() {
+    let fx = Fx::new("dry-trash");
+    let a = fx.project("a", 1, 1);
+    fx.json(&["delete-all", "-y", "--dry-run", "-t", "node_modules"]);
+    assert!(exists(&a));
+    assert!(trash_entries(&fx.trash()).is_empty());
 }
 
 fn unsafe_is_root() -> bool {

@@ -898,7 +898,7 @@ mod lister {
         };
         let m = fs::symlink_metadata(&p)?;
         if !m.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::Other, "not a directory"));
+            return Err(io::Error::other("not a directory"));
         }
         Ok(fs::File::open(p)?.into())
     }
@@ -1512,8 +1512,12 @@ mod trash {
 
     pub fn reap(opts: &Arc<Opts>) -> i32 {
         for d in &opts.paths {
-            if d.file_name() != Some(OsStr::new(MARK)) || !d.join(MARK).is_file() {
-                continue; // not a trash folder: never touch it
+            // Only a real directory (not a symlink) named MARK that holds a regular
+            // marker file (not a symlink) is a trash folder; anything else is never touched.
+            let real_dir = fs::symlink_metadata(d).is_ok_and(|m| m.is_dir());
+            let marked = fs::symlink_metadata(d.join(MARK)).is_ok_and(|m| m.is_file());
+            if d.file_name() != Some(OsStr::new(MARK)) || !real_dir || !marked {
+                continue;
             }
             let Ok(lock) = fs::File::open(d.join(MARK)) else {
                 continue;

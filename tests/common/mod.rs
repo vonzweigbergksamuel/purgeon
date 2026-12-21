@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_purgeon");
 
@@ -79,14 +80,26 @@ impl Fx {
     }
 
     pub fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(args)
+        self.run_env(cwd, args, &[])
+    }
+
+    /// Run with extra environment variables (on top of the sandboxed HOME / XDG_CACHE_HOME).
+    pub fn run_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        let mut c = Command::new(BIN);
+        c.args(args)
             .current_dir(cwd)
             .env("HOME", self.root.join("home"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env_remove("NO_COLOR")
-            .output()
-            .expect("run purgeon")
+            .env_remove("NO_COLOR");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().expect("run purgeon")
+    }
+
+    /// purgeon's trash folder inside this fixture's cache.
+    pub fn trash(&self) -> PathBuf {
+        self.root.join("cache/purgeon/.purgeon-trash")
     }
 
     /// Run with `--json` and parse stdout.
@@ -105,8 +118,48 @@ impl Fx {
     }
 }
 
+/// Entries of a trash folder other than its marker file (empty if it does not exist).
+pub fn trash_entries(t: &Path) -> Vec<PathBuf> {
+    fs::read_dir(t)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name() != ".purgeon-trash")
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Wait until the background reaper has emptied (or removed) trash folder `t`.
+pub fn wait_trash_empty(t: &Path, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if trash_entries(t).is_empty() {
+            return true;
+        }
+        if t0.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until `p` no longer exists.
+pub fn wait_gone(p: &Path, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    while exists(p) {
+        if t0.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 impl Drop for Fx {
     fn drop(&mut self) {
+        // Let a background reaper started by this test finish before removing the tree.
+        wait_trash_empty(&self.trash(), Duration::from_secs(10));
         // Make everything writable again (tests chmod things) and remove it.
         let _ = Command::new("chmod")
             .args(["-R", "u+rwx"])
