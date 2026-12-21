@@ -3,6 +3,8 @@ name = "purgeon"
 version = "0.1.0"
 edition = "2021"
 description = "Blazing-fast node_modules finder & killer (npkill alternative)"
+license = "MIT"
+repository = "https://github.com/vonzweigbergksamuel/purgeon"
 
 [dependencies]
 
