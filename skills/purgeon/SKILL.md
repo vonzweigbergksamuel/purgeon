@@ -16,7 +16,8 @@ purgeon scan ~/code --json --older-than 90          # projects untouched for 90+
 purgeon scan ~ --json -x -E Library,.Trash          # whole home, skip hidden + named folders
 ```
 
-Output: `{"root","count","total_bytes","total","elapsed_ms","results":[{"path","bytes","size","risky","project_mtime","age_days"}]}`.
+Output: `{"root","count","total_bytes","total","elapsed_ms","index","results":[{"path","bytes","size","risky","project_mtime","age_days"}]}`.
+`"index"` says how the scan was done: `"incremental"` (macOS: only what the file system's change journal reports as changed since the last scan of the same folder with the same options was looked at; usually well under a second), `"full"` (whole tree walked, index written for next time) or `"off"` (Linux, or `--no-index` / `--no-cache` / `--no-size`). Rescanning after a delete is cheap, so scan again rather than reasoning about what is left.
 `--ndjson` streams `{"event":"result",...}` per folder and ends with `{"event":"done",...}`.
 
 ## Delete
@@ -28,11 +29,14 @@ purgeon delete /abs/path/a/node_modules /abs/path/b/node_modules --json
 purgeon delete ... --dry-run --json                 # preview
 ```
 
-Output: `{"dry_run","freed_bytes","freed","deleted":[...],"refused":[{"path","reason"}],"failed":[{"path","error"}]}`.
+Output: `{"dry_run","background","freed_bytes","freed","deleted":[...],"refused":[{"path","reason"}],"failed":[{"path","error"}]}`.
+
+**Deletes finish in the background by default.** Each folder is renamed into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks), so it is gone from the project as soon as the command returns, and a detached `purgeon __reap` process frees the space afterwards (`"background": true`). `freed_bytes` is what *will* be freed; `df` catches up over the next seconds to minutes. Tell the user that. If the space must be free when the command returns (they are about to fill the disk, or you report `df` numbers), add `--wait`: the folders are deleted in place and `"background": false`. An interrupted reaper is resumed by the next purgeon command. Never delete or edit the `.purgeon-trash` folders yourself.
 
 - `delete` refuses symlinks, non-directories, folders not named the target (`node_modules`), and `risky: true` paths (inside `~/Library`, `.app` bundles, global npm, editor extensions). Do not add `--force` unless the user explicitly asks to delete that specific path.
 - `delete-all DIR -y` deletes everything a scan would list (filters apply, risky paths skipped). Prefer `scan` + `delete` with explicit paths.
 - Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage.
 - What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`purgeon -p` lists them). Pass the same `-t`/`-p` to `delete`.
-- Sizes of unchanged folders come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers.
-- Deletion is permanent (no Trash). Reinstalling restores node_modules with `npm install` / `pnpm install`.
+- Sizes of unchanged folders come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers (this also walks the whole tree instead of using the change journal).
+- Deletion is permanent: `.purgeon-trash` is not a recycle bin, it is emptied right away. Reinstalling restores node_modules with `npm install` / `pnpm install`.
+- `delete` and `delete-all` check each folder again right before deleting it; one that changed since the scan (gone, replaced by a symlink, no longer a build folder) ends up in `failed`.

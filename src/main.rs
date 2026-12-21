@@ -404,9 +404,12 @@ WHAT TO FIND
       --include-sensitive   Also show folders apps need (inside ~/Library,
                             .app bundles, editor extensions, global npm); ⚠
       --no-size             Don't compute sizes (fastest)
-      --no-index            Walk the whole tree (don't use the change journal)
+      --no-index            Walk the whole tree. Default on macOS: after a first
+                            scan, rescans only look at what the file system's
+                            change journal (FSEvents) says has changed
       --no-cache            Re-measure everything (sizes of unchanged folders
-                            are normally reused from ~/.cache/purgeon)
+                            are normally reused from ~/.cache/purgeon; also
+                            turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
@@ -425,14 +428,16 @@ DELETE OPTIONS
       --dry-run             Show what would be deleted, delete nothing
       --force               delete: allow paths not named TARGET or flagged risky
       --wait                Delete in place and wait until the space is free.
-                            Default: folders are moved into a trash folder on the
-                            same disk (instant) and a background process frees
-                            the space.
+                            Default: each folder is moved into a trash folder on
+                            the same disk (instant: it is gone from the project
+                            at once) and a background process frees the space.
 
 AGENT USAGE
   purgeon scan ~/code --json --min-size 50MB
   purgeon delete ~/code/a/node_modules ~/code/b/node_modules --json
   Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
+  Deletes return before the disk space is free (JSON \"background\": true);
+  add --wait when the space must be free when the command returns.
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
@@ -4379,6 +4384,27 @@ mod tests {
         // unrelated paths elsewhere are ignored
         let other = Path::new("/somewhere/else/node_modules");
         assert!(plan_from(&o, index_of(&o), &[ev(other, CREATED | IS_DIR)]).is_some());
+    }
+
+    #[test]
+    fn folders_are_checked_again_right_before_deleting() {
+        let t = Tree::new("changed");
+        let nm = t.project("a", 1);
+        t.file("r/target/x", 10);
+        symlink(&nm, t.p("b-node_modules-link")).unwrap();
+        fs::create_dir_all(t.p("c")).unwrap();
+        symlink(&nm, t.p("c/node_modules")).unwrap();
+        let o = opts(&t, "node,rust");
+        assert_eq!(changed_reason(&o, &nm, true), None);
+        let why = |p: &Path| changed_reason(&o, p, true).unwrap_or_default();
+        assert!(why(&t.p("c/node_modules")).contains("symlink"));
+        assert!(why(&t.p("gone/node_modules")).contains("cannot access"));
+        assert!(why(&t.p("a/package.json")).contains("not a directory"));
+        assert!(why(&t.p("r/target")).contains("no longer")); // no Cargo.toml
+        assert!(why(&t.p("r")).contains("no longer")); // not a target name
+                                                       // `delete --force` may name any real directory, but never a symlink
+        assert_eq!(changed_reason(&o, &t.p("r"), false), None);
+        assert!(changed_reason(&o, &t.p("c/node_modules"), false).is_some());
     }
 
     #[test]

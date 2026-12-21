@@ -765,8 +765,14 @@ fn cache_is_reused_and_invalidated_by_installs() {
     let first = j1.get("total_bytes").u64();
     // Change contents without touching any signature input: cached (stale) size is reused …
     fs::write(a.join("pkg0/lib/f0.js"), vec![b'y'; 200_000]).unwrap();
-    let (j2, _) = fx.json(&["scan", "-t", "node_modules"]);
+    let (j2, _) = fx.json(&["scan", "-t", "node_modules", "--no-index"]);
     assert_eq!(j2.get("total_bytes").u64(), first, "cache should be used");
+    // … unless the change journal (macOS) saw the change: then it is measured again …
+    if cfg!(target_os = "macos") {
+        let (j, _) = fx.json(&["scan", "-t", "node_modules"]);
+        assert_eq!(j.get("index").str(), "incremental");
+        assert_eq!(j.get("total_bytes").u64(), du_files(&a));
+    }
     // … --no-cache re-measures …
     let (j3, _) = fx.json(&["scan", "-t", "node_modules", "--no-cache"]);
     assert_eq!(j3.get("total_bytes").u64(), du_files(&a));
