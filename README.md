@@ -60,7 +60,7 @@ bench/bench.sh small|large     # search + deletion: purgeon vs npkill vs rm -rf
 ```
 
 - **Every test builds its own fixture trees** in `$TMPDIR/purgeon-tests`. `HOME` and `XDG_CACHE_HOME` point inside the fixture, so no test ever reads your real files or cache. The benchmark only works in a fresh `mktemp` directory that has a sentinel file.
-- **The parity tests** come from `analysis/npkill/RULES.md`: 48 rules extracted from npkill's source, each with the status `=`/`≈`/`Δ`. Each test runs npkill and purgeon on the same fixture and compares: the folders found, the sensitivity flags, sizes (npkill's formula is checked separately), the JSON schema, and the remaining tree after `delete-all`.
+- **The parity tests** cover npkill 1.0.0's rules (48 rules extracted from its source). Each test runs npkill and purgeon on the same fixture and compares: the folders found, the sensitivity flags, sizes (npkill's formula is checked separately), the JSON schema, and the remaining tree after `delete-all`.
 - **Safety tests:**
   - deletion never follows symlinks (content behind a symlink survives);
   - hardlinks survive;

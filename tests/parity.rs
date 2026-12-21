@@ -1,6 +1,5 @@
 //! Parity tests: npkill 1.0 is the oracle. Each test builds a fixture, runs
 //! npkill and purgeon on it, and compares what they report and delete.
-//! Rule IDs refer to analysis/npkill/RULES.md.
 //!
 //! npkill is taken from $PURGEON_NPKILL or PATH. Without it these tests are skipped,
 //! unless PURGEON_REQUIRE_PARITY=1 (set in CI), which makes a missing npkill a failure.
