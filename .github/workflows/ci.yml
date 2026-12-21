@@ -1,0 +1,74 @@
+# CI for purgeon. Goals: fast (no dependencies to build), trustworthy (every
+# safety property and npkill parity is tested on macOS and Linux), and safe
+# (read-only token, pinned actions, no secrets, no code from forks with write access).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:            # works with GitHub's merge queue
+  workflow_dispatch:
+
+permissions:
+  contents: read          # nothing in CI can write to the repo
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings
+  NPKILL_VERSION: "1.0.0"   # the parity oracle, pinned
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup show active-toolchain   # installs the pinned toolchain from rust-toolchain.toml
+      - name: No third-party dependencies (supply-chain gate)
+        run: |
+          n=$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["packages"]))')
+          [ "$n" = 1 ] || { echo "purgeon must not have dependencies (found $((n-1)))"; exit 1; }
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup show active-toolchain
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - name: Install the parity oracle (npkill, pinned, no install scripts)
+        run: npm install --global --ignore-scripts "npkill@${NPKILL_VERSION}" && npkill --version
+      - name: Own tests + parity tests (npkill required)
+        env: { PURGEON_REQUIRE_PARITY: "1" }
+        run: cargo test --locked
+      - name: Release build smoke test
+        run: |
+          cargo build --locked --release
+          ./target/release/purgeon --version
+          ./target/release/purgeon scan . --json > /dev/null
+
+  # Single required check for branch protection / merge queue: green only if everything is.
+  ci-ok:
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          [ "${{ needs.lint.result }}" = success ] && [ "${{ needs.test.result }}" = success ] || exit 1

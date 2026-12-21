@@ -1,0 +1,342 @@
+//! Test helpers: throwaway fixture trees, a sandboxed way to run the binary,
+//! and a tiny JSON parser (so the test suite has zero dependencies).
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_purgeon");
+
+/// A fixture directory that is deleted when dropped. Everything a test does
+/// happens below it, and HOME / XDG_CACHE_HOME point inside it too.
+pub struct Fx {
+    pub root: PathBuf,
+}
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+impl Fx {
+    pub fn new(name: &str) -> Fx {
+        let base = std::env::temp_dir().join("purgeon-tests");
+        let root = base.join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("work")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(root.join(".purgeon-fixture"), "safe to delete").unwrap();
+        Fx {
+            root: fs::canonicalize(root).unwrap(),
+        }
+    }
+
+    /// Where projects live (the directory scanned by default).
+    pub fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    pub fn p(&self, rel: &str) -> PathBuf {
+        self.work().join(rel)
+    }
+
+    /// Create a file with `size` bytes (and all parent folders).
+    pub fn file(&self, rel: &str, size: usize) -> PathBuf {
+        let p = self.p(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, vec![b'x'; size]).unwrap();
+        p
+    }
+
+    pub fn dir(&self, rel: &str) -> PathBuf {
+        let p = self.p(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A small fake npm project with `pkgs` packages of `files` files each.
+    pub fn project(&self, rel: &str, pkgs: usize, files: usize) -> PathBuf {
+        self.file(&format!("{rel}/package.json"), 20);
+        for p in 0..pkgs {
+            for f in 0..files {
+                self.file(
+                    &format!("{rel}/node_modules/pkg{p}/lib/f{f}.js"),
+                    1000 + f * 37,
+                );
+            }
+        }
+        self.file(&format!("{rel}/node_modules/.package-lock.json"), 50);
+        self.p(&format!("{rel}/node_modules"))
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.run_in(&self.work(), args)
+    }
+
+    pub fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env_remove("NO_COLOR")
+            .output()
+            .expect("run purgeon")
+    }
+
+    /// Run with `--json` and parse stdout.
+    pub fn json(&self, args: &[&str]) -> (Json, i32) {
+        let mut a: Vec<&str> = args.to_vec();
+        a.push("--json");
+        let out = self.run(&a);
+        let text = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let j = Json::parse(&text).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON ({e}):\n{text}\nstderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (j, out.status.code().unwrap_or(-1))
+    }
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        // Make everything writable again (tests chmod things) and remove it.
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&self.root)
+            .output();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Disk usage the way `du` counts it: allocated blocks of every non-directory entry, no symlink following.
+pub fn du_files(p: &Path) -> u64 {
+    let m = fs::symlink_metadata(p).unwrap();
+    if m.is_dir() {
+        fs::read_dir(p)
+            .unwrap()
+            .map(|e| du_files(&e.unwrap().path()))
+            .sum()
+    } else {
+        m.blocks() * 512
+    }
+}
+
+pub fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+// ───────────── minimal JSON ─────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(BTreeMap<String, Json>),
+}
+
+impl Json {
+    pub fn parse(s: &str) -> Result<Json, String> {
+        let b = s.as_bytes();
+        let mut i = 0;
+        let v = parse_value(b, &mut i)?;
+        skip_ws(b, &mut i);
+        if i != b.len() {
+            return Err(format!("trailing data at {i}"));
+        }
+        Ok(v)
+    }
+    pub fn get(&self, k: &str) -> &Json {
+        match self {
+            Json::Obj(m) => m
+                .get(k)
+                .unwrap_or_else(|| panic!("missing key {k} in {self:?}")),
+            _ => panic!("not an object: {self:?}"),
+        }
+    }
+    pub fn has(&self, k: &str) -> bool {
+        matches!(self, Json::Obj(m) if m.contains_key(k))
+    }
+    pub fn arr(&self) -> &Vec<Json> {
+        match self {
+            Json::Arr(a) => a,
+            _ => panic!("not an array: {self:?}"),
+        }
+    }
+    pub fn str(&self) -> &str {
+        match self {
+            Json::Str(s) => s,
+            _ => panic!("not a string: {self:?}"),
+        }
+    }
+    pub fn u64(&self) -> u64 {
+        match self {
+            Json::Num(n) => *n as u64,
+            _ => panic!("not a number: {self:?}"),
+        }
+    }
+    pub fn bool(&self) -> bool {
+        match self {
+            Json::Bool(b) => *b,
+            _ => panic!("not a bool: {self:?}"),
+        }
+    }
+    /// `results[].path` (or any array of objects with "path") as a sorted list.
+    pub fn paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .arr()
+            .iter()
+            .map(|r| r.get("path").str().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn parse_value(b: &[u8], i: &mut usize) -> Result<Json, String> {
+    skip_ws(b, i);
+    match b.get(*i) {
+        Some(b'{') => {
+            *i += 1;
+            let mut m = BTreeMap::new();
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Ok(Json::Obj(m));
+            }
+            loop {
+                skip_ws(b, i);
+                let Json::Str(k) = parse_value(b, i)? else {
+                    return Err("key not string".into());
+                };
+                skip_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return Err(format!("expected : at {i}"));
+                }
+                *i += 1;
+                let v = parse_value(b, i)?;
+                if m.insert(k.clone(), v).is_some() {
+                    return Err(format!("duplicate key {k}"));
+                }
+                skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b'}') => {
+                        *i += 1;
+                        return Ok(Json::Obj(m));
+                    }
+                    _ => return Err(format!("expected , or }} at {i}")),
+                }
+            }
+        }
+        Some(b'[') => {
+            *i += 1;
+            let mut a = Vec::new();
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Ok(Json::Arr(a));
+            }
+            loop {
+                a.push(parse_value(b, i)?);
+                skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b']') => {
+                        *i += 1;
+                        return Ok(Json::Arr(a));
+                    }
+                    _ => return Err(format!("expected , or ] at {i}")),
+                }
+            }
+        }
+        Some(b'"') => {
+            *i += 1;
+            let mut out = Vec::new();
+            loop {
+                match b.get(*i) {
+                    None => return Err("unterminated string".into()),
+                    Some(b'"') => {
+                        *i += 1;
+                        return String::from_utf8(out)
+                            .map(Json::Str)
+                            .map_err(|e| e.to_string());
+                    }
+                    Some(b'\\') => {
+                        *i += 1;
+                        match b.get(*i) {
+                            Some(b'"') => out.push(b'"'),
+                            Some(b'\\') => out.push(b'\\'),
+                            Some(b'/') => out.push(b'/'),
+                            Some(b'n') => out.push(b'\n'),
+                            Some(b't') => out.push(b'\t'),
+                            Some(b'r') => out.push(b'\r'),
+                            Some(b'b') => out.push(8),
+                            Some(b'f') => out.push(12),
+                            Some(b'u') => {
+                                let h = std::str::from_utf8(&b[*i + 1..*i + 5])
+                                    .map_err(|e| e.to_string())?;
+                                let c = u32::from_str_radix(h, 16).map_err(|e| e.to_string())?;
+                                let ch = char::from_u32(c).ok_or("bad \\u")?;
+                                out.extend(ch.to_string().as_bytes());
+                                *i += 4;
+                            }
+                            _ => return Err("bad escape".into()),
+                        }
+                        *i += 1;
+                    }
+                    Some(&c) if c < 0x20 => {
+                        return Err(format!("raw control char in string at {i}"))
+                    }
+                    Some(&c) => {
+                        out.push(c);
+                        *i += 1;
+                    }
+                }
+            }
+        }
+        Some(b't') if b[*i..].starts_with(b"true") => {
+            *i += 4;
+            Ok(Json::Bool(true))
+        }
+        Some(b'f') if b[*i..].starts_with(b"false") => {
+            *i += 5;
+            Ok(Json::Bool(false))
+        }
+        Some(b'n') if b[*i..].starts_with(b"null") => {
+            *i += 4;
+            Ok(Json::Null)
+        }
+        Some(c) if *c == b'-' || c.is_ascii_digit() => {
+            let st = *i;
+            *i += 1;
+            while *i < b.len()
+                && (b[*i].is_ascii_digit() || matches!(b[*i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                *i += 1;
+            }
+            std::str::from_utf8(&b[st..*i])
+                .unwrap()
+                .parse()
+                .map(Json::Num)
+                .map_err(|e| format!("{e}"))
+        }
+        _ => Err(format!("unexpected byte at {i}")),
+    }
+}

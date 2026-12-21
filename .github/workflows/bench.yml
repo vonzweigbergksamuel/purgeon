@@ -1,0 +1,23 @@
+# Benchmarks (search + deletion vs npkill and rm -rf) on synthetic fixtures.
+# Not a merge gate: shared runners are too noisy for timing thresholds.
+name: bench
+on:
+  workflow_dispatch:
+  schedule: [{ cron: "17 4 * * 1" }]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      matrix: { os: [macos-latest, ubuntu-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup show active-toolchain
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - run: npm install --global --ignore-scripts npkill@1.0.0
+      - run: cargo build --locked --release
+      - run: bench/bench.sh large 3 | tee -a "$GITHUB_STEP_SUMMARY"
