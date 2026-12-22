@@ -47,16 +47,6 @@ jobs:
       - run: rustup target add "$TARGET"
       - run: cargo test --locked --target "$TARGET" --bin purgeon --test cli --test incremental
       - run: cargo build --locked --release --target "$TARGET"
-      - name: TEMPORARY static against dynamic
-        if: endsWith(matrix.target, 'linux-gnu')
-        run: |
-          RUSTFLAGS= cargo build --locked --release
-          docker run --rm -v "$PWD/target/$TARGET/release:/d:ro" alpine /d/purgeon --version
-          mkdir "$RUNNER_TEMP/fx"; touch "$RUNNER_TEMP/fx/.purgeon-bench"; python3 bench/gen_fixture.py "$RUNNER_TEMP/fx" 40 60 15
-          export XDG_CACHE_HOME="$RUNNER_TEMP/c"
-          for r in 1 2 3 4 5; do for b in target/release/purgeon target/$TARGET/release/purgeon; do
-            echo "$b $($b scan "$RUNNER_TEMP/fx" --json --no-cache | grep -oE '"(count|elapsed_ms)":[0-9]+' | tr '\n' ' ')"
-          done; done
       - name: Pack
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
