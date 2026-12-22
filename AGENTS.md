@@ -7,7 +7,7 @@ A zero-dependency Rust rewrite of npkill: it finds build folders (`node_modules`
 purgeon deletes data, so every test, benchmark, and manual try runs against synthetic fixture trees the run creates itself:
 
 - Tests use `Fx` in `tests/common/mod.rs`. It creates the tree under `$TMPDIR/purgeon-tests` and points `HOME` and `XDG_CACHE_HOME` inside the fixture.
-- Benchmarks use `bench/bench.sh`. It works in a `mktemp -d` folder that carries a sentinel file.
+- Benchmarks live in `bench/` (`bench.sh`, `tui_deletes.py`, `space_curve.py`). Each works in a fresh `mktemp` folder; new ones also put a sentinel file in it, as `bench.sh` does.
 - Point `delete`, `delete-all` and the TUI only at those folders.
 - Scanning a real directory is read-only and is fine for timing.
 

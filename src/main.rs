@@ -17,6 +17,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int, c_ulong};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -391,7 +392,7 @@ struct Opts {
     cache: HashMap<PathBuf, (u64, u64)>,
     home_library: Option<PathBuf>,
     threads: usize,
-    /// `-j` was given (otherwise deletion uses more threads than scanning)
+    /// `-j` was given (otherwise deletes use `DELETE_THREADS`)
     threads_set: bool,
     mode: Mode,
     format: Format,
@@ -905,6 +906,11 @@ fn open_file_at(dir: &OwnedFd, name: &CStr, how: c_int) -> io::Result<fs::File> 
     Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
+/// The number of the disk that an open directory is on.
+fn device(fd: &OwnedFd) -> io::Result<u64> {
+    Ok(fs::File::from(fd.try_clone()?).metadata()?.dev())
+}
+
 #[cfg(target_os = "macos")]
 mod lister {
     use super::*;
@@ -1238,8 +1244,8 @@ struct Shared {
     opts: Arc<Opts>,
     /// Folders already reported by an incremental scan: the walker skips them.
     known: HashSet<PathBuf>,
-    /// how many workers this search has
-    threads: usize,
+    /// per folder that is being deleted (by id): the turns of its disk
+    turns: Vec<Arc<Turns>>,
     /// report files changed since then
     changed_since: Option<u64>,
 }
@@ -1311,11 +1317,11 @@ fn worker(sh: Arc<Shared>) {
             }
             Job::Size(found, loc) => size(&sh, found, loc, &mut buf, &mut local),
             Job::Remove(node) => {
-                let _slot = DELETE_SLOTS.take(sh.threads);
+                let _turn = sh.turns[node.tree.id].take();
                 remove(&sh, node, &mut buf, &mut local)
             }
             Job::Big(id, loc) => {
-                let _slot = DELETE_SLOTS.take(sh.threads);
+                let _turn = sh.turns[id].take();
                 remove_big(&sh, id, loc, &mut buf, &mut local)
             }
         }
@@ -1650,54 +1656,84 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
     }
 }
 
-/// Default number of threads that delete (`-j` overrides it). unlink(2) mostly waits on the
-/// file system, so on Linux more threads than CPUs keep it busy (~25 % faster than 6 on a
-/// small tree with 4 CPUs). APFS serializes much of it: on an M4 Pro 4 threads are the
-/// fastest, 6 take ~25 % longer and 16 more than that, because they fight over kernel locks.
-/// More threads do not help on a cold disk either.
+/// Default number of threads that delete on one disk (`-j` overrides it). unlink(2) mostly
+/// waits on the file system, so on Linux more threads than CPUs keep it busy. macOS
+/// serializes much of it, and more threads only fight over kernel locks (see README).
 const DELETE_THREADS: usize = if cfg!(target_os = "macos") { 4 } else { 16 };
 
-/// Every running delete takes its turns here, one per directory. In the TUI each keypress
+impl Opts {
+    /// How many threads may delete on one disk at the same time.
+    fn delete_threads(&self) -> usize {
+        match self.threads_set {
+            true => self.threads,
+            false => DELETE_THREADS,
+        }
+    }
+}
+
+/// The turns of every disk that something was deleted on, by device number.
+static DISKS: Mutex<BTreeMap<u64, Arc<Turns>>> = Mutex::new(BTreeMap::new());
+
+/// Every running delete on one disk takes turns, one per directory. In the TUI each keypress
 /// starts a delete with its own workers; without a common limit 24 folders deleted one by
 /// one meant 384 threads in unlink(2), more than 10x slower than one delete of all 24.
-static DELETE_SLOTS: Slots = Slots::new();
-
-struct Slots {
-    used: Mutex<usize>,
+/// Each disk has its own turns, so a slow or hanging one does not hold up the others.
+struct Turns {
+    limit: usize,
+    taken: Mutex<usize>,
     cv: Condvar,
 }
 
 /// A turn, given back when dropped.
-struct Slot<'a>(&'a Slots);
+struct Turn<'a>(&'a Turns);
 
-impl Slots {
-    const fn new() -> Slots {
-        Slots {
-            used: Mutex::new(0),
+impl Turns {
+    fn new(limit: usize) -> Turns {
+        Turns {
+            limit,
+            taken: Mutex::new(0),
             cv: Condvar::new(),
         }
     }
 
+    /// The turns of the disk that the open directory `dir` is on. The first delete there
+    /// sets the limit, which is the same for the whole process (`Opts::delete_threads`).
+    fn on_disk_of(dir: &OwnedFd, limit: usize) -> Arc<Turns> {
+        let dev = device(dir).unwrap_or(0); // unknown disks share one
+        let mut disks = DISKS.lock().unwrap();
+        disks
+            .entry(dev)
+            .or_insert_with(|| Arc::new(Turns::new(limit)))
+            .clone()
+    }
+
     /// Wait until fewer than `limit` turns are taken, by anyone, and take one.
-    fn take(&self, limit: usize) -> Slot<'_> {
-        let mut used = self.used.lock().unwrap();
-        while *used >= limit.max(1) {
-            used = self.cv.wait(used).unwrap();
+    fn take(&self) -> Turn<'_> {
+        let mut taken = self.taken.lock().unwrap();
+        while *taken >= self.limit {
+            taken = self.cv.wait(taken).unwrap();
         }
-        *used += 1;
-        Slot(self)
+        *taken += 1;
+        Turn(self)
     }
 }
 
-impl Drop for Slot<'_> {
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *self.0.used.lock().unwrap() -= 1;
+        *self.0.taken.lock().unwrap() -= 1;
         self.0.cv.notify_one();
     }
 }
 
 fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
-    let is_remove = matches!(start, Start::Remove(..) | Start::RemoveBig(_));
+    let (threads, turns) = match &start {
+        Start::Remove(list, _) | Start::RemoveBig(list) => {
+            let n = opts.delete_threads();
+            let turns = list.iter().map(|d| Turns::on_disk_of(&d.dir, n));
+            (n, turns.collect())
+        }
+        _ => (opts.threads, Vec::new()),
+    };
     let known: HashSet<PathBuf> = match &start {
         Start::Incremental(p) => p
             .known
@@ -1708,11 +1744,6 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             .collect(),
         _ => HashSet::new(),
     };
-    let threads = if is_remove && !opts.threads_set {
-        DELETE_THREADS
-    } else {
-        opts.threads
-    };
     let sh = Arc::new(Shared {
         queue: Mutex::new(VecDeque::new()),
         cv: Condvar::new(),
@@ -1722,7 +1753,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         tx: tx.clone(),
         opts: opts.clone(),
         known,
-        threads,
+        turns,
         changed_since: opts.recent.map(|secs| now_secs().saturating_sub(secs)),
     });
     match start {
@@ -2414,10 +2445,6 @@ mod trash {
         TrashDir::ensure(&t).inspect_err(|_| unregister(&t))
     }
 
-    fn device(fd: &OwnedFd) -> io::Result<u64> {
-        Ok(fs::File::from(fd.try_clone()?).metadata()?.dev())
-    }
-
     /// Rename `p` into a trash folder, in this delete's batch there. Returns where it is now.
     pub fn move_in(p: &Path, batches: &mut Vec<Batch>) -> io::Result<Doomed> {
         let from = CString::new(p.as_os_str().as_bytes())?;
@@ -2517,15 +2544,18 @@ mod trash {
         Ended::Finished
     }
 
-    /// Start a detached `purgeon __reap DIR...` that outlives this process.
-    pub fn spawn_reaper(opts: &Opts, dirs: &[PathBuf]) -> io::Result<()> {
+    /// `purgeon __reap [-j N] DIR...`
+    pub fn reaper(opts: &Opts, dirs: &[PathBuf]) -> io::Result<Command> {
         let exe = opts
             .exe
             .as_ref()
             .ok_or_else(|| io::Error::other("cannot find the purgeon program"))?;
         let mut c = Command::new(exe);
-        c.arg("__reap")
-            .args(dirs)
+        c.arg("__reap");
+        if opts.threads_set {
+            c.arg("-j").arg(opts.threads.to_string());
+        }
+        c.args(dirs)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -2535,7 +2565,12 @@ mod trash {
                 Ok(())
             });
         }
-        let mut child = c.spawn()?;
+        Ok(c)
+    }
+
+    /// Start a detached reaper that outlives this process.
+    pub fn spawn_reaper(opts: &Opts, dirs: &[PathBuf]) -> io::Result<()> {
+        let mut child = reaper(opts, dirs)?.spawn()?;
         // Reap the zombie if we are still around when it finishes (TUI).
         thread::spawn(move || child.wait());
         Ok(())
@@ -8518,13 +8553,10 @@ mod tests {
         assert!(open_dir(&child("link")).is_err());
     }
 
-    #[test]
-    fn a_background_process_that_cannot_start_is_reported() {
-        // Needs its own XDG_CACHE_HOME, so the check runs in a process of its own.
-        let t = Tmp::new("no-reaper");
-        t.project("a", 2);
+    /// Run one `#[ignore]`d test in a process of its own, with the cache inside `t`.
+    fn run_child(t: &Tmp, name: &str) {
         let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::no_reaper_child", "--ignored"])
+            .args(["--exact", &format!("tests::{name}"), "--ignored"])
             .env("XDG_CACHE_HOME", t.p("cache"))
             .env("PURGEON_TEST_TREE", &t.0)
             .output()
@@ -8534,13 +8566,25 @@ mod tests {
         assert!(text.contains("1 passed"), "{text}");
     }
 
+    /// In such a test: the tree to work in. None when somebody runs it directly.
+    fn child_tree() -> Option<PathBuf> {
+        let root = PathBuf::from(std::env::var_os("PURGEON_TEST_TREE")?);
+        assert!(root.join(".purgeon-fixture").is_file());
+        Some(root)
+    }
+
+    #[test]
+    fn a_background_process_that_cannot_start_is_reported() {
+        // Needs its own XDG_CACHE_HOME, so the check runs in a process of its own.
+        let t = Tmp::new("no-reaper");
+        t.project("a", 2);
+        run_child(&t, "no_reaper_child");
+    }
+
     #[test]
     #[ignore = "run by a_background_process_that_cannot_start_is_reported"]
     fn no_reaper_child() {
-        let Some(root) = std::env::var_os("PURGEON_TEST_TREE").map(PathBuf::from) else {
-            return;
-        };
-        assert!(root.join(".purgeon-fixture").is_file());
+        let Some(root) = child_tree() else { return };
         let nm = root.join("a/node_modules");
         let mut o = base_opts(false);
         o.mode = Mode::Delete;
@@ -8586,24 +8630,13 @@ mod tests {
         for i in 0..12 {
             t.project(&format!("p{i}"), 60);
         }
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::shared_limit_child", "--ignored"])
-            .env("XDG_CACHE_HOME", t.p("cache"))
-            .env("PURGEON_TEST_TREE", &t.0)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.status.success(), "{text}");
-        assert!(text.contains("1 passed"), "{text}");
+        run_child(&t, "shared_limit_child");
     }
 
     #[test]
     #[ignore = "run by deletes_at_the_same_time_share_one_thread_limit"]
     fn shared_limit_child() {
-        let Some(root) = std::env::var_os("PURGEON_TEST_TREE").map(PathBuf::from) else {
-            return;
-        };
-        assert!(root.join(".purgeon-fixture").is_file());
+        let Some(root) = child_tree() else { return };
         let mut o = base_opts(false);
         o.threads = 2;
         o.threads_set = true;
@@ -8634,6 +8667,47 @@ mod tests {
         // the limit, but with remove_dir, which is not counted.
         let most = MOST_UNLINKING.load(SeqCst);
         assert!((1..=2).contains(&most), "{most} threads at once");
+    }
+
+    #[test]
+    fn a_busy_disk_does_not_hold_up_deletes_on_another() {
+        let (slow, fast) = (Arc::new(Turns::new(1)), Arc::new(Turns::new(1)));
+        let _hanging = slow.take();
+        let (tx, rx) = channel();
+        for (name, disk) in [("slow", slow.clone()), ("fast", fast)] {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let _turn = disk.take();
+                let _ = tx.send(name);
+            });
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("fast"));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn folders_on_one_disk_share_their_turns() {
+        let t = Tmp::new("disks");
+        t.file("a/x", 1);
+        t.file("b/x", 1);
+        let turns = |p: PathBuf| Turns::on_disk_of(&open_dir(&Loc::root(&p)).unwrap(), 2);
+        assert!(Arc::ptr_eq(&turns(t.p("a")), &turns(t.p("b"))));
+        // /dev is a file system of its own, on macOS and on Linux
+        assert!(!Arc::ptr_eq(&turns(t.p("a")), &turns("/dev".into())));
+    }
+
+    #[test]
+    fn the_background_process_gets_the_thread_count() {
+        let args = |o: &Opts| -> Vec<String> {
+            let c = trash::reaper(o, &["/t/.purgeon-trash".into()]).unwrap();
+            c.get_args().map(|a| a.to_string_lossy().into()).collect()
+        };
+        let mut o = base_opts(false);
+        o.exe = Some("/bin/purgeon".into());
+        assert_eq!(args(&o), ["__reap", "/t/.purgeon-trash"]);
+        o.threads = 3;
+        o.threads_set = true;
+        assert_eq!(args(&o), ["__reap", "-j", "3", "/t/.purgeon-trash"]);
     }
 
     // ── git worktrees ──

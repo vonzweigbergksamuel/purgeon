@@ -1212,7 +1212,8 @@ fn reaper_unlinks_symlinks_in_the_trash_without_following_them() {
     symlink(&precious, t.join("2-filelink")).unwrap();
     fx.file("t/.purgeon-trash/3-dir/x.js", 10);
     symlink(keep.p("precious"), t.join("3-dir/inner-link")).unwrap();
-    assert!(fx.run(&["__reap", &s(&t)]).status.success());
+    // the way a run with `-j 1` starts it
+    assert!(fx.run(&["__reap", "-j", "1", &s(&t)]).status.success());
     assert!(trash_entries(&t).is_empty() || !exists(&t));
     assert_eq!(fs::read(&precious).unwrap().len(), 100);
 }
