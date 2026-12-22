@@ -57,6 +57,7 @@ purgeon delete <path>... --json      # agent-safe delete
 ## How it is fast
 
 - **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
+- **All running deletes on one disk share one thread limit** (4 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI (Manual) no longer gets slower with every folder. Each disk has its own limit, so a slow disk does not hold up the others. A background process has its own limit too, with the same `-j`.
 - **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
 - **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
@@ -105,6 +106,23 @@ In a real install (Next, MUI, TypeScript, webpack, Prisma, …: 55k files, 1.09 
 | half of the space is free | 6.6 s | **0.15 s** | 5.9 s | 43x |
 
 Freeing the rest is bound by the file system, and too noisy on this disk to claim a difference.
+
+### Folders deleted one by one in the TUI, macOS (M4 Pro, internal SSD)
+
+`bench/tui_deletes.py`: 24 synthetic node_modules of 1500 small files (36k files), until all the space is free. In v0.1.0 every keypress started its own 16 threads.
+
+| | v0.1.0 (1 run) | now (best of 3) | speedup |
+|---|---|---|---|
+| one by one in the TUI | 49.9 s | **1.6 s** | 31x |
+| one batch (`delete-all`) | 2.7 s | **0.94 s** | 2.9x |
+
+The 1.6 s is almost only the benchmark pressing keys (0.06 s per folder): everything is gone 0.03 s after the last key. In v0.1.0 that took 46 s.
+
+The same script on the same files in one batch, best of 3: `rm -rf` 2.3 s, npkill 1.0.0 1.5 s (its first run took 6.6 s).
+
+How much is won depends on the tree: on APFS clones of the same files, one by one took 16.8 s before and 1.7 s after (10x, best of 3, measured with 6 threads).
+
+More threads made it slower: macOS serializes much of unlink(2), so hundreds of threads mostly fight over kernel locks (on the clones: 71 s of CPU time before, 4.7 s with one limit of 6). 4 threads are the fastest here: 6 take about 25 % longer. On disk images with APFS and HFS+, 8 and 16 threads gave no clear gain over 4 either. Network disks were not measured. No single unlink got cheaper. Linux was not measured; there only the common limit is new, not the number of threads.
 
 ### Home folder (MacBook, ~/, 805 node_modules, 171 GB), before this change
 
@@ -163,10 +181,11 @@ Agent skill: `skills/purgeon/SKILL.md` (copy it to `~/.claude/skills/purgeon/`).
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
 cargo test --test cli          # 65 tests of our own (~10 s)
-cargo test --bin purgeon       # 53 unit tests (the incremental planner, the TUI and safety, on every OS)
+cargo test --bin purgeon       # 57 unit tests (the incremental planner, the TUI and safety, on every OS)
 cargo test --test incremental  # 18 macOS tests against the real FSEvents journal
 cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
+bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
