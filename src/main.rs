@@ -421,7 +421,7 @@ WHAT TO FIND
       --older-than DAYS     Only folders whose project was last touched DAYS+ ago
       --limit N             Only the first N results (after sorting)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
-                            16 to delete, on macOS 6)
+                            16 to delete, on macOS 4)
 
 OUTPUT
       --json                One JSON document (scan / delete / delete-all)
@@ -1480,9 +1480,10 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
 
 /// Default number of threads that delete (`-j` overrides it). unlink(2) mostly waits on the
 /// file system, so on Linux more threads than CPUs keep it busy (~25 % faster than 6 on a
-/// small tree with 4 CPUs). APFS serializes much of it: above about 6, threads only fight
-/// over kernel locks and everything gets slower.
-const DELETE_THREADS: usize = if cfg!(target_os = "macos") { 6 } else { 16 };
+/// small tree with 4 CPUs). APFS serializes much of it: on an M4 Pro 4 threads are the
+/// fastest, 6 take ~25 % longer and 16 more than that, because they fight over kernel locks.
+/// More threads do not help on a cold disk either.
+const DELETE_THREADS: usize = if cfg!(target_os = "macos") { 4 } else { 16 };
 
 /// Every running delete takes its turns here, one per directory. In the TUI each keypress
 /// starts a delete with its own workers; without a common limit 24 folders deleted one by
@@ -1536,7 +1537,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         _ => HashSet::new(),
     };
     let threads = if is_remove && !opts.threads_set {
-        opts.threads.max(DELETE_THREADS)
+        DELETE_THREADS
     } else {
         opts.threads
     };

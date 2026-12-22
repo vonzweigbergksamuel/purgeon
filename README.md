@@ -24,7 +24,7 @@ purgeon delete <path>... --json      # agent-safe delete
 ## How it is fast
 
 - **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
-- **All running deletes share one thread limit** (6 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI is as fast as deleting them all at once.
+- **All running deletes share one thread limit** (4 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI is as fast as deleting them all at once.
 - **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
 - **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
@@ -78,14 +78,16 @@ Freeing the rest is bound by the file system, and too noisy on this disk to clai
 
 `bench/tui_deletes.py`: 24 synthetic node_modules of 1500 small files (36k files), until all the space is free. "Before" is v0.1.0, where every keypress started its own 16 threads.
 
-| best of 2 | v0.1.0 | now | speedup |
+| best of 2-3 | v0.1.0 | now | speedup |
 |---|---|---|---|
 | one by one in the TUI | 50.1 s | **1.6 s** | 32x |
-| one batch (`delete-all`) | 2.4 s | **1.1 s** | 2.1x |
+| one batch (`delete-all`) | 2.35 s | **0.88 s** | 2.7x |
 
-The 1.6 s is mostly the benchmark pressing keys (0.06 s per folder). How much is won depends on the tree: on APFS clones of the same files it was 16.8 s before and 1.7 s now (10x).
+The same number of files in one batch, best of 3, whole command: purgeon **1.03 s**, `rm -rf` 2.27 s, npkill 1.0.0 4.85 s.
 
-More threads made it slower: APFS serializes much of unlink(2), so hundreds of threads mostly fight over kernel locks (on the clones: 71 s of CPU time before, 4.7 s now). No single unlink got cheaper. Linux was not measured; there only the common limit is new, not the number of threads.
+The 1.6 s is mostly the benchmark pressing keys (0.06 s per folder). How much is won depends on the tree: on APFS clones of the same files it was 16.8 s before and 1.7 s after (10x, measured with 6 threads).
+
+More threads made it slower: APFS serializes much of unlink(2), so hundreds of threads mostly fight over kernel locks (on the clones: 71 s of CPU time before, 4.7 s with one limit of 6). 4 threads are the fastest here: 6 take about 25 % longer. On a cold disk (a disk image, mounted again before each run) deletes mostly wait for the disk, and more threads than that did not help. No single unlink got cheaper. Linux was not measured; there only the common limit is new, not the number of threads.
 
 ### Home folder (MacBook, ~/, 805 node_modules, 171 GB), before this change
 
