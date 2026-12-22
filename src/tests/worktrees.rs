@@ -93,14 +93,14 @@ fn finds_linked_worktrees_and_nothing_else() {
     assert!(found(&o, &[main]).is_empty());
 }
 
-fn unsaved(o: &Opts, dir: &Path) -> Option<String> {
-    worktree::unsaved(o, &worktree::at(dir).expect("a worktree"))
+fn unsaved(dir: &Path) -> Option<String> {
+    worktree::unsaved(&worktree::at(dir).expect("a worktree"))
 }
 
 #[test]
 fn knows_what_a_worktree_would_lose() {
     let t = Tmp::new("wt-work");
-    let o = repo_with(
+    repo_with(
         &t,
         &[
             "clean", "new", "edited", "commit", "alone", "merge", "broken",
@@ -114,7 +114,7 @@ fn knows_what_a_worktree_would_lose() {
     fs::write(t.p("edited/.gitignore"), "x").unwrap();
     git(&t.p("commit"), &commit); // stays, on its branch
     git(&t.p("alone"), &["checkout", "-q", "--detach"]);
-    assert_eq!(unsaved(&o, &t.p("alone")), None);
+    assert_eq!(unsaved(&t.p("alone")), None);
     // another message: the same commit as above would be on a branch
     git(&t.p("alone"), &["commit", "-q", "--allow-empty", "-m", "c"]);
     fs::write(t.p("alone/file"), "x").unwrap();
@@ -129,20 +129,20 @@ fn knows_what_a_worktree_would_lose() {
         ("merge", Some("in the middle of a merge or rebase")),
         ("broken", Some("git could not check it")),
     ] {
-        assert_eq!(unsaved(&o, &t.p(dir)).as_deref(), want, "{dir}");
+        assert_eq!(unsaved(&t.p(dir)).as_deref(), want, "{dir}");
     }
 }
 
 #[test]
 fn looking_at_a_worktree_runs_no_command_from_its_repository() {
     let t = Tmp::new("wt-filter");
-    let o = repo_with(&t, &["w"]);
+    repo_with(&t, &["w"]);
     let (main, w, ran) = (t.p("main"), t.p("w"), t.p("ran"));
     fs::write(w.join(".gitattributes"), "* filter=x\n").unwrap();
     fs::write(w.join("a"), "x").unwrap();
     git(&w, &["add", "."]);
     git(&w, &["commit", "-q", "-m", "b"]);
-    assert_eq!(unsaved(&o, &w), None);
+    assert_eq!(unsaved(&w), None);
     let command = format!("touch '{}'; cat", ran.display());
     // a name with `=` cannot be overridden with `git -c`
     for (key, attributes) in [
@@ -152,7 +152,7 @@ fn looking_at_a_worktree_runs_no_command_from_its_repository() {
         git(&main, &["config", key, &command]);
         fs::write(w.join(".gitattributes"), attributes).unwrap();
         fs::write(w.join("a"), "y").unwrap(); // or git would not have to run it
-        let why = unsaved(&o, &w).unwrap();
+        let why = unsaved(&w).unwrap();
         assert!(why.contains("filter commands of its own"), "{key}: {why}");
         assert!(!ran.exists(), "{key}");
         git(&main, &["config", "--unset", key]);
@@ -208,11 +208,11 @@ fn a_repository_inside_a_worktree_counts_as_unsaved_work() {
         "ignored/build",
     ];
     for place in hide {
-        assert!(worktree::check(&o, &t.p("plain"), None).is_ok());
+        assert!(worktree::check(&t.p("plain"), None).is_ok());
         let dir = t.p("plain").join(place);
         fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init", "-q"]);
-        let why = worktree::check(&o, &t.p("plain"), None).unwrap_err();
+        let why = worktree::check(&t.p("plain"), None).unwrap_err();
         assert!(why.contains(inside), "{place}: {why}");
         fs::remove_dir_all(t.p("plain/ignored")).unwrap();
     }
@@ -220,33 +220,33 @@ fn a_repository_inside_a_worktree_counts_as_unsaved_work() {
     let package = t.p("plain/ignored/node_modules/x");
     fs::create_dir_all(&package).unwrap();
     git(&package, &["init", "-q"]);
-    assert!(worktree::check(&o, &t.p("plain"), None).is_ok());
+    assert!(worktree::check(&t.p("plain"), None).is_ok());
     // but a worktree of the same repository is known wherever it is
     let hidden = t.p("plain/ignored/node_modules/tree");
     let add = ["worktree", "add", "-q", hidden.to_str().unwrap()];
     git(&t.p("main"), &add);
-    assert!(worktree::check(&o, &t.p("plain"), None).is_err());
-    assert!(worktree::check(&o, &t.p("plain"), Some(inside)).is_ok());
+    assert!(worktree::check(&t.p("plain"), None).is_err());
+    assert!(worktree::check(&t.p("plain"), Some(inside)).is_ok());
     // and a locked one keeps everything around it, also after a yes
     git(
         &t.p("main"),
         &["worktree", "lock", hidden.to_str().unwrap()],
     );
     assert_eq!(worktree::at(&t.p("plain")), None);
-    assert!(worktree::check(&o, &t.p("plain"), Some(inside)).is_err());
+    assert!(worktree::check(&t.p("plain"), Some(inside)).is_err());
 }
 
 #[test]
 fn a_folder_that_cannot_be_read_may_hold_work() {
     use std::os::unix::fs::PermissionsExt;
     let t = Tmp::new("wt-closed");
-    let o = repo_with(&t, &["w"]);
+    repo_with(&t, &["w"]);
     let closed = t.p("w/ignored/closed");
     fs::create_dir_all(&closed).unwrap();
     let mode = |m| fs::set_permissions(&closed, fs::Permissions::from_mode(m)).unwrap();
     mode(0o000);
     let root = fs::read_dir(&closed).is_ok(); // root may read everything
-    let why = unsaved(&o, &t.p("w"));
+    let why = unsaved(&t.p("w"));
     mode(0o755);
     let want = (!root).then_some("a folder in it cannot be read");
     assert_eq!(why.as_deref(), want);

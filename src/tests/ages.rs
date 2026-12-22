@@ -25,19 +25,24 @@ fn make_old(t: &Tmp) {
 }
 
 /// The projects that count as changed lately, after a scan with `start`.
-fn young(t: &Tmp, o: &Arc<Opts>, start: Start) -> Vec<String> {
+fn young(t: &Tmp, o: &Arc<Opts>, mut start: Start) -> Vec<String> {
     let (tx, rx) = channel();
+    let mut repos = BTreeSet::new();
+    if let Start::Incremental(p) = &mut start {
+        repos.append(&mut p.repos); // as `start_scan` does
+    }
     start_search(o.clone(), tx, start);
     let (mut projects, mut changed) = (Vec::new(), BTreeMap::new());
     for ev in rx {
         match ev {
             Event::Found(_, p, _) => projects.push(p.parent().unwrap().to_path_buf()),
             Event::Changed(dir, newest) => drop(changed.insert(dir, newest)),
+            Event::Repo(dir) => drop(repos.insert(dir)),
             Event::ScanDone(_) => break,
             _ => {}
         }
     }
-    let mut ages = Ages::new(changed);
+    let mut ages = Ages::new(&t.0, changed, &repos);
     let since = now_secs() - RECENT_SECS;
     projects.retain(|p| ages.of(p, project_mtime(&p.join("x"))) >= Some(since));
     projects.sort();
@@ -58,7 +63,7 @@ fn an_edited_source_file_makes_a_project_young() {
         t.file(&format!("{r}/.git/logs/HEAD"), 1);
     }
     let mut o = Arc::into_inner(opts(&t, "node")).unwrap();
-    o.recent = Some(RECENT_SECS);
+    o.ages = true;
     let o = Arc::new(o);
     let scan = || Start::Scan(t.0.clone());
     make_old(&t);
@@ -80,6 +85,7 @@ fn an_edited_source_file_makes_a_project_young() {
     let dirs = ["edited/src/deep", "repo/a/src/deep", "ds/src", "gone"];
     let plan = Plan {
         known: index_of(&o).into_iter().collect(),
+        repos: ["repo", "commit"].map(|r| t.p(r)).into(),
         look: dirs.iter().map(|d| t.p(d)).collect(),
         ..Plan::default()
     };

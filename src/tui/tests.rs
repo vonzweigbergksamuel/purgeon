@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::delete::{Grounds, Request};
 use crate::event::Event;
-use crate::options::{base_opts, World};
+use crate::options::{base_opts, TargetsFrom, World};
 use crate::project::now_secs;
 use crate::risk::{risk_reason, Subject};
 use crate::targets::profile_targets;
@@ -353,6 +353,32 @@ fn step_1_starts_with_the_default_chosen() {
     assert!(ui.step == Step::Amount);
     ui.handle_keys(b"\x1b");
     assert!(ui.step == Step::Kinds && !ui.quitting);
+}
+
+#[test]
+fn step_1_with_only_worktrees_and_with_the_pnpm_store() {
+    let mut o = base_opts(true);
+    (o.targets, o.worktrees) = (Vec::new(), true);
+    o.targets_from = TargetsFrom::Profiles;
+    let mut ui = Tui::new(Arc::new(o), channel().0);
+    let s = screen(&mut ui, 24, 100);
+    assert!(s.contains("● Worktrees") && !s.contains("All types"), "{s}");
+
+    let mut o = base_opts(true);
+    o.targets = profile_targets("all").unwrap();
+    let mut ui = Tui::new(Arc::new(o), channel().0);
+    find(&mut ui, 0, "/x/pnpm/store".into(), 100, None);
+    find(&mut ui, 1, "/x/vendor/bundle".into(), 50, None);
+    ui.handle_keys(b"jj");
+    let s = screen(&mut ui, 24, 100);
+    for row in [
+        "○ Other languages",
+        "○ pnpm/store ",
+        "○ vendor/bundle ",
+        " pnpm store (",
+    ] {
+        assert!(s.contains(row), "{row:?}: {s}");
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@
 - **All running deletes on one disk share one thread limit** (4 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI (Manual) no longer gets slower with every folder. Each disk has its own limit, so a slow disk does not hold up the others. A background process has its own limit too, with the same `-j`.
 - **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
 - **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
-- **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
+- **Sizes of unchanged `node_modules` are cached**, also on Linux, and `delete` uses them instead of measuring again. Other folders are always measured: a build changes them without touching a lockfile.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
 
 ## Safety
@@ -18,16 +18,18 @@
 - **A git worktree can hold work that is nowhere else**, so other rules apply to it:
   - It is recognised by git's own link in both directions, never by name. The main checkout and locked worktrees are never offered, nor is a worktree with a locked one inside.
   - *Unsaved work* means files that are not committed, commits on no branch or tag, a merge or rebase in progress, another repository or worktree inside (also in ignored and hidden folders, but not in build folders), or anything git cannot check. Files that git ignores (such as `.env`) do **not** count, as with `git worktree remove`.
+  - On the command line they are only looked at with `-p worktrees` (not part of `-p all`). `delete` refuses unsaved work without `--force`, and `delete-all` always keeps it, also with `--force`.
   - Safe never picks unsaved work. Unsafe and Manual ask first, and say so. Everything is checked again right before the delete, and a worktree is kept if it would lose anything the question did not mention.
   - Looking runs no command from the repository. When its own configuration defines filters, git is not asked, and the worktree counts as unsaved.
   - Branches stay in the repository.
 - **A git checkout is never a build folder**, whatever its name is: a worktree in `build`, or a repository in `vendor`, is not found by a scan, and `delete` refuses it without `--force`. (npkill would list it.)
+- **The pnpm store** (`-p pnpm`) is the one thing offered in a place that is otherwise off limits: `~/Library/pnpm/store`, `~/.local/share/pnpm/store` and `~/.pnpm-store`, when the scan covers them. It must look like a store, and one with a `links` folder is refused: projects and global tools (all of them since pnpm 11) are links into that, and would break. For such a store, use `pnpm store prune`.
 - Only folders named `.purgeon-trash` that hold a real marker file are ever emptied.
 - **There is no undo.** The trash is emptied right away.
-- Sizes count hard links like npkill does. Files that are also linked from a pnpm store count as freed, but take up space until the store is pruned.
+- Sizes count hard links like npkill does. Files that are also linked from a pnpm store count as freed, but take up space until the store is pruned. The other way round, a file in the store that a `node_modules` still links to takes up space until that is deleted too.
 
 ## When a project counts as changed
 
-*Safe* in the TUI keeps projects changed in the last 7 days, or in the `--older-than` period. A project counts as changed when any file in it was (outside the build folders, and outside folders a scan skips), or when something was committed, staged or checked out in its git repository.
+*Safe* in the TUI keeps projects changed in the last 7 days. `--older-than`, `age_days` and the TUI all use the same age. A project counts as changed when any file in it was (outside the build folders, and outside folders a scan skips), or when something was committed, staged or checked out in its git repository.
 
-`--older-than` on the command line looks at the project folder itself, its lockfiles and its `package.json`, not at the newest file in the whole project.
+This is only known when the whole tree has been walked, so `--ndjson` prints its lines at the end of a scan. `delete PATH` does not search the project, and gives no age (`null`). The age of a pnpm store is when something was last added to it.

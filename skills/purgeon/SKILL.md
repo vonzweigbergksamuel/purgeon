@@ -18,7 +18,17 @@ purgeon scan ~ --json -x -E Library,.Trash          # whole home, skip hidden + 
 
 Output: `{"root","count","total_bytes","total","elapsed_ms","index","results":[{"path","bytes","size","risky","project_mtime","age_days"}]}`.
 `"index"` says how the scan was done: `"incremental"` (macOS: only what the file system's change journal reports as changed since the last scan of the same folder with the same options was looked at; usually well under a second), `"full"` (whole tree walked, index written for next time) or `"off"` (Linux, or `--no-index` / `--no-cache` / `--no-size`). Rescanning after a delete is cheap, so scan again rather than reasoning about what is left.
-`--ndjson` streams `{"event":"result",...}` per folder and ends with `{"event":"done",...}`.
+`age_days` counts any changed file outside the build folders, and activity in the git repository. It is `null` in the output of `delete`.
+`--ndjson` prints `{"event":"result",...}` per folder when the scan is done, and ends with `{"event":"done",...}`.
+
+## Git worktrees
+
+```bash
+purgeon scan ~/code --json -p worktrees             # only worktrees; -p node,worktrees for both
+purgeon delete ~/code/a-fix -p worktrees --json
+```
+
+Each result has `"target":"worktree"`, `"branch"` and `"unsaved"`: what deleting it would lose, or `null`. `delete` refuses unsaved work, and `delete-all` never takes it. Do not add `--force` for a worktree unless the user has seen what is unsaved and wants to lose exactly that. Files git ignores (such as `.env`) do not count as unsaved: mention them. Branches are kept.
 
 ## Delete
 
@@ -38,7 +48,7 @@ Each folder is first moved into a trash folder on the same disk (`~/.cache/purge
 - `delete` refuses symlinks, non-directories, folders not named the target (`node_modules`), git checkouts (a folder with its own `.git`, which may hold unsaved work), and `risky: true` paths (inside `~/Library`, `.app` bundles, global npm, editor extensions). Do not add `--force` unless the user explicitly asks to delete that specific path.
 - `delete-all DIR -y` deletes everything a scan would list (filters apply, risky paths skipped). Prefer `scan` + `delete` with explicit paths.
 - Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage, 130 interrupted (what was already moved is freed in the background).
-- What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`purgeon -p` lists them). Pass the same `-t`/`-p` to `delete`.
+- What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`purgeon -p` lists them; `-p pnpm` is the pnpm store). Pass the same `-t`/`-p` to `delete`.
 - Sizes of unchanged folders come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers (this also walks the whole tree instead of using the change journal).
 - Deletion is permanent: `.purgeon-trash` is not a recycle bin, it is emptied right away. Reinstalling restores node_modules with `npm install` / `pnpm install`.
 - `delete` and `delete-all` check each folder again right before deleting it; one that changed since the scan (gone, replaced by a symlink, no longer a build folder) ends up in `failed`.

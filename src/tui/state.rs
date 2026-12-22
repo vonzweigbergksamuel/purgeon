@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use crate::event::Event;
 use crate::options::{Opts, Sort, TargetsFrom, World};
 use crate::risk::{risk_reason, Subject};
 use crate::scan::passes;
+use crate::targets::Target;
 use crate::tui::amount::Amount;
 use crate::tui::kinds::{groups, KindRow};
 use crate::tui::list::name_of;
@@ -24,7 +26,9 @@ impl Tui {
             _ => std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()),
         };
         let groups = groups(&opts);
-        let from_start = if opts.select_all { groups.len() } else { 1 };
+        // `-p` has said which ones.
+        let all = opts.select_all || opts.targets_from == TargetsFrom::Profiles;
+        let from_start = if all { groups.len() } else { 1 };
         let chosen = groups[..from_start].iter().flat_map(|g| g.kinds.clone());
         let chosen: HashSet<Kind> = chosen.collect();
         Tui {
@@ -63,7 +67,10 @@ impl Tui {
         match ev {
             Event::Found(id, path, sig) => {
                 let risk = risk_reason(&path, Subject::Folder);
-                self.add(id, Kind::Folder(name_of(&path)), path, risk).sig = sig;
+                let name = path.file_name().unwrap_or_default().as_bytes();
+                let target = self.opts.targets.iter().find(|t| t.name == name);
+                let kind = target.map_or_else(|| name_of(&path), Target::label);
+                self.add(id, Kind::Folder(kind), path, risk).sig = sig;
                 sort = true;
             }
             Event::Worktree(id, w) => {

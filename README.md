@@ -40,7 +40,7 @@ npx purgeon
 ## Features
 
 - **Fast scans, faster rescans.** Folders are walked in parallel and sizes are cached. On macOS, a rescan only looks at what changed since the last one.
-- **More than `node_modules`.** Profiles for Python, Rust, Java, Swift, .NET, PHP and more. A folder must look the part: `target` only counts next to a `Cargo.toml` or `pom.xml`, for example.
+- **More than `node_modules`.** Profiles for Python, Rust, Java, Swift, .NET, PHP, Ruby, Xcode and more, and the pnpm store. A folder must look the part: `target` only counts next to a `Cargo.toml` or `pom.xml`, for example.
 - **Keeps what you are working on.** The *Safe* choice skips projects changed in the last 7 days.
 - **Cleans up git worktrees**, and warns you when one holds work that is saved nowhere else.
 - **Tells the truth about space.** A delete is done when the disk space is really free, not when the folder is out of sight.
@@ -102,9 +102,10 @@ purgeon scan ~/code --json --min-size 100MB       # look; deletes nothing
 purgeon delete ~/code/shop/node_modules --json    # delete exactly these folders
 purgeon delete-all ~/code --dry-run               # what would go?
 purgeon delete-all ~/code -y                      # delete everything a scan finds
+purgeon scan ~/code -p worktrees --json           # git worktrees, and what is unsaved in them
 ```
 
-`scan` prints one JSON document (`--ndjson` streams the folders as they are found):
+`scan` prints one JSON document (`--ndjson` prints one line per folder):
 
 ```json
 {
@@ -169,13 +170,13 @@ The exact rules are in [How purgeon works](docs/how-it-works.md#safety), and [Te
 
 ## Coming from npkill
 
-The profiles and most options are the same, and the *Manual* list works like npkill's. What differs:
+npkill's profiles and most options are the same (purgeon adds `ruby`, `xcode`, `expo`, `astro` and `pnpm`, also to `-p all`), and the *Manual* list works like npkill's. What differs:
 
 | npkill 1.0 | purgeon |
 |---|---|
 | `--delete-all -y` | `purgeon delete-all -y` |
 | `--json-stream` | `--ndjson` |
 | npkill's JSON format | add `--npkill-format` to `--json` or `--ndjson` |
-| `--older-than`: newest file in the whole project | age of the project folder, its lockfiles and `package.json`; the TUI also notices other changed files |
+| `--older-than`: newest file in the whole project | the same, without build folders and other folders a scan skips; activity in the git repository counts too |
 | info panel (<kbd>←</kbd> <kbd>→</kbd>), error log (<kbd>e</kbd>), `--size-unit`, `.npkillrc` | not available |
 | – | `delete PATH...`, `--min-size`, `--limit`, `--background`, git worktrees |

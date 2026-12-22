@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::index::planner::plan_from;
+use crate::index::planner::{plan_from, still_known};
 use crate::index::{
     Entry, Plan, Stamp, CREATED, IDS_WRAPPED, IS_DIR, KERNEL_DROPPED, MOUNT, MUST_SCAN_SUB_DIRS,
     REMOVED, RENAMED, ROOT_CHANGED, UNMOUNT, USER_DROPPED,
@@ -39,6 +39,7 @@ fn plan_clone(p: &Plan) -> Plan {
         new_hits: p.new_hits.clone(),
         deep: p.deep.clone(),
         repos: p.repos.clone(),
+        changed: p.changed.clone(),
         look: p.look.clone(),
     }
 }
@@ -256,6 +257,45 @@ fn contains_rule_satisfied_later() {
 }
 
 #[test]
+fn a_gemfile_two_folders_up_makes_a_bundle() {
+    let t = Tmp::new("bundle");
+    t.file("r/vendor/bundle/ruby/x.rb", 10);
+    let o = opts(&t, "ruby");
+    let f = t.file("r/Gemfile", 10);
+    check(&o, HashMap::new(), &[ev(&f, CREATED | FILE)]);
+    let idx = index_of(&o);
+    assert_eq!(idx.len(), 1);
+    fs::remove_file(&f).unwrap();
+    check(&o, idx, &[ev(&f, REMOVED | FILE)]);
+}
+
+#[test]
+fn only_what_still_holds_is_known_about_edited_files() {
+    let t = Tmp::new("still");
+    let dirs = [
+        "a/src",
+        "gone/src",
+        "walked",
+        "walked/x",
+        "walked-too",
+        "look",
+    ];
+    let changed: BTreeMap<_, _> = dirs.iter().map(|d| (t.p(d), 7)).collect();
+    let plan = Plan {
+        deep: vec![t.p("walked")],
+        ..Plan::default()
+    };
+    let look = BTreeSet::from([t.p("look")]);
+    let events = [
+        ev(&t.p("gone"), REMOVED | IS_DIR),
+        ev(&t.p("a/src/x"), MODIFIED | FILE),
+    ];
+    let left = still_known(changed, &plan, &look, &events);
+    let want = ["a/src", "walked-too"].map(|d| (t.p(d), 7));
+    assert_eq!(left, BTreeMap::from(want));
+}
+
+#[test]
 fn touching_a_project_updates_its_age() {
     let t = Tmp::new("age");
     base(&t);
@@ -454,14 +494,17 @@ fn index_file_round_trip() {
         .collect();
     let repos = BTreeSet::from([t.p("a")]);
     let changed = BTreeMap::from([(t.p("b/src"), 99)]);
-    index::save(&o, &st, 1234, &hits, &repos, &changed);
+    // an odd name counts for the folder above, and does not cost the index
+    let mut odd = changed.clone();
+    odd.insert(t.p("b/src/new\nline"), 98);
+    index::save(&o, &st, 1234, &hits, &repos, &odd);
     let idx = index::load(&o).expect("index written");
     std::env::remove_var("XDG_CACHE_HOME");
     assert_eq!(idx.stamp, st);
     assert_eq!(idx.root, o.root);
     assert_eq!(idx.walked, 1234);
     assert_eq!(idx.repos, repos);
-    assert_eq!(idx.changed, BTreeSet::from([t.p("b/src")]));
+    assert_eq!(idx.changed, changed);
     assert_eq!(idx.hits.len(), 4);
     for (p, sig, b, m) in hits {
         assert_eq!(

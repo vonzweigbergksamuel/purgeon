@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::{fs, thread};
 
 use crate::os::is_tty;
-use crate::project::RECENT_SECS;
 use crate::targets::{add_target, print_profiles, profile_targets, Target};
 use crate::{cache, demo};
 
@@ -70,12 +69,17 @@ pub const DEFAULT_IGNORED: &[&str] = &[
 ];
 
 pub fn target_names(o: &Opts) -> String {
+    let trees = o.worktrees.then(|| WORKTREES.to_string());
     o.targets
         .iter()
         .map(|t| String::from_utf8_lossy(&t.name).into_owned())
+        .chain(trees)
         .collect::<Vec<_>>()
         .join(",")
 }
+
+/// Given to `-p` like a profile. Not part of `all`: a worktree is not a build folder.
+pub const WORKTREES: &str = "worktrees";
 
 /// Who decided what to look for.
 #[derive(Clone, Copy, PartialEq)]
@@ -101,10 +105,10 @@ pub struct Opts {
     pub root: PathBuf,
     pub targets: Vec<Target>,
     pub targets_from: TargetsFrom,
-    /// also look for git worktrees (TUI only)
+    /// also look for git worktrees
     pub worktrees: bool,
-    /// also look for files changed in this many last seconds (TUI only, see `Ages`)
-    pub recent: Option<u64>,
+    /// also find out when the files outside the build folders were changed (see `Ages`)
+    pub ages: bool,
     pub world: World,
     /// user -E names: never reported, never entered
     pub excludes: Vec<Vec<u8>>,
@@ -150,8 +154,10 @@ USAGE
 
 WHAT TO FIND
   -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
-                            ruby, elixir, dart, haskell, zig, terraform, all
-                            (default: node). `-p` alone lists them.
+                            ruby, elixir, dart, haskell, zig, terraform, xcode,
+                            expo, astro, pnpm, all (default: node), and worktrees
+                            (whole git worktrees; not part of all).
+                            `-p` alone lists them.
   -t, --targets A,B         Exact folder names instead of profiles,
                             e.g. -t node_modules  or  -t .turbo,.next
       --node-modules        Shortcut for -t node_modules
@@ -172,21 +178,23 @@ WHAT TO FIND
   -s, --sort size|path|age|none
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
-      --older-than DAYS     Only folders whose project was last touched DAYS+ ago
+      --older-than DAYS     Only folders whose project was last changed DAYS+ ago: any
+                            file outside the build folders, or its git repository
       --limit N             Only the first N results (after sorting; not in the TUI)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
                             16 to delete, on macOS 4)
 
 OUTPUT
       --json                One JSON document (scan / delete / delete-all)
-      --ndjson              Stream one JSON event per line while scanning
+      --ndjson              One JSON event per line and folder
       --npkill-format       With --json/--ndjson: emit npkill 1.0's JSON schema
       --list                Plain text (default when not a TTY)
 
 DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
-      --force               delete: allow paths not named TARGET or flagged risky
+      --force               delete: allow paths not named TARGET or flagged risky, and
+                            worktrees (-p worktrees) with unsaved work
       --background          Return as soon as the folders are out of the projects
                             and free the space in the background. Default: wait
                             and show progress until the space is free (Ctrl-C
@@ -201,6 +209,10 @@ AGENT USAGE
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
+  purgeon scan ~/code --json -p worktrees
+  purgeon delete ~/code/a-fix -p worktrees --json
+  \"unsaved\" says what deleting a worktree would lose (null = nothing). `delete`
+  refuses those without --force, and delete-all always keeps them.
 
 TUI OPTIONS
   -a, --select-all          Start with every type chosen and every folder selected
@@ -260,7 +272,7 @@ pub fn base_opts(interactive: bool) -> Opts {
         targets: profile_targets("node").unwrap(),
         targets_from: TargetsFrom::Default,
         worktrees: false,
-        recent: None,
+        ages: false,
         world: World::Disk,
         excludes: Vec::new(),
         ignored: Vec::new(),
@@ -350,11 +362,11 @@ pub fn parse_args() -> Opts {
                 if o.targets.is_empty() {
                     die("empty --targets")
                 }
-                o.targets_from = TargetsFrom::Names;
+                (o.targets_from, o.worktrees) = (TargetsFrom::Names, false);
             }
             "--node-modules" => {
                 o.targets = vec![Target::plain("node_modules")];
-                o.targets_from = TargetsFrom::Names;
+                (o.targets_from, o.worktrees) = (TargetsFrom::Names, false);
             }
             "-p" | "--profiles" | "--profile" => {
                 let Some(v) = args.next_if(|v| !v.as_bytes().starts_with(b"-")) else {
@@ -363,7 +375,12 @@ pub fn parse_args() -> Opts {
                 };
                 let v = v.to_string_lossy();
                 let mut ts: Vec<Target> = Vec::new();
+                o.worktrees = false;
                 for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if p == WORKTREES {
+                        o.worktrees = true;
+                        continue;
+                    }
                     let Some(more) = profile_targets(p) else {
                         die(&format!("unknown profile '{p}' (see `purgeon -p`)"))
                     };
@@ -452,13 +469,10 @@ pub fn parse_args() -> Opts {
     if o.mode == Mode::Tui && !interactive {
         o.mode = Mode::Scan;
     }
-    if o.mode == Mode::Tui {
-        if o.limit.is_some() {
-            die("--limit works with scan and delete-all, not in the TUI")
-        }
-        let days = o.older_than_days.unwrap_or(0);
-        o.recent = Some(days.saturating_mul(86400).max(RECENT_SECS));
+    if o.mode == Mode::Tui && o.limit.is_some() {
+        die("--limit works with scan and delete-all, not in the TUI")
     }
+    o.ages = matches!(o.mode, Mode::Tui | Mode::Scan | Mode::DeleteAll);
     if o.mode == Mode::Tui && o.targets_from == TargetsFrom::Default {
         // The first step of the TUI shows everything there is, and starts with the default.
         o.targets = profile_targets("all").unwrap();

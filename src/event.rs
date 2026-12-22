@@ -12,11 +12,11 @@ pub enum Event {
     Sized(usize, u64),
     /// Everything about a found folder: id, path, signature, bytes, project mtime.
     Known(usize, PathBuf, u64, u64, Option<u64>),
-    /// A folder with a `.git` in it (only with `Opts::worktrees`).
+    /// A folder with a `.git` in it (only with `Opts::worktrees` or `Opts::ages`).
     Repo(PathBuf),
     /// A folder that may not be opened (only with `Opts::worktrees`).
     Closed,
-    /// The newest file in this folder, when it was changed lately (see `Opts::recent`).
+    /// When the newest file in this folder was changed (only with `Opts::ages`).
     Changed(PathBuf, u64),
     /// A git worktree was found. `Known` and `Checked` follow.
     Worktree(usize, worktree::Worktree),
