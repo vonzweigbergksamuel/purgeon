@@ -642,13 +642,7 @@ fn many_folders_with_few_file_handles() {
         }
         let sh =
             format!("ulimit -n 128; exec '{BIN}' delete */node_modules --no-size --json {mode}");
-        let out = std::process::Command::new("sh")
-            .args(["-c", &sh])
-            .current_dir(fx.work())
-            .env("HOME", fx.root.join("home"))
-            .env("XDG_CACHE_HOME", fx.root.join("cache"))
-            .output()
-            .unwrap();
+        let out = fx.command("sh").args(["-c", &sh]).output().unwrap();
         let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
         assert_eq!(out.status.code(), Some(0), "{:?}", j.get("failed"));
         assert_eq!(j.get("deleted").arr().len(), 300);
@@ -662,7 +656,8 @@ fn ctrl_c_hands_the_rest_to_the_background() {
     let ps: Vec<_> = (0..4)
         .map(|i| fx.project(&format!("p{i}"), 60, 50))
         .collect();
-    let child = std::process::Command::new(BIN)
+    let child = fx
+        .command(BIN)
         .args([
             "delete-all",
             "-y",
@@ -672,9 +667,6 @@ fn ctrl_c_hands_the_rest_to_the_background() {
             "-j",
             "1",
         ])
-        .current_dir(fx.work())
-        .env("HOME", fx.root.join("home"))
-        .env("XDG_CACHE_HOME", fx.root.join("cache"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -695,6 +687,135 @@ fn ctrl_c_hands_the_rest_to_the_background() {
     // no project is left with half a folder, and the reaper finishes the job
     assert!(ps.iter().all(|p| !exists(p)));
     assert!(wait_trash_empty(&fx.trash(), WAIT));
+}
+
+/// A TUI that is freeing the space of one big deleted folder.
+fn tui_deleting(fx: &Fx) -> Term {
+    let a = fx.project("a", 150, 50);
+    let mut t = Term::start(fx, &["-t", "node_modules", "-j", "1"]);
+    t.wait_for("a/node_modules", WAIT);
+    t.press(" ");
+    assert!(wait_gone(&a, WAIT));
+    t
+}
+
+#[test]
+fn leaving_the_tui_hands_the_rest_to_the_background() {
+    let fx = Fx::new("tui-q");
+    let mut t = tui_deleting(&fx);
+    t.press("q");
+    assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    t.wait_for("deleted 1 folder(s)", WAIT);
+    t.wait_for("the rest is being freed in the background", WAIT);
+    assert!(wait_trash_empty(&fx.trash(), WAIT));
+}
+
+#[test]
+fn a_closed_terminal_hands_the_rest_to_the_background() {
+    for signal in ["HUP", "TERM"] {
+        let fx = Fx::new("tui-hup");
+        let mut t = tui_deleting(&fx);
+        t.signal(signal);
+        assert_eq!(t.child.wait().unwrap().code(), Some(130), "{signal}");
+        assert!(wait_trash_empty(&fx.trash(), WAIT), "{signal}: space lost");
+        assert!(exists(&fx.p("a/package.json")));
+    }
+}
+
+#[test]
+fn an_interrupted_delete_in_place_is_reported() {
+    // Without a trash folder nothing can finish the job: say so, and say what was not begun.
+    let fx = Fx::new("in-place-int");
+    let a = fx.project("a", 150, 50);
+    let bogus = fx.root.join("not-a-dir");
+    fs::write(&bogus, "x").unwrap();
+    let child = fx
+        .command(BIN)
+        .args(["delete", &s(&a), "--no-size", "--json", "-j", "1"])
+        .env("XDG_CACHE_HOME", &bogus)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(wait_gone(&a.join(".package-lock.json"), WAIT)); // it has begun
+    std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert_eq!(out.status.code(), Some(130), "{j:?}");
+    let why = j.get("failed").arr()[0].get("error").str();
+    assert!(why.contains("interrupted while deleting"), "{why}");
+}
+
+#[test]
+fn an_empty_or_relative_cache_setting_counts_as_not_set() {
+    for dir in ["", "rel/cache"] {
+        let fx = Fx::new("xdg");
+        let a = fx.project("a", 1, 1);
+        let args = ["delete", &s(&a), "--json"];
+        let out = fx.run_env(&fx.work(), &args, &[("XDG_CACHE_HOME", dir.as_ref())]);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(!exists(&a));
+        assert!(!exists(&fx.p("purgeon")) && !exists(&fx.p("rel")));
+        let trash = fx.root.join("home/.cache/purgeon/.purgeon-trash");
+        assert!(trash.is_dir() && trash_entries(&trash).is_empty());
+    }
+}
+
+#[test]
+fn paths_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fx::new("bytes");
+    let trash = fx.dir("ok/.purgeon-trash");
+    fx.file("ok/.purgeon-trash/.purgeon-trash", 5);
+    fx.file("ok/.purgeon-trash/1-old/x.js", 10);
+    let odd = fx
+        .work()
+        .join(std::ffi::OsStr::from_bytes(b"bad\xff/.purgeon-trash"));
+    // (macOS refuses to create such a folder; naming it must still not stop the reaper)
+    let made = fs::create_dir_all(odd.join("1-old")).is_ok();
+    if made {
+        fs::write(odd.join(".purgeon-trash"), "marker").unwrap();
+    }
+    let out = fx
+        .command(BIN)
+        .arg("__reap")
+        .args([&odd, &trash])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!exists(&trash) && !exists(&odd));
+}
+
+#[test]
+fn apple_double_files_do_not_keep_a_trash_folder() {
+    // On disks without extended attributes, macOS puts `._x` next to `x`.
+    let fx = Fx::new("apple-double");
+    let t = fx.dir("a/.purgeon-trash");
+    fx.file("a/.purgeon-trash/.purgeon-trash", 5);
+    fx.file("a/.purgeon-trash/._.purgeon-trash", 5);
+    let list = fx.root.join("cache/purgeon/trashes");
+    fs::create_dir_all(&list).unwrap();
+    fs::write(list.join("1"), s(&t)).unwrap();
+    assert!(fx.run(&["scan"]).status.success());
+    assert!(!exists(&t), "left behind");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nothing_is_left_behind_on_an_exfat_disk() {
+    for mode in [&[][..], &["--background"][..]] {
+        let fx = Fx::new("exfat");
+        let disk = Disk::mount(&fx, "disk", "ExFAT");
+        let a = fx.project("disk/a", 2, 3);
+        let (j, code) = fx.json(&[&["delete", &s(&a)][..], mode].concat());
+        assert_eq!(code, 0, "{j:?}");
+        assert!(!exists(&a) && exists(&disk.at.join("a/package.json")));
+        assert!(wait_gone(&fx.p("disk/a/.purgeon-trash"), WAIT), "left");
+        let list = fx.root.join("cache/purgeon/trashes");
+        assert_eq!(fs::read_dir(list).unwrap().count(), 0);
+    }
 }
 
 #[test]

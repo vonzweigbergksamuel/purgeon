@@ -92,16 +92,22 @@ impl Fx {
 
     /// Run with extra environment variables (on top of the sandboxed HOME / XDG_CACHE_HOME).
     pub fn run_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
-        let mut c = Command::new(BIN);
-        c.args(args)
-            .current_dir(cwd)
-            .env("HOME", self.root.join("home"))
-            .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env_remove("NO_COLOR");
+        let mut c = self.command(BIN);
+        c.args(args).current_dir(cwd);
         for (k, v) in env {
             c.env(k, v);
         }
         c.output().expect("run purgeon")
+    }
+
+    /// `program`, sandboxed: started in the work folder, with HOME and the cache in the fixture.
+    pub fn command(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.current_dir(self.work())
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env_remove("NO_COLOR");
+        c
     }
 
     /// purgeon's trash folder inside this fixture's cache.
@@ -148,6 +154,127 @@ pub fn wait_trash_empty(t: &Path, timeout: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// purgeon's TUI in a pseudo terminal.
+pub struct Term {
+    pub child: std::process::Child,
+    keys: fs::File,
+    screen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Term {
+    pub fn start(fx: &Fx, args: &[&str]) -> Term {
+        use std::ffi::CStr;
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::raw::{c_char, c_int};
+        extern "C" {
+            fn posix_openpt(flags: c_int) -> c_int;
+            fn grantpt(fd: c_int) -> c_int;
+            fn unlockpt(fd: c_int) -> c_int;
+            fn ptsname(fd: c_int) -> *const c_char;
+        }
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(()); // ptsname
+        let (keys, tty) = {
+            let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let fd = posix_openpt(2); // O_RDWR
+                assert!(fd >= 0 && grantpt(fd) == 0 && unlockpt(fd) == 0);
+                let name = CStr::from_ptr(ptsname(fd)).to_str().unwrap().to_string();
+                (fs::File::from_raw_fd(fd), name)
+            }
+        };
+        let tty = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tty)
+            .unwrap();
+        let child = fx
+            .command(BIN)
+            .args(args)
+            .stdin(tty.try_clone().unwrap())
+            .stdout(tty.try_clone().unwrap())
+            .stderr(tty)
+            .spawn()
+            .unwrap();
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut from, to) = (keys.try_clone().unwrap(), screen.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut b) {
+                to.lock().unwrap().extend(&b[..n]);
+            }
+        });
+        Term {
+            child,
+            keys,
+            screen,
+        }
+    }
+
+    pub fn press(&mut self, keys: &str) {
+        std::io::Write::write_all(&mut self.keys, keys.as_bytes()).unwrap();
+    }
+
+    /// Wait until `text` has been drawn.
+    pub fn wait_for(&self, text: &str, timeout: Duration) {
+        let t0 = Instant::now();
+        loop {
+            let s = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+            if s.contains(text) {
+                return;
+            }
+            assert!(t0.elapsed() < timeout, "no {text:?} on screen:\n{s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn signal(&self, name: &str) {
+        let ok = Command::new("kill")
+            .args([&format!("-{name}"), &self.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+}
+
+/// A small disk image, mounted inside the fixture; unmounted when dropped.
+#[cfg(target_os = "macos")]
+pub struct Disk {
+    pub at: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Disk {
+    pub fn mount(fx: &Fx, rel: &str, fs_name: &str) -> Disk {
+        let at = fx.dir(rel);
+        let image = fx.root.join(format!("{}.dmg", rel.replace('/', "-")));
+        let run = |args: &[&str]| {
+            let out = Command::new("hdiutil").args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "hdiutil {args:?}: {err}");
+        };
+        let (at_s, image) = (at.to_str().unwrap(), image.to_str().unwrap());
+        if !Path::new(image).exists() {
+            run(&[
+                "create", "-size", "20m", "-fs", fs_name, "-volname", "PURGEON", image,
+            ]);
+        }
+        run(&["attach", image, "-nobrowse", "-mountpoint", at_s]);
+        Disk { at }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.at)
+            .output();
     }
 }
 

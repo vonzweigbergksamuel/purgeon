@@ -15,9 +15,9 @@ purgeon delete <path>... --json      # agent-safe delete
 
 ## How it is fast
 
-- **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project never ends up with half a folder. Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
-- **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
-- **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the index is more than 3 days old, or you pass `--no-index`, `--no-cache` or `--no-size`. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
+- **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
+- **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
+- **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
 
@@ -85,9 +85,9 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 
 ## Safety
 
-- **Symlinks are never followed.** "Is this a real folder?" and opening it are one system call (`O_NOFOLLOW`), on macOS and Linux, so nothing can be swapped in between.
+- **Symlinks are never followed.** "Is this a real folder?" and opening it are one system call (`O_NOFOLLOW`), on macOS and Linux. Everything in a trash folder is deleted relative to that folder, held open and checked once, so swapping its path for a symlink redirects nothing.
 - **Every folder is checked again right before it is deleted.**
-- **An interrupted delete is finished by the next purgeon command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If one cannot be remembered, the folder is deleted in place instead.
+- **An interrupted delete is finished by the next purgeon command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If no trash folder can be used, the folder is deleted in place instead; interrupting that can leave half a folder, which is reported as failed.
 - **Space that cannot be freed is reported**, with exit code 1. When that happens in the background, the next purgeon command says so and tries again.
 - Only folders named `.purgeon-trash` that hold a real marker file are ever emptied.
 - **There is no undo.** The trash is emptied right away.
@@ -114,9 +114,9 @@ Agent skill: `skills/purgeon/SKILL.md` (copy it to `~/.claude/skills/purgeon/`).
 
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # 50-51 tests of our own (~0.5 s)
-cargo test --bin purgeon       # 22 unit tests (the incremental planner and safety, on every OS)
-cargo test --test incremental  # 10 macOS tests against the real FSEvents journal
+cargo test --test cli          # about 55 tests of our own (~5 s)
+cargo test --bin purgeon       # 27 unit tests (the incremental planner and safety, on every OS)
+cargo test --test incremental  # 16 macOS tests against the real FSEvents journal
 cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
@@ -130,7 +130,8 @@ bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a r
   - deletion refuses non-targets, symlinks, files, sensitive paths and folders without their marker file;
   - dry-run changes nothing;
   - the background reaper keeps symlink targets and hard links too, never touches a folder without a real marker file (or a symlinked one), unlocks read-only folders it owns, and resumes leftovers, also next to projects on other disks;
-  - Ctrl-C hands over to the background, and a background process that cannot start is reported;
+  - a trash folder that is swapped for a symlink while it is being emptied redirects nothing;
+  - Ctrl-C, `q` in the TUI and a closed terminal hand over to the background, and a background process that cannot start is reported;
   - every folder is checked again right before it is deleted (results may come from an index or an old TUI scan).
 - **The incremental planner** is unit-tested on every OS: after each kind of change (new project, install, delete, grow, rename, a rule's marker file added or removed, symlinks, ignored folders) it must give exactly what a full walk gives. On macOS the same is checked end to end against the real journal.
 - **Mutation-checked:** each safety property was broken on purpose, and the right test went red.

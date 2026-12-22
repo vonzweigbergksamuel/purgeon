@@ -166,17 +166,121 @@ fn many_rescans_in_a_row() {
     }
 }
 
+fn index_file(fx: &Fx) -> std::path::PathBuf {
+    fs::read_dir(fx.root.join("cache/purgeon"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("index-"))
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn swap_two_projects() {
+    let fx = Fx::new("inc-swap");
+    base(&fx);
+    prime(&fx);
+    fs::rename(fx.p("a"), fx.p("tmp")).unwrap();
+    fs::rename(fx.p("b"), fx.p("a")).unwrap();
+    check(&fx);
+    // and the size cache did not learn a wrong size
+    let j = scan(&fx, &["--no-index"]);
+    assert_eq!(results(&j), results(&scan(&fx, &["--no-cache"])));
+}
+
+#[test]
+fn rename_that_only_changes_case_or_accents() {
+    let fx = Fx::new("inc-case");
+    base(&fx);
+    fx.project("Proj", 1, 1);
+    prime(&fx);
+    fs::rename(fx.p("Proj"), fx.p("proj")).unwrap();
+    assert_eq!(check(&fx).get("count").u64(), 4);
+    // the same letter, composed and decomposed
+    for name in ["caf\u{e9}", "nai\u{308}ve"] {
+        fx.project(name, 1, 1);
+        check(&fx);
+        fs::rename(fx.p(name), fx.p("plain")).unwrap();
+        check(&fx);
+        fs::rename(fx.p("plain"), fx.p(name)).unwrap();
+        check(&fx);
+    }
+}
+
+#[test]
+fn another_disk_below_the_root() {
+    let fx = Fx::new("inc-disk");
+    base(&fx);
+    prime(&fx);
+    let disk = Disk::mount(&fx, "disk", "APFS");
+    assert_eq!(scan(&fx, &[]).get("index").str(), "full", "mounted since");
+    // macOS may report the mount itself a little later: that is one more full walk
+    let t0 = std::time::Instant::now();
+    while scan(&fx, &[]).get("index").str() == "full" {
+        assert!(t0.elapsed() < Duration::from_secs(20), "index never used");
+    }
+    fx.project("disk/one", 1, 1);
+    assert_eq!(check(&fx).get("count").u64(), 4);
+    fx.project("disk/two", 1, 1);
+    fs::remove_dir_all(fx.p("disk/one")).unwrap();
+    fx.file("disk/two/node_modules/big.js", 400_000);
+    assert_eq!(check(&fx).get("count").u64(), 4);
+    drop(disk);
+    let j = scan(&fx, &[]);
+    assert_eq!(j.get("index").str(), "full", "unmounted since");
+    assert_eq!(j.get("count").u64(), 3);
+}
+
+#[test]
+fn data_volume_paths_do_not_use_the_index() {
+    let fx = Fx::new("inc-data");
+    base(&fx);
+    let root = format!("/System/Volumes/Data{}", fx.work().display());
+    for _ in 0..2 {
+        assert_eq!(scan(&fx, &[&root]).get("index").str(), "off");
+    }
+}
+
+#[test]
+fn elapsed_time_includes_reading_the_journal() {
+    let fx = Fx::new("inc-time");
+    base(&fx);
+    prime(&fx);
+    assert!(check(&fx).get("elapsed_ms").u64() > 0);
+}
+
+#[test]
+fn incremental_scans_do_not_postpone_the_full_walk() {
+    let fx = Fx::new("inc-age");
+    base(&fx);
+    prime(&fx);
+    let f = index_file(&fx);
+    let walked = |new: Option<u64>| -> u64 {
+        let text = fs::read_to_string(&f).unwrap();
+        let (head, body) = text.split_once('\n').unwrap();
+        let mut h: Vec<String> = head.split('\t').map(String::from).collect();
+        let old = h[4].parse().unwrap();
+        if let Some(t) = new {
+            h[4] = t.to_string();
+            fs::write(&f, format!("{}\n{body}", h.join("\t"))).unwrap();
+        }
+        old
+    };
+    let now = walked(None);
+    let two_days_ago = now - 2 * 86400;
+    walked(Some(two_days_ago));
+    assert_eq!(scan(&fx, &[]).get("index").str(), "incremental");
+    assert_eq!(walked(None), two_days_ago);
+    walked(Some(now + 86400)); // a clock that was wrong
+    assert_eq!(scan(&fx, &[]).get("index").str(), "full");
+}
+
 #[test]
 fn stale_or_foreign_index_means_a_full_walk() {
     let fx = Fx::new("inc-stale");
     base(&fx);
     prime(&fx);
-    let f = fs::read_dir(fx.root.join("cache/purgeon"))
-        .unwrap()
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with("index-"))
-        .unwrap()
-        .path();
+    let f = index_file(&fx);
     let text = fs::read_to_string(&f).unwrap();
     let mut head: Vec<String> = text
         .lines()
@@ -186,7 +290,7 @@ fn stale_or_foreign_index_means_a_full_walk() {
         .map(String::from)
         .collect();
     let body: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
-    // header: magic, version, uuid, event id, saved, root
+    // header: magic, version, uuid, event id, last full walk, root
     let write = |h: &[String]| fs::write(&f, format!("{}\n{body}", h.join("\t"))).unwrap();
     head[4] = "1000".into(); // 1970: too old
     write(&head);

@@ -11,11 +11,11 @@
 //! No dependencies beyond `std` (+ a few libc symbols declared by hand).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::raw::{c_int, c_ulong};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::raw::{c_char, c_int, c_ulong};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -522,8 +522,8 @@ fn base_opts(interactive: bool) -> Opts {
 fn parse_args() -> Opts {
     let interactive = is_tty(0) && is_tty(1);
     let mut o = base_opts(interactive);
-    let mut args = std::env::args().skip(1).peekable();
-    match args.peek().map(String::as_str) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    match args.peek().and_then(|a| a.to_str()) {
         Some("scan" | "list" | "ls") => {
             o.mode = Mode::Scan;
             args.next();
@@ -546,12 +546,18 @@ fn parse_args() -> Opts {
         }
         _ => {}
     }
-    let mut positional: Vec<String> = Vec::new();
+    let mut positional: Vec<OsString> = Vec::new(); // any bytes: paths need not be UTF-8
     let mut no_ignore_default = false;
-    while let Some(a) = args.next() {
-        let mut val = |name: &str| {
+    while let Some(raw) = args.next() {
+        let a = raw.to_string_lossy().into_owned();
+        let mut os_val = |name: &str| {
             args.next()
                 .unwrap_or_else(|| die(&format!("{name} needs a value")))
+        };
+        let mut val = |name: &str| {
+            os_val(name)
+                .into_string()
+                .unwrap_or_else(|_| die(&format!("{name}: not valid UTF-8")))
         };
         match a.as_str() {
             "-h" | "--help" => {
@@ -575,10 +581,11 @@ fn parse_args() -> Opts {
             }
             "--node-modules" => o.targets = vec![Target::plain("node_modules")],
             "-p" | "--profiles" | "--profile" => {
-                let Some(v) = args.next_if(|v| !v.starts_with('-')) else {
+                let Some(v) = args.next_if(|v| !v.as_bytes().starts_with(b"-")) else {
                     print_profiles();
                     std::process::exit(0)
                 };
+                let v = v.to_string_lossy();
                 let mut ts: Vec<Target> = Vec::new();
                 for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let Some(more) = profile_targets(p) else {
@@ -591,7 +598,7 @@ fn parse_args() -> Opts {
                 o.targets = ts;
             }
             "-f" | "--full" => {
-                positional.push(std::env::var("HOME").unwrap_or_else(|_| die("HOME not set")))
+                positional.push(std::env::var_os("HOME").unwrap_or_else(|| die("HOME not set")))
             }
             "--no-ignore-default" => no_ignore_default = true,
             "--include-sensitive" => o.include_sensitive = true,
@@ -643,9 +650,9 @@ fn parse_args() -> Opts {
             "-y" | "--yes" => o.yes = true,
             "--dry-run" => o.dry_run = true,
             "--force" => o.force = true,
-            "-d" | "--directory" => positional.push(val(&a)),
+            "-d" | "--directory" => positional.push(os_val(&a)),
             s if s.starts_with('-') && s.len() > 1 => die(&format!("unknown option '{s}'")),
-            s => positional.push(s.to_string()),
+            _ => positional.push(raw),
         }
     }
     if !no_ignore_default {
@@ -755,7 +762,7 @@ fn term_size() -> (usize, usize) {
 // Symlinks are never reported as directories, so they are never followed.
 
 extern "C" {
-    fn openat(fd: c_int, path: *const std::os::raw::c_char, oflag: c_int, ...) -> c_int;
+    fn openat(fd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
 }
 #[cfg(target_os = "macos")]
 mod flags {
@@ -763,6 +770,11 @@ mod flags {
     pub const O_DIRECTORY: i32 = 0x0010_0000;
     pub const O_NOFOLLOW: i32 = 0x0100;
     pub const O_CLOEXEC: i32 = 0x0100_0000;
+    pub const O_NONBLOCK: i32 = 0x4;
+    pub const O_CREAT: i32 = 0x200;
+    pub const O_EXCL: i32 = 0x800;
+    pub const AT_SYMLINK_NOFOLLOW: i32 = 0x20;
+    pub type ModeT = u16;
 }
 #[cfg(not(target_os = "macos"))]
 mod flags {
@@ -777,13 +789,19 @@ mod flags {
     pub const O_DIRECTORY: i32 = if ARM_LIKE { 0x4000 } else { 0x1_0000 };
     pub const O_NOFOLLOW: i32 = if ARM_LIKE { 0x8000 } else { 0x2_0000 };
     pub const O_CLOEXEC: i32 = 0x8_0000;
+    pub const O_NONBLOCK: i32 = 0x800;
+    pub const O_CREAT: i32 = 0x40;
+    pub const O_EXCL: i32 = 0x80;
+    pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    pub type ModeT = u32;
 }
+const O_RDONLY: c_int = 0;
+const O_WRONLY: c_int = 1;
 
 /// Open a directory relative to its parent's fd (no full-path lookup in the kernel).
 /// "Is it a real directory, not a symlink?" and the open are one system call, so nothing
 /// can be swapped in between.
 fn open_dir(loc: &Loc) -> io::Result<OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
     let pfd = loc
         .parent
         .as_ref()
@@ -797,10 +815,20 @@ fn open_dir(loc: &Loc) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Open (or, with O_CREAT, create) file `name` in an open directory. Never follows a
+/// symlink and never blocks on a fifo.
+fn open_file_at(dir: &OwnedFd, name: &CStr, how: c_int) -> io::Result<fs::File> {
+    let how = how | flags::O_NOFOLLOW | flags::O_NONBLOCK | flags::O_CLOEXEC;
+    let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), how, 0o644 as c_int) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
 #[cfg(target_os = "macos")]
 mod lister {
     use super::*;
-    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::raw::c_void;
 
     #[repr(C)]
@@ -924,7 +952,6 @@ mod lister {
 #[cfg(not(target_os = "macos"))]
 mod lister {
     use super::*;
-    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
 
     pub struct Buf;
@@ -984,6 +1011,33 @@ impl Loc {
     }
 }
 
+/// A folder to delete: its name in an open directory. Everything that deletes goes through
+/// this open directory, so swapping a folder on the way there cannot redirect it.
+#[derive(Clone)]
+struct Doomed {
+    dir: Arc<OwnedFd>,
+    name: CString,
+    /// where it is, for messages
+    path: PathBuf,
+}
+
+impl Doomed {
+    /// A folder that is deleted where it is.
+    fn at(path: &Path) -> io::Result<Doomed> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::other("not deletable"));
+        };
+        Ok(Doomed {
+            dir: Arc::new(open_dir(&Loc::root(parent))?),
+            name: CString::new(name.as_bytes())?,
+            path: path.to_path_buf(),
+        })
+    }
+    fn loc(&self) -> Loc {
+        Loc::child(&self.dir, self.name.as_bytes())
+    }
+}
+
 enum Job {
     Scan(PathBuf, Loc),
     Size(Arc<Found>, Loc),
@@ -1030,15 +1084,14 @@ impl RmTree {
 }
 
 extern "C" {
-    fn unlinkat(fd: c_int, path: *const std::os::raw::c_char, flags: c_int) -> c_int;
+    fn unlinkat(fd: c_int, path: *const c_char, flags: c_int) -> c_int;
 }
 #[cfg(target_os = "macos")]
 const AT_REMOVEDIR: c_int = 0x80;
 #[cfg(not(target_os = "macos"))]
 const AT_REMOVEDIR: c_int = 0x200;
 
-fn unlink_at(fd: &OwnedFd, name: &CString, flags: c_int) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+fn unlink_at(fd: &OwnedFd, name: &CStr, flags: c_int) -> io::Result<()> {
     if unsafe { unlinkat(fd.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
@@ -1148,32 +1201,27 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
         return;
     };
     drop(loc);
-    let mut subdirs: Vec<Vec<u8>> = Vec::new();
-    let mut hits: Vec<(Vec<u8>, usize)> = Vec::new();
-    let enterable = |name: &[u8]| enterable(o, dir, name);
+    let mut names: Vec<Vec<u8>> = Vec::new();
     let _ = lister::list_fd(&fd, buf, false, |name, is_dir, _| {
-        if !is_dir || name == trash::MARK.as_bytes() || o.excludes.iter().any(|e| e == name) {
-            return;
-        }
-        if let Some(ti) = o.targets.iter().position(|t| t.name == name) {
-            hits.push((name.to_vec(), ti));
-        } else if enterable(name) {
-            subdirs.push(name.to_vec());
+        if is_dir {
+            names.push(name.to_vec());
         }
     });
-    if hits.is_empty() && subdirs.is_empty() {
-        return;
+    // Classified after the listing: rules may have to look at the disk.
+    let mut subdirs: Vec<Vec<u8>> = Vec::new();
+    let mut hits: Vec<Vec<u8>> = Vec::new();
+    for name in names {
+        match classify(o, dir, &name) {
+            Class::Skip => {}
+            Class::Found => hits.push(name),
+            Class::Enter => subdirs.push(name),
+        }
     }
-    // A candidate whose rules fail is just a normal folder (npkill R21).
-    let (hits, failed): (Vec<_>, Vec<_>) = hits
-        .into_iter()
-        .partition(|(n, ti)| o.targets[*ti].matches(&dir.join(OsStr::from_bytes(n))));
-    subdirs.extend(failed.into_iter().map(|(n, _)| n).filter(|n| enterable(n)));
     if hits.is_empty() && subdirs.is_empty() {
         return;
     }
     let fd = Arc::new(fd);
-    for (name, _) in hits {
+    for name in hits {
         let path = dir.join(OsStr::from_bytes(&name));
         if !sh.known.is_empty() && sh.known.contains(&path) {
             continue; // reported by the incremental scan already
@@ -1211,12 +1259,36 @@ fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Ve
     }
 }
 
-/// Would the walker enter folder `name` inside `parent`? (Not for TARGET names or
-/// `-E` excludes, which `scan` checks first.)
-fn enterable(o: &Opts, parent: &Path, name: &[u8]) -> bool {
-    !(o.exclude_hidden && name.first() == Some(&b'.'))
-        && !o.ignored.iter().any(|e| e == name)
-        && (o.include_sensitive || !sensitive_dir(o, parent, name))
+#[derive(PartialEq)]
+enum Class {
+    /// neither reported nor entered
+    Skip,
+    /// a TARGET whose rules hold: reported, never entered
+    Found,
+    /// a normal folder: searched
+    Enter,
+}
+
+/// What a scan does with directory `name` inside `parent`. The walker and the incremental
+/// planner both ask this, so they cannot disagree. Every option used here must be part of
+/// `index::fingerprint`.
+fn classify(o: &Opts, parent: &Path, name: &[u8]) -> Class {
+    if name == trash::MARK.as_bytes() || o.excludes.iter().any(|e| e == name) {
+        return Class::Skip;
+    }
+    // A target whose rules fail is just a normal folder (npkill R21).
+    if let Some(t) = o.targets.iter().find(|t| t.name == name) {
+        if t.matches(&parent.join(OsStr::from_bytes(name))) {
+            return Class::Found;
+        }
+    }
+    let skip = (o.exclude_hidden && name.first() == Some(&b'.'))
+        || o.ignored.iter().any(|e| e == name)
+        || (!o.include_sensitive && sensitive_dir(o, parent, name));
+    match skip {
+        true => Class::Skip,
+        false => Class::Enter,
+    }
 }
 
 fn size(sh: &Shared, found: Arc<Found>, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
@@ -1363,9 +1435,9 @@ enum Start {
     /// Just measure these folders (ids = their index).
     Measure(Vec<PathBuf>),
     /// Delete these folders, all at once (ids = their index).
-    Remove(Vec<PathBuf>, RmMode),
+    Remove(Vec<Doomed>, RmMode),
     /// Unlink only the big files below these folders (the reaper's first pass).
-    RemoveBig(Vec<PathBuf>),
+    RemoveBig(Vec<Doomed>),
     /// Report what the change journal says is unchanged, and walk only what changed.
     Incremental(index::Plan),
 }
@@ -1444,53 +1516,25 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             let loc = Loc::root(&root);
             sh.push(Job::Scan(root, loc))
         }
-        Start::Remove(paths, how) => {
-            sh.next_id.store(paths.len(), SeqCst);
-            // Folders in the trash share one parent: open it once, not once per folder.
-            let mut last: Option<(PathBuf, Arc<OwnedFd>)> = None;
-            for (id, path) in paths.into_iter().enumerate() {
-                let tree = Arc::new(RmTree {
-                    id,
-                    error: Mutex::new(None),
-                    how,
-                });
-                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                    let _ = tx.send(Event::Deleted(
-                        id,
-                        Err(format!("{}: not deletable", path.display())),
-                    ));
-                    continue;
-                };
-                let opened = match &last {
-                    Some((p, fd)) if p == parent => Ok(fd.clone()),
-                    _ => open_dir(&Loc::root(parent)).map(Arc::new),
-                };
-                let parent_fd = match opened {
-                    Ok(fd) => {
-                        last = Some((parent.to_path_buf(), fd.clone()));
-                        fd
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Event::Deleted(
-                            id,
-                            Err(format!("{}: {e}", parent.display())),
-                        ));
-                        continue;
-                    }
-                };
+        Start::Remove(list, how) => {
+            for (id, d) in list.into_iter().enumerate() {
                 let node = Arc::new(RmNode {
-                    parent_fd,
-                    name: CString::new(name.as_bytes()).unwrap_or_default(),
+                    parent_fd: d.dir,
+                    name: d.name,
                     pending: AtomicUsize::new(1),
                     up: None,
-                    tree,
+                    tree: Arc::new(RmTree {
+                        id,
+                        error: Mutex::new(None),
+                        how,
+                    }),
                 });
                 sh.push(Job::Remove(node));
             }
         }
-        Start::RemoveBig(paths) => {
-            for (id, path) in paths.into_iter().enumerate() {
-                sh.push(Job::Big(id, Loc::root(&path)));
+        Start::RemoveBig(list) => {
+            for (id, d) in list.iter().enumerate() {
+                sh.push(Job::Big(id, d.loc()));
             }
         }
         Start::Measure(paths) => {
@@ -1531,6 +1575,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
 /// earlier run is valid (macOS), and writes a fresh index when the search is done.
 /// Sends `Index` first, then `Found` + `Known` per folder (never `Sized`), then `ScanDone`.
 fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
+    let t0 = Instant::now(); // reading the journal is part of the scan
     thread::spawn(move || {
         // Captured before the walk: whatever changes from here on is replayed next time.
         let stamp = index::enabled(&opts)
@@ -1543,9 +1588,9 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
             (Some(_), Some(_)) => "incremental",
         }));
         let (itx, irx) = channel();
-        let start = match plan {
-            Some(p) => Start::Incremental(p),
-            None => Start::Scan(opts.root.clone()),
+        let (start, walked) = match plan {
+            Some((p, walked)) => (Start::Incremental(p), walked),
+            None => (Start::Scan(opts.root.clone()), now_secs()),
         };
         start_search(opts.clone(), itx, start);
         let mut pending: HashMap<usize, (PathBuf, u64)> = HashMap::new();
@@ -1568,12 +1613,13 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
                     done.push((p.clone(), sig, bytes, m));
                     let _ = tx.send(Event::Known(id, p, sig, bytes, m));
                 }
-                Event::ScanDone(d) => {
+                Event::ScanDone(_) => {
+                    let took = t0.elapsed();
                     // Written before ScanDone is passed on: the caller may exit right after.
                     if let Some(st) = &stamp {
-                        index::save(&opts, st, &done);
+                        index::save(&opts, st, walked, &done);
                     }
-                    let _ = tx.send(Event::ScanDone(d));
+                    let _ = tx.send(Event::ScanDone(took));
                     break;
                 }
                 other => {
@@ -1611,20 +1657,46 @@ fn leave_on_signals() {
     }
 }
 
-/// Run a removal to its end, passing on every event. False if the user left first.
-fn run_removal(opts: &Arc<Opts>, start: Start, can_leave: bool, mut on: impl FnMut(Event)) -> bool {
+#[derive(PartialEq)]
+enum Ended {
+    Finished,
+    /// The user left first: some of it is not done.
+    UserLeft,
+}
+
+/// Run a removal to its end, passing on every event. With `can_leave` it stops when the
+/// user leaves, and does not even start when they already have.
+fn run_removal(
+    opts: &Arc<Opts>,
+    start: Start,
+    can_leave: bool,
+    mut on: impl FnMut(Event),
+) -> Ended {
+    let left = || can_leave && LEAVE.load(SeqCst);
+    if left() {
+        return Ended::UserLeft;
+    }
     let (tx, rx) = channel();
     start_search(opts.clone(), tx, start);
     loop {
-        if can_leave && LEAVE.load(SeqCst) {
-            return false;
+        if left() {
+            return Ended::UserLeft;
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Event::ScanDone(_)) | Err(RecvTimeoutError::Disconnected) => return true,
+            Ok(Event::ScanDone(_)) | Err(RecvTimeoutError::Disconnected) => return Ended::Finished,
             Ok(ev) => on(ev),
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct DeletePolicy {
+    /// `delete --force`: any real directory may go, not only TARGET folders.
+    any_dir: bool,
+    /// Ctrl-C also stops deletes in place, which nothing can take over. (In the TUI, `q`
+    /// waits for them instead.)
+    stop_in_place: bool,
 }
 
 /// Delete `paths`. Each folder is first renamed into a trash folder on the same
@@ -1632,35 +1704,43 @@ fn run_removal(opts: &Arc<Opts>, start: Start, can_leave: bool, mut on: impl FnM
 /// space is freed, here (reporting progress) or by a detached background process
 /// (`--background`, or when the user leaves). Folders that cannot be moved are deleted
 /// in place. `on` gets any number of `Freed`, then one `Deleted` or `Pending` per path.
-fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf], on: &mut dyn FnMut(Event)) {
-    // Results may come from an index or a scan that ran a while ago (TUI): check each
-    // folder again right before it goes. `delete --force` may name non-targets.
-    let check_target = !(opts.mode == Mode::Delete && opts.force);
+fn delete_paths(
+    opts: &Arc<Opts>,
+    paths: &[PathBuf],
+    policy: DeletePolicy,
+    on: &mut dyn FnMut(Event),
+) {
     let mut in_place: Vec<usize> = Vec::new();
-    let mut moved: Vec<(usize, PathBuf)> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
+    let mut entries: Vec<Doomed> = Vec::new();
     let mut batches: Vec<trash::Batch> = Vec::new();
     for (i, p) in paths.iter().enumerate() {
         let fail = if LEAVE.load(SeqCst) {
             Some("interrupted, not deleted".to_string())
         } else {
-            changed_reason(opts, p, check_target)
+            // Results may come from an index or a scan that ran a while ago (TUI): check
+            // each folder again right before it goes.
+            check_deletable(opts, p, policy.any_dir)
+                .err()
+                .map(|e| e.changed())
         };
         if let Some(why) = fail {
             on(Event::Deleted(i, Err(format!("{}: {why}", p.display()))));
             continue;
         }
         match trash::move_in(p, &mut batches) {
-            Ok(entry) => moved.push((i, entry)),
+            Ok(entry) => {
+                ids.push(i);
+                entries.push(entry);
+            }
             Err(_) => in_place.push(i),
         }
     }
     let trash_dirs: Vec<PathBuf> = batches.iter().map(|b| b.trash.clone()).collect();
-    let ids: Vec<usize> = moved.iter().map(|(i, _)| *i).collect();
-    let entries: Vec<PathBuf> = moved.into_iter().map(|(_, e)| e).collect();
     let mut open: BTreeSet<usize> = ids.iter().copied().collect();
     let mut hand_over = opts.background;
     if !hand_over {
-        let left = trash::free(opts, &entries, true, |ev| match ev {
+        let ended = trash::free(opts, &entries, true, |ev| match ev {
             Event::Freed(k, b) => on(Event::Freed(ids[k], b)),
             Event::Deleted(k, r) => {
                 open.remove(&ids[k]);
@@ -1668,14 +1748,14 @@ fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf], on: &mut dyn FnMut(Event)) 
                     format!(
                         "{}: moved to {}, but its space could not be freed: {e}",
                         paths[ids[k]].display(),
-                        entries[k].display()
+                        entries[k].path.display()
                     )
                 });
                 on(Event::Deleted(ids[k], r));
             }
             _ => {}
         });
-        hand_over = !left;
+        hand_over = ended == Ended::UserLeft;
     }
     drop(batches); // releases the locks, so a background reaper may take the entries
     if hand_over && !open.is_empty() {
@@ -1693,18 +1773,31 @@ fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf], on: &mut dyn FnMut(Event)) 
     } else {
         trash_dirs.iter().for_each(|d| trash::tidy(d));
     }
+    let mut slow: Vec<Doomed> = Vec::new();
+    in_place.retain(|&i| match Doomed::at(&paths[i]) {
+        Ok(d) => {
+            slow.push(d);
+            true
+        }
+        Err(e) => {
+            on(Event::Deleted(
+                i,
+                Err(format!("{}: {e}", paths[i].display())),
+            ));
+            false
+        }
+    });
     if in_place.is_empty() {
         return;
     }
-    let slow: Vec<PathBuf> = in_place.iter().map(|&i| paths[i].clone()).collect();
     let mut open: BTreeSet<usize> = in_place.iter().copied().collect();
     let how = RmMode {
         gone_ok: false,
         count: true,
     };
-    // Nothing can take this over: `q` in the TUI waits for it, Ctrl-C stops it.
-    let can_leave = opts.mode != Mode::Tui;
-    run_removal(opts, Start::Remove(slow, how), can_leave, |ev| match ev {
+    let start = Start::Remove(slow, how);
+    let started = !(policy.stop_in_place && LEAVE.load(SeqCst));
+    run_removal(opts, start, policy.stop_in_place, |ev| match ev {
         Event::Freed(k, b) => on(Event::Freed(in_place[k], b)),
         Event::Deleted(k, r) => {
             let i = in_place[k];
@@ -1717,39 +1810,77 @@ fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf], on: &mut dyn FnMut(Event)) 
         _ => {}
     });
     for i in open {
-        let why = format!("{}: interrupted while deleting", paths[i].display());
+        let what = match started {
+            true => "interrupted while deleting",
+            false => "interrupted, not deleted",
+        };
+        let why = format!("{}: {what}", paths[i].display());
         on(Event::Deleted(i, Err(why)));
     }
 }
 
-/// Is `p` no longer something we may delete? A real directory (never a symlink), and,
-/// with `check_target`, still named like a TARGET whose rules hold.
-fn changed_reason(opts: &Opts, p: &Path, check_target: bool) -> Option<String> {
-    let m = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) => return Some(format!("cannot access: {e}")),
-    };
-    if m.file_type().is_symlink() {
-        return Some("is a symlink".into());
-    }
-    if !m.is_dir() {
-        return Some("not a directory".into());
-    }
-    if check_target {
-        let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
-        match opts.targets.iter().find(|t| t.name == name) {
-            Some(t) if t.matches(p) => {}
-            _ => return Some("no longer looks like a build folder".into()),
+/// Why a folder may not be deleted.
+enum NotDeletable<'a> {
+    Missing(io::Error),
+    Symlink,
+    NotDir,
+    NotTarget,
+    RulesFail(&'a Target),
+}
+
+impl NotDeletable<'_> {
+    /// For the last check before deleting, of a folder that was fine earlier.
+    fn changed(&self) -> String {
+        match self {
+            Self::NotTarget | Self::RulesFail(_) => "no longer looks like a build folder".into(),
+            _ => self.to_string(),
         }
     }
-    None
+}
+
+impl std::fmt::Display for NotDeletable<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Missing(e) => write!(f, "cannot access: {e}"),
+            Self::Symlink => write!(f, "is a symlink"),
+            Self::NotDir => write!(f, "not a directory"),
+            Self::NotTarget => write!(f, "not one of the targets"),
+            Self::RulesFail(t) => {
+                write!(
+                    f,
+                    "does not look like a build folder: needs {}",
+                    t.describe()
+                )
+            }
+        }
+    }
+}
+
+/// The one rule for what may be deleted: a real directory (never a symlink) and, unless
+/// `any_dir`, named like a TARGET whose rules hold.
+fn check_deletable<'a>(opts: &'a Opts, p: &Path, any_dir: bool) -> Result<(), NotDeletable<'a>> {
+    let m = fs::symlink_metadata(p).map_err(NotDeletable::Missing)?;
+    if m.file_type().is_symlink() {
+        return Err(NotDeletable::Symlink);
+    }
+    if !m.is_dir() {
+        return Err(NotDeletable::NotDir);
+    }
+    if any_dir {
+        return Ok(());
+    }
+    let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+    match opts.targets.iter().find(|t| t.name == name) {
+        None => Err(NotDeletable::NotTarget),
+        Some(t) if !t.matches(p) => Err(NotDeletable::RulesFail(t)),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Trash folders are named `.purgeon-trash` and hold a marker file of the same name.
 /// The reaper only ever deletes entries of a folder that has both.
 mod trash {
     use super::*;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
 
@@ -1759,9 +1890,21 @@ mod trash {
     extern "C" {
         fn setsid() -> c_int;
         fn flock(fd: c_int, op: c_int) -> c_int;
+        fn mkdirat(fd: c_int, path: *const c_char, mode: flags::ModeT) -> c_int;
+        fn renameat(from: c_int, a: *const c_char, to: c_int, b: *const c_char) -> c_int;
+        fn fchmodat(fd: c_int, path: *const c_char, mode: flags::ModeT, flag: c_int) -> c_int;
     }
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+
+    /// 0 = fine, like most system calls.
+    fn sys(result: c_int) -> io::Result<()> {
+        match result {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 
     fn home_trash() -> Option<PathBuf> {
         cache::dir().map(|d| d.join(MARK))
@@ -1771,26 +1914,105 @@ mod trash {
     /// Second line of the marker file when the reaper had to give up.
     const STUCK: &str = "stuck: ";
 
-    /// Only a real directory (not a symlink) named MARK that holds a regular marker file
-    /// (not a symlink) is a trash folder; anything else is never touched.
-    fn is_trash(d: &Path) -> bool {
-        d.file_name() == Some(OsStr::new(MARK))
-            && fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())
-            && fs::symlink_metadata(d.join(MARK)).is_ok_and(|m| m.is_file())
+    /// A trash folder, held open. Only a real directory (not a symlink) named MARK that
+    /// holds a regular marker file (not a symlink) is one; anything else is never touched.
+    ///
+    /// It is checked once, on the open directory, and everything after that happens
+    /// relative to it: whoever swaps the path for something else changes nothing here.
+    struct TrashDir {
+        path: PathBuf,
+        fd: Arc<OwnedFd>,
     }
 
-    fn ensure(dir: &Path) -> io::Result<()> {
-        fs::create_dir_all(dir)?;
-        // create_new never follows or overwrites anything that is already there
-        match fs::File::create_new(dir.join(MARK)) {
-            Ok(mut f) => f.write_all(NOTE.as_bytes())?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+    impl TrashDir {
+        fn open(path: &Path) -> io::Result<TrashDir> {
+            if path.file_name() != Some(OsStr::new(MARK)) {
+                return Err(io::Error::other("not a trash folder"));
+            }
+            let t = TrashDir {
+                path: path.to_path_buf(),
+                fd: Arc::new(open_dir(&Loc::root(path))?),
+            };
+            t.marker(O_RDONLY)?;
+            Ok(t)
         }
-        if !is_trash(dir) {
-            return Err(io::Error::other("not a trash folder"));
+
+        /// Open `path` as a trash folder, making it one first if needed.
+        fn ensure(path: &Path) -> io::Result<TrashDir> {
+            fs::create_dir_all(path)?;
+            let fd = open_dir(&Loc::root(path))?;
+            // O_EXCL never follows or overwrites anything that is already there
+            match open_file_at(&fd, &mark(), O_WRONLY | flags::O_CREAT | flags::O_EXCL) {
+                Ok(mut f) => f.write_all(NOTE.as_bytes())?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            TrashDir::open(path)
         }
-        Ok(())
+
+        /// The marker file, if it is a regular file.
+        fn marker(&self, how: c_int) -> io::Result<fs::File> {
+            let f = open_file_at(&self.fd, &mark(), how)?;
+            if !f.metadata()?.is_file() {
+                return Err(io::Error::other("not a trash folder"));
+            }
+            Ok(f)
+        }
+
+        fn note(&self) -> String {
+            let mut s = String::new();
+            if let Ok(mut f) = self.marker(O_RDONLY) {
+                let _ = f.read_to_string(&mut s);
+            }
+            s
+        }
+
+        fn set_note(&self, note: &str) -> io::Result<()> {
+            let mut f = self.marker(O_WRONLY)?;
+            if f.metadata()?.nlink() != 1 {
+                return Ok(()); // a hard link to some other file: not ours to change
+            }
+            f.set_len(0)?;
+            f.write_all(note.as_bytes())
+        }
+
+        /// Everything in it but the marker and AppleDouble files: (name, is a directory).
+        fn entries(&self) -> Vec<(CString, bool)> {
+            self.list()
+                .into_iter()
+                .filter(|(n, _)| !n.as_bytes().starts_with(APPLE_DOUBLE))
+                .collect()
+        }
+
+        fn list(&self) -> Vec<(CString, bool)> {
+            let mut v = Vec::new();
+            // Opened anew: listing a directory moves the position of its fd.
+            if let Ok(fd) = open_dir(&Loc::child(&self.fd, b".")) {
+                let mut buf = lister::Buf::new();
+                let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
+                    if name != MARK.as_bytes() {
+                        v.extend(CString::new(name).map(|n| (n, is_dir)));
+                    }
+                });
+            }
+            v
+        }
+
+        fn entry(&self, name: CString) -> Doomed {
+            Doomed {
+                path: self.path.join(OsStr::from_bytes(name.as_bytes())),
+                dir: self.fd.clone(),
+                name,
+            }
+        }
+    }
+
+    /// Where macOS keeps extended attributes on disks without them (exFAT, some network
+    /// disks): file `x` gets a companion `._x`. Entries of a trash folder never start so.
+    const APPLE_DOUBLE: &[u8] = b"._";
+
+    fn mark() -> CString {
+        CString::new(MARK).unwrap_or_default()
     }
 
     /// Trash folders outside the cache folder are remembered, one small file each, so a
@@ -1821,21 +2043,10 @@ mod trash {
         }
     }
 
-    fn entries(d: &Path) -> Vec<PathBuf> {
-        fs::read_dir(d)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.file_name() != MARK)
-                    .map(|e| e.path())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     /// Whoever empties an entry holds a lock on it; the system releases it if they die.
     /// `Err` = someone else has it.
-    fn claim(p: &Path) -> Result<Option<fs::File>, ()> {
-        let Ok(f) = open_dir(&Loc::root(p)).map(fs::File::from) else {
+    fn claim(d: &Doomed) -> Result<Option<OwnedFd>, ()> {
+        let Ok(f) = open_dir(&d.loc()) else {
             return Ok(None); // cannot be opened, so nobody else holds it either
         };
         if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
@@ -1848,30 +2059,28 @@ mod trash {
     /// locked as a whole until this is dropped: one open file, however many folders.
     pub struct Batch {
         pub trash: PathBuf,
-        dir: PathBuf,
-        _lock: fs::File,
+        path: PathBuf,
+        dir: Arc<OwnedFd>,
     }
 
     impl Batch {
-        fn new(trash: PathBuf) -> io::Result<Batch> {
+        fn new(trash: TrashDir) -> io::Result<Batch> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let dir = trash.join(format!(
-                "{}-{nanos}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, SeqCst)
-            ));
-            fs::create_dir(&dir)?;
-            match claim(&dir) {
+            let pid = std::process::id();
+            let name = CString::new(format!("{pid}-{nanos}-{}", SEQ.fetch_add(1, SeqCst)))?;
+            sys(unsafe { mkdirat(trash.fd.as_raw_fd(), name.as_ptr(), 0o700) })?;
+            let entry = trash.entry(name);
+            match claim(&entry) {
                 Ok(Some(lock)) => Ok(Batch {
-                    trash,
-                    dir,
-                    _lock: lock,
+                    trash: trash.path,
+                    path: entry.path,
+                    dir: Arc::new(lock),
                 }),
                 _ => {
-                    let _ = fs::remove_dir(&dir);
+                    let _ = unlink_at(&entry.dir, &entry.name, AT_REMOVEDIR);
                     Err(io::Error::other("cannot lock the trash folder"))
                 }
             }
@@ -1880,75 +2089,96 @@ mod trash {
 
     impl Drop for Batch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir(&self.dir); // only works once it is empty
+            let _ = fs::remove_dir(&self.path); // only works once it is empty
+                                                // Threads that are still deleting share this fd, so closing ours is not enough.
+            unsafe { flock(self.dir.as_raw_fd(), LOCK_UN) };
         }
     }
 
     /// A trash folder on the same filesystem as `p` (rename cannot cross filesystems):
     /// the one in purgeon's cache folder, or else one next to `p` (only if it can be
     /// remembered: a trash folder that nobody finishes would hide the space).
-    fn dir_for(p: &Path) -> io::Result<PathBuf> {
+    fn dir_for(p: &Path) -> io::Result<TrashDir> {
         let parent = p.parent().ok_or_else(|| io::Error::other("no parent"))?;
         let dev = fs::symlink_metadata(parent)?.dev();
         if let Some(t) = home_trash() {
-            if ensure(&t).is_ok() && fs::metadata(&t).map(|m| m.dev()).ok() == Some(dev) {
-                return Ok(t);
+            if let Ok(t) = TrashDir::ensure(&t) {
+                if device(&t.fd).ok() == Some(dev) {
+                    return Ok(t);
+                }
             }
         }
         let t = parent.join(MARK);
         register(&t)?;
-        if let Err(e) = ensure(&t) {
-            unregister(&t);
-            return Err(e);
-        }
-        Ok(t)
+        TrashDir::ensure(&t).inspect_err(|_| unregister(&t))
     }
 
-    /// Rename `p` into a trash folder, in this delete's batch there. Returns its new path.
-    pub fn move_in(p: &Path, batches: &mut Vec<Batch>) -> io::Result<PathBuf> {
+    fn device(fd: &OwnedFd) -> io::Result<u64> {
+        Ok(fs::File::from(fd.try_clone()?).metadata()?.dev())
+    }
+
+    /// Rename `p` into a trash folder, in this delete's batch there. Returns where it is now.
+    pub fn move_in(p: &Path, batches: &mut Vec<Batch>) -> io::Result<Doomed> {
+        let from = CString::new(p.as_os_str().as_bytes())?;
         let t = dir_for(p)?;
-        let b = match batches.iter().position(|b| b.trash == t) {
+        let path = t.path.clone();
+        let b = match batches.iter().position(|b| b.trash == path) {
             Some(i) => i,
-            None => match Batch::new(t.clone()) {
+            None => match Batch::new(t) {
                 Ok(b) => {
                     batches.push(b);
                     batches.len() - 1
                 }
                 Err(e) => {
-                    tidy(&t);
+                    tidy(&path);
                     return Err(e);
                 }
             },
         };
-        let dest = batches[b].dir.join(SEQ.fetch_add(1, SeqCst).to_string());
+        let b = &batches[b];
+        let name = SEQ.fetch_add(1, SeqCst).to_string();
+        let to = Doomed {
+            path: b.path.join(&name),
+            dir: b.dir.clone(),
+            name: CString::new(name)?,
+        };
         // rename(2) moves a symlink itself, never what it points to.
-        fs::rename(p, &dest)?;
-        Ok(dest)
+        let dir = to.dir.as_raw_fd();
+        sys(unsafe { renameat(flags::AT_FDCWD, from.as_ptr(), dir, to.name.as_ptr()) })?;
+        Ok(to)
     }
 
     /// Remove a trash folder next to a project once it is empty.
     pub fn tidy(d: &Path) {
-        if Some(d) == home_trash().as_deref() || !is_trash(d) || !entries(d).is_empty() {
+        if Some(d) == home_trash().as_deref() {
+            return;
+        }
+        let Ok(t) = TrashDir::open(d) else { return };
+        if !t.entries().is_empty() {
             return;
         }
         unregister(d);
-        let _ = fs::remove_file(d.join(MARK));
+        let _ = unlink_at(&t.fd, &mark(), 0);
+        for (name, is_dir) in t.list() {
+            if !is_dir && name.as_bytes().starts_with(APPLE_DOUBLE) {
+                let _ = unlink_at(&t.fd, &name, 0);
+            }
+        }
         if fs::remove_dir(d).is_err() && fs::symlink_metadata(d).is_ok() {
             // something was moved in just now: keep it a trash folder
             let _ = register(d);
-            let _ = ensure(d);
+            let _ = TrashDir::ensure(d);
         }
     }
 
     /// Delete `list` (entries of trash folders), big files first, unlocking read-only
     /// folders when needed. `on` gets `Freed` (with `count`) and one `Deleted` per entry.
-    /// False if the user left before the end.
     pub fn free(
         opts: &Arc<Opts>,
-        list: &[PathBuf],
+        list: &[Doomed],
         count: bool,
         mut on: impl FnMut(Event),
-    ) -> bool {
+    ) -> Ended {
         let how = RmMode {
             gone_ok: true,
             count,
@@ -1956,12 +2186,12 @@ mod trash {
         let mut open: Vec<(usize, String)> = (0..list.len()).map(|i| (i, String::new())).collect();
         for attempt in 0..3 {
             if open.is_empty() {
-                return true;
+                return Ended::Finished;
             }
             let ids: Vec<usize> = open.iter().map(|o| o.0).collect();
-            let paths: Vec<PathBuf> = ids.iter().map(|&i| list[i].clone()).collect();
+            let todo: Vec<Doomed> = ids.iter().map(|&i| list[i].clone()).collect();
             if attempt > 0 {
-                paths.iter().for_each(|p| unlock(p));
+                todo.iter().for_each(|d| unlock(&d.dir, &d.name));
             }
             let mut failed: Vec<(usize, String)> = Vec::new();
             let mut pass = |start| {
@@ -1972,18 +2202,18 @@ mod trash {
                     _ => {}
                 })
             };
-            if attempt == 0 && !pass(Start::RemoveBig(paths.clone())) {
-                return false;
+            if attempt == 0 && pass(Start::RemoveBig(todo.clone())) == Ended::UserLeft {
+                return Ended::UserLeft;
             }
-            if !pass(Start::Remove(paths, how)) {
-                return false;
+            if pass(Start::Remove(todo, how)) == Ended::UserLeft {
+                return Ended::UserLeft;
             }
             open = failed;
         }
         for (i, e) in open {
             on(Event::Deleted(i, Err(e)));
         }
-        true
+        Ended::Finished
     }
 
     /// Start a detached `purgeon __reap DIR...` that outlives this process.
@@ -2026,93 +2256,134 @@ mod trash {
                 dirs.push(d);
             }
         }
-        dirs.retain(|d| is_trash(d) && !entries(d).is_empty());
-        for d in &dirs {
-            let note = fs::read_to_string(d.join(MARK)).unwrap_or_default();
-            if let Some(why) = note.lines().find_map(|l| l.strip_prefix(STUCK)) {
+        let mut left: Vec<TrashDir> = dirs.iter().filter_map(|d| TrashDir::open(d).ok()).collect();
+        left.retain(|t| {
+            let empty = t.entries().is_empty();
+            if empty {
+                tidy(&t.path);
+            }
+            !empty
+        });
+        for t in &left {
+            if let Some(why) = t.note().lines().find_map(|l| l.strip_prefix(STUCK)) {
                 eprintln!(
                     "purgeon: some deleted folders in {} still take up space ({why}); trying again",
-                    d.display()
+                    t.path.display()
                 );
             }
         }
         // One reaper per trash folder is enough.
-        dirs.retain(|d| {
-            fs::File::open(d.join(MARK))
+        left.retain(|t| {
+            t.marker(O_RDONLY)
                 .is_ok_and(|f| unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0)
         });
-        if dirs.is_empty() {
+        if left.is_empty() {
             return;
         }
+        let dirs: Vec<PathBuf> = left.into_iter().map(|t| t.path).collect();
         if let Err(e) = spawn_reaper(opts, &dirs) {
             eprintln!("purgeon: could not start freeing the space of deleted folders: {e}");
         }
     }
 
-    /// Make every directory below `p` writable again so its entries can be unlinked.
-    /// Only directories are touched (never files: they may have other hard links).
-    fn unlock(p: &Path) {
-        let Ok(m) = fs::symlink_metadata(p) else {
+    /// Make directory `name` in `dir`, and every directory below it, writable again so its
+    /// entries can be unlinked. Only directories are touched (never files: they may have
+    /// other hard links), and symlinks are not followed.
+    fn unlock(dir: &Arc<OwnedFd>, name: &CStr) {
+        let loc = Loc::child(dir, name.to_bytes());
+        let fd = match open_dir(&loc) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // a directory we may not read (a file gives another error)
+                let how = flags::AT_SYMLINK_NOFOLLOW;
+                unsafe { fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, how) };
+                open_dir(&loc)
+            }
+            r => r,
+        };
+        let Ok(d) = fd.map(fs::File::from) else {
             return;
         };
-        if !m.is_dir() {
-            return;
+        if let Ok(m) = d.metadata() {
+            let mode = m.mode() & 0o7777 | 0o700;
+            let _ = d.set_permissions(fs::Permissions::from_mode(mode));
         }
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.mode() & 0o7777 | 0o700));
-        if let Ok(rd) = fs::read_dir(p) {
-            for e in rd.flatten() {
-                unlock(&e.path());
+        let fd = Arc::new(OwnedFd::from(d));
+        let mut dirs: Vec<CString> = Vec::new();
+        let mut buf = lister::Buf::new();
+        let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
+            if is_dir {
+                dirs.extend(CString::new(name));
             }
-        }
+        });
+        drop(buf);
+        dirs.iter().for_each(|n| unlock(&fd, n));
     }
 
     pub fn reap(opts: &Arc<Opts>) -> i32 {
         let mut code = 0;
         for d in &opts.paths {
-            if !is_trash(d) {
-                continue;
-            }
-            let Ok(lock) = fs::File::open(d.join(MARK)) else {
+            let Ok(lock) = TrashDir::open(d).and_then(|t| t.marker(O_RDONLY)) else {
                 continue;
             };
             // One reaper at a time; it may be about to finish, so wait for our turn.
             unsafe { flock(lock.as_raw_fd(), LOCK_EX) };
-            let mut stuck: Option<String> = None;
-            while stuck.is_none() && is_trash(d) {
-                let mut mine: Vec<(PathBuf, Option<fs::File>)> = Vec::new();
-                for p in entries(d) {
-                    if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-                        if let Err(e) = fs::remove_file(&p) {
-                            stuck.get_or_insert(format!("{}: {e}", p.display()));
-                        }
-                    } else if let Ok(l) = claim(&p) {
-                        mine.push((p, l)); // otherwise another purgeon is emptying it
-                    }
-                }
-                if mine.is_empty() {
-                    break;
-                }
-                let list: Vec<PathBuf> = mine.iter().map(|m| m.0.clone()).collect();
-                free(opts, &list, false, |ev| {
-                    if let Event::Deleted(k, Err(e)) = ev {
-                        stuck.get_or_insert(format!("{}: {e}", list[k].display()));
-                    }
-                });
-            }
+            // It may have removed the folder, and a new one may be there by now.
+            let Ok(t) = TrashDir::open(d) else { continue };
+            let stuck = empty(opts, &t);
             // The next run tells the user when space could not be freed.
-            if is_trash(d) {
-                let note = match &stuck {
-                    Some(why) => format!("{NOTE}{STUCK}{}\n", why.replace('\n', " ")),
-                    None => NOTE.to_string(),
-                };
-                let _ = fs::write(d.join(MARK), note);
-            }
+            let _ = t.set_note(&match &stuck {
+                Some(why) => format!("{NOTE}{STUCK}{}\n", why.replace('\n', " ")),
+                None => NOTE.to_string(),
+            });
             if stuck.is_some() {
                 code = 1;
             }
             tidy(d);
         }
         code
+    }
+
+    /// Delete everything in `t` until nothing is left that is ours to delete, or say what
+    /// is in the way.
+    fn empty(opts: &Arc<Opts>, t: &TrashDir) -> Option<String> {
+        let mut stuck: Option<String> = None;
+        while stuck.is_none() && t.marker(O_RDONLY).is_ok() {
+            let mut mine: Vec<Doomed> = Vec::new();
+            let mut locks: Vec<OwnedFd> = Vec::new();
+            for (name, is_dir) in t.entries() {
+                let e = t.entry(name);
+                if !is_dir {
+                    match unlink_at(&e.dir, &e.name, 0) {
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                            stuck.get_or_insert(format!("{}: {err}", e.path.display()));
+                        }
+                        _ => {}
+                    }
+                } else if let Ok(lock) = claim(&e) {
+                    locks.extend(lock);
+                    mine.push(e); // otherwise another purgeon is emptying it
+                }
+            }
+            if mine.is_empty() {
+                break;
+            }
+            free(opts, &mine, false, |ev| {
+                if let Event::Deleted(k, Err(e)) = ev {
+                    stuck.get_or_insert(format!("{}: {e}", mine[k].path.display()));
+                }
+            });
+        }
+        stuck
+    }
+
+    /// Runs `hook` between checking a trash folder and emptying it.
+    #[cfg(test)]
+    pub fn empty_after(opts: &Arc<Opts>, d: &Path, hook: impl FnOnce()) -> Option<String> {
+        let t = TrashDir::open(d).unwrap();
+        hook();
+        let stuck = empty(opts, &t);
+        let _ = t.set_note(NOTE);
+        stuck
     }
 }
 
@@ -2122,11 +2393,13 @@ mod trash {
 /// what the file system's change journal (macOS FSEvents) says has changed since.
 ///
 /// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the
-/// volume's journal UUID, the journal event id captured *before* the walk, the save
-/// time and the root; then one `bytes \t mtime \t signature \t path` line per folder.
-/// It is used only when the UUID matches, it is less than 3 days old, and none of
-/// `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay cannot
-/// account for (dropped events, ids wrapped, root moved, mounts) means a full walk.
+/// volume's journal UUID, the journal event id captured *before* the walk, the time of
+/// the last full walk and the root; then one `mount \t path` line per mount point below
+/// the root and one `bytes \t mtime \t signature \t path` line per folder.
+/// It is used only when the UUID and the mount points match, the last full walk is less
+/// than 3 days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything
+/// the replay cannot account for (dropped events, ids wrapped, root moved, mounts) means a
+/// full walk.
 mod index {
     use super::*;
 
@@ -2148,13 +2421,15 @@ mod index {
         USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 
     const MAX_AGE_SECS: u64 = 3 * 86400;
-    const MAGIC: &str = "purgeon-index\t1";
+    const MAGIC: &str = "purgeon-index\t2";
 
-    /// Journal position: which journal (volume UUID) and where in it.
+    /// Journal position: which journal (volume UUID) and where in it. And the mount points
+    /// below the root, which that journal does not cover.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Stamp {
         pub uuid: String,
         pub event_id: u64,
+        pub mounts: Vec<PathBuf>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -2166,7 +2441,8 @@ mod index {
 
     pub struct Index {
         pub stamp: Stamp,
-        pub saved: u64,
+        /// when the whole tree was last walked; incremental scans keep it
+        pub walked: u64,
         pub root: PathBuf,
         pub hits: HashMap<PathBuf, Entry>,
     }
@@ -2184,8 +2460,16 @@ mod index {
         pub deep: Vec<PathBuf>,
     }
 
+    /// Everything on the data volume also has a path without this prefix, and the journal
+    /// may use either.
+    const DATA_VOLUME: &str = "/System/Volumes/Data";
+
     pub fn enabled(o: &Opts) -> bool {
-        cfg!(target_os = "macos") && !o.no_index && !o.no_cache && !o.no_size
+        // A root where the data volume shows up under this name cannot be matched with the
+        // journal's paths.
+        let data = Path::new(DATA_VOLUME);
+        let plain_paths = !o.root.starts_with(data) && !data.starts_with(&o.root);
+        cfg!(target_os = "macos") && plain_paths && !o.no_index && !o.no_cache && !o.no_size
     }
 
     fn mix(h: u64, bytes: &[u8]) -> u64 {
@@ -2230,9 +2514,14 @@ mod index {
         let mut lines = text.lines();
         let head = lines.next()?.strip_prefix(MAGIC)?.strip_prefix('\t')?;
         let mut it = head.splitn(4, '\t');
-        let (uuid, event_id, saved, root) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let (uuid, event_id, walked, root) = (it.next()?, it.next()?, it.next()?, it.next()?);
         let mut hits = HashMap::new();
+        let mut mounts = Vec::new();
         for line in lines {
+            if let Some(m) = line.strip_prefix("mount\t") {
+                mounts.push(PathBuf::from(m));
+                continue;
+            }
             let mut it = line.splitn(4, '\t');
             let (Some(b), Some(m), Some(s), Some(p)) = (it.next(), it.next(), it.next(), it.next())
             else {
@@ -2253,26 +2542,26 @@ mod index {
             stamp: Stamp {
                 uuid: uuid.to_string(),
                 event_id: event_id.parse().ok()?,
+                mounts,
             },
-            saved: saved.parse().ok()?,
+            walked: walked.parse().ok()?,
             root: PathBuf::from(root),
             hits,
         })
     }
 
-    pub fn save(o: &Opts, st: &Stamp, hits: &[(PathBuf, u64, u64, Option<u64>)]) {
+    pub fn save(o: &Opts, st: &Stamp, walked: u64, hits: &[(PathBuf, u64, u64, Option<u64>)]) {
         let Some(f) = file(o) else { return };
         let ok = |s: &str| !s.contains('\n') && !s.contains('\t');
         let root = o.root.to_string_lossy();
         if !ok(&st.uuid) || !ok(&root) {
             return;
         }
-        let mut out = format!(
-            "{MAGIC}\t{}\t{}\t{}\t{root}\n",
-            st.uuid,
-            st.event_id,
-            now_secs()
-        );
+        let mut out = format!("{MAGIC}\t{}\t{}\t{walked}\t{root}\n", st.uuid, st.event_id);
+        for m in &st.mounts {
+            // one that cannot be written back exactly never matches: a full walk
+            out.push_str(&format!("mount\t{}\n", m.to_string_lossy()));
+        }
         for (p, sig, bytes, m) in hits {
             let ps = p.to_string_lossy();
             if !ok(&ps) || p.to_str().is_none() {
@@ -2296,14 +2585,16 @@ mod index {
         fsevents::stamp(root)
     }
 
-    /// Load the index, replay the journal since it was written, and plan the scan.
-    /// None = do a full walk.
-    pub fn plan(o: &Opts, now: &Stamp) -> Option<Plan> {
+    /// Load the index, replay the journal since it was written, and plan the scan. Also
+    /// returns when the last full walk was. None = do a full walk.
+    pub fn plan(o: &Opts, now: &Stamp) -> Option<(Plan, u64)> {
         let idx = load(o)?;
+        let age = now_secs().checked_sub(idx.walked); // None: from the future
         if idx.stamp.uuid != now.uuid
+            || idx.stamp.mounts != now.mounts
             || idx.root != o.root
             || idx.stamp.event_id > now.event_id
-            || now_secs().saturating_sub(idx.saved) > MAX_AGE_SECS
+            || age.is_none_or(|a| a > MAX_AGE_SECS)
         {
             return None;
         }
@@ -2321,64 +2612,75 @@ mod index {
             }
         }
         let events = fsevents::replay(&o.root, idx.stamp.event_id, &exclude)?;
-        plan_from(o, idx.hits, &events)
+        plan_from(o, idx.hits, &events, &now.mounts).map(|p| (p, idx.walked))
     }
 
-    /// Mirrors what `scan` would do for the path components between the root and `p`.
+    /// What a full scan would do with single paths (see `classify`).
     struct Walk<'a> {
         o: &'a Opts,
         hits: &'a HashMap<PathBuf, Entry>,
         memo: HashMap<PathBuf, bool>,
+        listed: HashMap<PathBuf, HashSet<OsString>>,
     }
 
-    impl Walk<'_> {
-        fn target(&self, name: &[u8]) -> Option<&Target> {
-            self.o.targets.iter().find(|t| t.name == name)
+    impl<'a> Walk<'a> {
+        fn new(o: &'a Opts, hits: &'a HashMap<PathBuf, Entry>) -> Walk<'a> {
+            Walk {
+                o,
+                hits,
+                memo: HashMap::new(),
+                listed: HashMap::new(),
+            }
         }
 
-        /// Would a full scan enter directory `p`? (Every component from the root down
-        /// to and including `p`: a real directory, not excluded, not a found folder.)
-        fn enters(&mut self, p: &Path) -> bool {
-            let root = &self.o.root;
-            if p == root {
-                return true;
+        /// The real directories in `d` (no symlinks), as they are spelled on disk.
+        fn dirs_in(&mut self, d: &Path) -> &HashSet<OsString> {
+            self.listed.entry(d.to_path_buf()).or_insert_with(|| {
+                fs::read_dir(d)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                            .map(|e| e.file_name())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+        }
+
+        /// How a full scan classifies `p`, if it gets to its parent at all. The name must
+        /// be listed exactly so: on a case-insensitive disk, `Proj` can still be opened
+        /// after it was renamed to `proj`.
+        fn class(&mut self, p: &Path) -> Class {
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+                return Class::Skip;
+            };
+            if !p.starts_with(&self.o.root) || p == self.o.root {
+                return Class::Skip;
             }
-            if !p.starts_with(root) {
-                return false;
+            let class = classify(self.o, parent, name.as_bytes());
+            if class == Class::Skip || !self.enters(parent) || !self.dirs_in(parent).contains(name)
+            {
+                return Class::Skip;
+            }
+            class
+        }
+
+        /// Would a full scan enter directory `p`?
+        fn enters(&mut self, p: &Path) -> bool {
+            if p == self.o.root {
+                return true;
             }
             if let Some(&v) = self.memo.get(p) {
                 return v;
             }
-            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
-                return false;
-            };
-            let name = name.as_bytes();
-            let v = self.enters(parent)
-                && name != trash::MARK.as_bytes()
-                && !self.o.excludes.iter().any(|e| e == name)
-                && !self.hits.contains_key(p)
-                && match self.target(name) {
-                    Some(t) if t.matches(p) => false, // a found folder is never entered
-                    _ => enterable(self.o, parent, name),
-                }
-                && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            let v = !self.hits.contains_key(p) && self.class(p) == Class::Enter;
             self.memo.insert(p.to_path_buf(), v);
             v
         }
 
         /// Would a full scan report `p` as a found folder?
         fn reports(&mut self, p: &Path) -> bool {
-            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
-                return false;
-            };
-            let name = name.as_bytes();
-            p.starts_with(&self.o.root)
-                && p != self.o.root
-                && name != trash::MARK.as_bytes()
-                && !self.o.excludes.iter().any(|e| e == name)
-                && self.target(name).is_some_and(|t| t.matches(p))
-                && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
-                && self.enters(parent)
+            self.class(p) == Class::Found
         }
     }
 
@@ -2415,119 +2717,176 @@ mod index {
             .collect()
     }
 
-    /// Turn the index + the journal events since into a plan. None = full walk.
-    pub fn plan_from(
-        o: &Opts,
-        mut hits: HashMap<PathBuf, Entry>,
+    /// What to check again about a known folder. Ordered: the second includes the first.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Check {
+        /// Is it still a found folder, and how old is its project? Its content has not
+        /// changed, so its size holds.
+        Identity,
+        /// It may be another folder by now, or have other content: measure it too.
+        IdentityAndSize,
+    }
+
+    #[derive(Default)]
+    struct Checks(HashMap<PathBuf, Check>);
+
+    impl Checks {
+        fn need(&mut self, p: &Path, c: Check) {
+            match self.0.get_mut(p) {
+                Some(old) => *old = c.max(*old),
+                None => {
+                    self.0.insert(p.to_path_buf(), c);
+                }
+            }
+        }
+        fn measures(&self, p: &Path) -> bool {
+            self.0.get(p) == Some(&Check::IdentityAndSize)
+        }
+    }
+
+    /// What the journal events mean for the tree.
+    #[derive(Default)]
+    struct Changes {
+        checks: Checks,
+        /// folders to walk, unless they turn out to be found folders
+        deep: Vec<PathBuf>,
+        /// folders whose direct children may have become (or stopped being) found folders
+        shallow: BTreeSet<PathBuf>,
+    }
+
+    /// None = full walk.
+    fn classify_events(
+        root: &Path,
+        hits: &HashMap<PathBuf, Entry>,
+        sorted: &BTreeSet<PathBuf>,
         events: &[(PathBuf, u32)],
-    ) -> Option<Plan> {
-        let root = &o.root;
-        let mut dirty: HashSet<PathBuf> = HashSet::new(); // re-measure (and re-check)
-        let mut recheck: HashSet<PathBuf> = HashSet::new();
-        let mut deep: Vec<PathBuf> = Vec::new();
-        let mut shallow: BTreeSet<PathBuf> = BTreeSet::new();
+    ) -> Option<Changes> {
+        let mut c = Changes::default();
         let mut gone: HashSet<&Path> = HashSet::new();
-        {
-            let mut last: Option<&Path> = None;
-            for (p, f) in events {
-                let f = *f;
-                if f & FULL_SCAN != 0 {
-                    return None;
+        let mut last: Option<&Path> = None;
+        for (p, f) in events {
+            let f = *f;
+            if f & FULL_SCAN != 0 {
+                return None;
+            }
+            if !p.starts_with(root) {
+                if root.starts_with(p) && f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
+                    return None; // something above the root changed
                 }
-                if !p.starts_with(root) {
-                    if root.starts_with(p) && f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
-                        return None; // something above the root changed
-                    }
-                    continue;
-                }
-                if let Some(h) = hit_of(&hits, root, p, &mut last) {
-                    // measure again, and check it again (contains rules look inside it)
-                    if !dirty.contains(h) {
-                        dirty.insert(h.to_path_buf());
-                        recheck.insert(h.to_path_buf());
-                    }
-                    continue;
-                }
-                if f & MUST_SCAN_SUB_DIRS != 0 || (f & IS_DIR != 0 && f & (CREATED | RENAMED) != 0)
-                {
-                    deep.push(p.clone());
-                }
-                if f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
-                    gone.insert(p);
-                }
-                // A folder's rules look at its siblings (next_to) and its children
-                // (contains): look at the parent and grandparent of every change again.
-                if let Some(par) = p.parent().filter(|d| d.starts_with(root)) {
-                    shallow.insert(par.to_path_buf());
-                    if let Some(g) = par.parent().filter(|d| d.starts_with(root)) {
-                        shallow.insert(g.to_path_buf());
-                    }
+                continue;
+            }
+            if let Some(h) = hit_of(hits, root, p, &mut last) {
+                c.checks.need(h, Check::IdentityAndSize);
+                continue;
+            }
+            if f & MUST_SCAN_SUB_DIRS != 0 || (f & IS_DIR != 0 && f & (CREATED | RENAMED) != 0) {
+                c.deep.push(p.clone());
+            }
+            if f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
+                gone.insert(p);
+            }
+            // A folder's rules look at its siblings (next_to) and its children
+            // (contains): look at the parent and grandparent of every change again.
+            if let Some(par) = p.parent().filter(|d| d.starts_with(root)) {
+                c.shallow.insert(par.to_path_buf());
+                if let Some(g) = par.parent().filter(|d| d.starts_with(root)) {
+                    c.shallow.insert(g.to_path_buf());
                 }
             }
         }
-        let sorted: BTreeSet<PathBuf> = hits.keys().cloned().collect();
-        // Removed or renamed folders: re-check every known folder below them.
+        // Removed, renamed or unknown: what is there now may be something else entirely.
         for d in gone {
-            recheck.extend(under(&sorted, d).into_iter().cloned());
+            for h in under(sorted, d) {
+                c.checks.need(h, Check::IdentityAndSize);
+            }
         }
-        let mut new_hits: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut w = Walk {
-            o,
-            hits: &hits,
-            memo: HashMap::new(),
-        };
-        // Shallow rescans: new matches among the children, re-check known ones.
-        for d in &shallow {
-            for k in under(&sorted, d) {
-                if k.parent() == Some(d.as_path()) {
-                    recheck.insert(k.clone());
-                }
-            }
-            if !w.enters(d) {
-                continue;
-            }
-            let Ok(rd) = fs::read_dir(d) else { continue };
-            for e in rd.flatten() {
-                let name = e.file_name();
-                if o.targets.iter().any(|t| t.name == name.as_bytes()) {
-                    let p = e.path();
-                    if !hits.contains_key(&p) && w.reports(&p) {
-                        new_hits.insert(p);
-                    }
+        for d in &c.shallow {
+            for h in under(sorted, d) {
+                if h.parent() == Some(d.as_path()) {
+                    c.checks.need(h, Check::Identity);
                 }
             }
         }
-        // Re-check known folders: one whose rules now fail is a normal folder to walk.
+        Some(c)
+    }
+
+    /// Check known folders again. Returns those that are normal folders (or gone) now.
+    fn recheck(o: &Opts, hits: &mut HashMap<PathBuf, Entry>, checks: &Checks) -> Vec<PathBuf> {
         let mut dropped: Vec<PathBuf> = Vec::new();
-        let mut fresh: Vec<(PathBuf, Option<u64>, u64)> = Vec::new();
-        for h in &recheck {
-            if !hits.contains_key(h) {
-                continue;
-            }
+        let mut fresh: Vec<(&PathBuf, Option<u64>, u64)> = Vec::new();
+        let mut w = Walk::new(o, hits);
+        for h in checks.0.keys() {
             if w.reports(h) {
                 // its project may have changed: age and size-cache signature again
-                fresh.push((h.clone(), project_mtime(h), cache::signature(h)));
+                fresh.push((h, project_mtime(h), cache::signature(h)));
             } else {
                 dropped.push(h.clone());
             }
         }
         for (h, mtime, sig) in fresh {
-            if let Some(e) = hits.get_mut(&h) {
-                e.mtime = mtime;
-                e.sig = sig;
+            if let Some(e) = hits.get_mut(h) {
+                (e.mtime, e.sig) = (mtime, sig);
             }
         }
-        for h in dropped {
-            hits.remove(&h);
-            dirty.remove(&h);
-            deep.push(h);
+        for h in &dropped {
+            hits.remove(h);
         }
-        let mut w = Walk {
-            o,
-            hits: &hits,
-            memo: HashMap::new(),
-        };
-        // New (or newly created / renamed) folders to walk.
+        dropped
+    }
+
+    /// The topmost of `dirs`: each subtree is walked once.
+    fn topmost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+        dirs.sort();
+        let mut top: Vec<PathBuf> = Vec::new();
+        for p in dirs {
+            if !top.last().is_some_and(|d| p.starts_with(d)) {
+                top.push(p);
+            }
+        }
+        top
+    }
+
+    /// Turn the index + the journal events since into a plan. None = full walk.
+    ///
+    /// `mounts` are the mount points below the root. The journal of the root's disk says
+    /// nothing about them, so they are always walked.
+    pub fn plan_from(
+        o: &Opts,
+        mut hits: HashMap<PathBuf, Entry>,
+        events: &[(PathBuf, u32)],
+        mounts: &[PathBuf],
+    ) -> Option<Plan> {
+        let sorted: BTreeSet<PathBuf> = hits.keys().cloned().collect();
+        let Changes {
+            mut checks,
+            mut deep,
+            shallow,
+        } = classify_events(&o.root, &hits, &sorted, events)?;
+        for m in mounts {
+            if let Some(h) = hit_of(&hits, &o.root, m, &mut None) {
+                checks.need(h, Check::IdentityAndSize);
+            } else {
+                under(&sorted, m).into_iter().for_each(|h| {
+                    hits.remove(h);
+                });
+                deep.push(m.clone());
+            }
+        }
+        deep.extend(recheck(o, &mut hits, &checks));
+
+        let mut w = Walk::new(o, &hits);
+        let mut new_hits: BTreeSet<PathBuf> = BTreeSet::new();
+        for d in &shallow {
+            if !w.enters(d) {
+                continue;
+            }
+            for name in w.dirs_in(d).clone() {
+                let p = d.join(name);
+                if !hits.contains_key(&p) && w.reports(&p) {
+                    new_hits.insert(p);
+                }
+            }
+        }
         let mut walk: Vec<PathBuf> = Vec::new();
         for p in deep {
             if hits.contains_key(&p) || new_hits.contains(&p) {
@@ -2540,30 +2899,17 @@ mod index {
             }
         }
         // A new match hides whatever was found below it (a scan never enters it).
-        let sorted: BTreeSet<PathBuf> = hits.keys().cloned().collect();
-        for n in &new_hits {
-            for k in under(&sorted, n) {
-                hits.remove(k);
-                dirty.remove(k);
-            }
+        for h in new_hits.iter().flat_map(|n| under(&sorted, n)) {
+            hits.remove(h);
         }
         walk.retain(|p| !new_hits.iter().any(|n| p.starts_with(n)));
-        // Walk each subtree once.
-        walk.sort();
-        walk.dedup();
-        let mut deep: Vec<PathBuf> = Vec::new();
-        for p in walk {
-            if !deep.last().is_some_and(|d| p.starts_with(d)) {
-                deep.push(p);
-            }
-        }
         let mut plan = Plan {
             new_hits: new_hits.into_iter().collect(),
-            deep,
+            deep: topmost(walk),
             ..Plan::default()
         };
         for (p, e) in hits {
-            if dirty.contains(&p) {
+            if checks.measures(&p) {
                 plan.resize.push(p);
             } else {
                 plan.known.push((p, e));
@@ -2587,8 +2933,7 @@ mod index {
     #[cfg(target_os = "macos")]
     mod fsevents {
         use super::*;
-        use std::ffi::{c_void, CStr};
-        use std::os::raw::c_char;
+        use std::ffi::c_void;
         use std::os::unix::fs::MetadataExt;
 
         type CFRef = *const c_void;
@@ -2660,11 +3005,46 @@ mod index {
             fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
             fn dispatch_sync_f(q: *mut c_void, ctx: *mut c_void, f: extern "C" fn(*mut c_void));
             fn dispatch_release(o: *mut c_void);
+            #[cfg_attr(target_arch = "x86_64", link_name = "getfsstat$INODE64")]
+            fn getfsstat(buf: *mut StatFs, size: c_int, flags: c_int) -> c_int;
+        }
+
+        /// `struct statfs` (sys/mount.h).
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct StatFs {
+            _sizes: [u32; 2],
+            _counts: [u64; 5],
+            _ids: [u32; 6],
+            _type: [u8; 16],
+            mounted_on: [c_char; 1024],
+            _from: [u8; 1024],
+            _rest: [u32; 8],
+        }
+        const _: () = assert!(std::mem::size_of::<StatFs>() == 2168);
+
+        /// The mount points below `root`, sorted. None if they cannot be read.
+        fn mounts_below(root: &Path) -> Option<Vec<PathBuf>> {
+            const MNT_NOWAIT: c_int = 2;
+            let n = unsafe { getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
+            let mut all: Vec<StatFs> = Vec::with_capacity(usize::try_from(n).ok()? + 16);
+            let size = all.capacity() * std::mem::size_of::<StatFs>();
+            let n = unsafe { getfsstat(all.as_mut_ptr(), size as c_int, MNT_NOWAIT) };
+            unsafe { all.set_len(usize::try_from(n).ok()?.min(all.capacity())) };
+            let mut v: Vec<PathBuf> = all
+                .iter()
+                .map(|s| unsafe { CStr::from_ptr(s.mounted_on.as_ptr()) })
+                .map(|c| PathBuf::from(OsStr::from_bytes(c.to_bytes())))
+                .filter(|p| p.starts_with(root) && p != root)
+                .collect();
+            v.sort();
+            Some(v)
         }
 
         pub fn stamp(root: &Path) -> Option<Stamp> {
             let dev = fs::metadata(root).ok()?.dev() as i32;
             let event_id = unsafe { FSEventsGetCurrentEventId() };
+            let mounts = mounts_below(root)?;
             let uuid = unsafe { FSEventsCopyUUIDForDevice(dev) };
             if uuid.is_null() {
                 return None; // this volume keeps no journal
@@ -2681,6 +3061,7 @@ mod index {
             (ok && !uuid.is_empty()).then(|| Stamp {
                 uuid: uuid.to_string(),
                 event_id,
+                mounts,
             })
         }
 
@@ -2757,7 +3138,7 @@ mod index {
 
         /// The journal may name paths through the data volume; map them back.
         fn normalize(p: PathBuf) -> PathBuf {
-            match p.strip_prefix("/System/Volumes/Data") {
+            match p.strip_prefix(DATA_VOLUME) {
                 Ok(rest) if !rest.as_os_str().is_empty() => Path::new("/").join(rest),
                 _ => p,
             }
@@ -3077,9 +3458,15 @@ mod cache {
     }
 
     fn file() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+        // The XDG spec: an empty or relative value counts as not set. The trash lives here
+        // too, so it must never depend on the current directory.
+        let absolute = |var| {
+            std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let base =
+            absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|h| h.join(".cache")))?;
         Some(base.join("purgeon").join("sizes.tsv"))
     }
 
@@ -3363,36 +3750,16 @@ fn run_scan(opts: &Arc<Opts>) -> i32 {
 
 /// Why a path must not be deleted (None = fine).
 fn refuse_reason(opts: &Opts, p: &Path) -> Option<String> {
-    let meta = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) => return Some(format!("cannot access: {e}")),
-    };
-    if meta.file_type().is_symlink() {
-        return Some("is a symlink".into());
-    }
-    if !meta.is_dir() {
-        return Some("not a directory".into());
-    }
-    if opts.force {
-        return None;
-    }
-    let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
-    let Some(t) = opts.targets.iter().find(|t| t.name == name) else {
-        return Some(format!(
+    match check_deletable(opts, p, opts.force) {
+        Err(NotDeletable::NotTarget) => Some(format!(
             "not one of the targets {} (use --force or -t)",
             target_names(opts)
-        ));
-    };
-    if !t.matches(p) {
-        return Some(format!(
-            "does not look like a build folder: needs {} (use --force)",
-            t.describe()
-        ));
+        )),
+        Err(e @ NotDeletable::RulesFail(_)) => Some(format!("{e} (use --force)")),
+        Err(e) => Some(e.to_string()),
+        Ok(()) if !opts.force && is_risky(p) => Some("risky location (use --force)".into()),
+        Ok(()) => None,
     }
-    if is_risky(p) {
-        return Some("risky location (use --force)".into());
-    }
-    None
 }
 
 /// Measure sizes of `paths` in parallel.
@@ -3415,6 +3782,7 @@ fn delete_and_report(
     opts: &Arc<Opts>,
     candidates: Vec<Hit>,
     refused: Vec<(PathBuf, String)>,
+    any_dir: bool,
 ) -> i32 {
     let mut deleted: Vec<&Hit> = Vec::new(); // gone from the project
     let mut failed: Vec<(&Hit, String)> = Vec::new();
@@ -3429,7 +3797,11 @@ fn delete_and_report(
         let mut each: Vec<u64> = vec![0; candidates.len()];
         let progress = is_tty(2);
         let mut drawn = Instant::now();
-        delete_paths(opts, &paths, &mut |ev| match ev {
+        let policy = DeletePolicy {
+            any_dir,
+            stop_in_place: true,
+        };
+        delete_paths(opts, &paths, policy, &mut |ev| match ev {
             Event::Freed(i, b) => {
                 freed += b;
                 each[i] += b;
@@ -3601,7 +3973,7 @@ fn run_delete(opts: &Arc<Opts>) -> i32 {
             bytes,
         })
         .collect();
-    delete_and_report(opts, hits, refused)
+    delete_and_report(opts, hits, refused, opts.force)
 }
 
 fn run_delete_all(opts: &Arc<Opts>) -> i32 {
@@ -3615,7 +3987,7 @@ fn run_delete_all(opts: &Arc<Opts>) -> i32 {
         .into_iter()
         .map(|h| (h.path, "risky location (use --force)".to_string()))
         .collect();
-    delete_and_report(opts, safe, refused)
+    delete_and_report(opts, safe, refused, false)
 }
 
 // ───────────────────────────── TUI ─────────────────────────────
@@ -3774,7 +4146,11 @@ impl Tui {
                 return;
             }
             let paths: Vec<PathBuf> = batch.iter().map(|b| b.1.clone()).collect();
-            delete_paths(&opts, &paths, &mut |ev| {
+            let policy = DeletePolicy {
+                any_dir: false,
+                stop_in_place: false,
+            };
+            delete_paths(&opts, &paths, policy, &mut |ev| {
                 let _ = tx.send(match ev {
                     Event::Freed(i, b) => Event::Freed(batch[i].0, b),
                     Event::Deleted(i, r) => Event::Deleted(batch[i].0, r),
@@ -4176,6 +4552,7 @@ fn stty(args: &[&str]) -> Option<String> {
 }
 
 fn run_tui(opts: Arc<Opts>) -> i32 {
+    leave_on_signals();
     let saved = stty(&["-g"]);
     stty(&[
         "-icanon", "-echo", "-isig", "-ixon", "min", "1", "time", "0",
@@ -4220,6 +4597,7 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
     };
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut dirty = true;
+    let mut signalled = false;
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(ev) => Some(ev),
@@ -4288,6 +4666,9 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
             }
             dirty = true;
         }
+        // A closed terminal or `kill` leaves like `q` does.
+        signalled |= !ui.quitting && LEAVE.load(SeqCst);
+        ui.quitting |= signalled;
         if ui.quitting {
             LEAVE.store(true, SeqCst); // what is still being freed goes on in the background
             if ui.deleting == 0 {
@@ -4327,7 +4708,9 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
         .filter(|i| matches!(i.status, Status::Deleted | Status::Pending))
         .count();
     let pending = ui.items.iter().any(|i| i.status == Status::Pending);
-    println!(
+    // Not println!: that panics when the terminal is gone.
+    let _ = writeln!(
+        out,
         "purgeon: deleted {n_deleted} folder(s), freed {}{}.",
         human(ui.freed),
         if ui.opts.dry_run {
@@ -4338,7 +4721,10 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
             ""
         }
     );
-    0
+    match signalled {
+        true => 130,
+        false => 0,
+    }
 }
 
 fn main() {
@@ -4487,7 +4873,7 @@ mod tests {
 
     /// Replay `events` against `idx` and check the result equals a fresh full walk.
     fn check(o: &Arc<Opts>, idx: HashMap<PathBuf, Entry>, events: &[(PathBuf, u32)]) -> Plan {
-        let plan = plan_from(o, idx, events).expect("no full scan needed");
+        let plan = plan_from(o, idx, events, &[]).expect("no full scan needed");
         let summary = format!("{plan:?}");
         let got = run(o, Start::Incremental(plan_clone(&plan)));
         assert_eq!(got, full(o), "incremental != full walk\nplan: {summary}");
@@ -4800,6 +5186,99 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_swapped_for_another_is_measured_again() {
+        let t = Tree::new("swap");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        fs::rename(t.p("a"), t.p("tmp")).unwrap();
+        fs::rename(t.p("b"), t.p("a")).unwrap();
+        let evs: Vec<_> = ["a", "tmp", "b"]
+            .iter()
+            .map(|d| ev(&t.p(d), RENAMED | IS_DIR))
+            .collect();
+        let plan = check(&o, idx, &evs);
+        assert_eq!(plan.resize, vec![t.p("a/node_modules")]);
+    }
+
+    #[test]
+    fn must_scan_sub_dirs_measures_what_is_below() {
+        let t = Tree::new("mustsize");
+        base(&t);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        t.file("deep/x/y/z/node_modules/pkg0/big.js", 300_000);
+        check(&o, idx, &[ev(&t.p("deep/x"), MUST_SCAN_SUB_DIRS)]);
+    }
+
+    #[test]
+    fn a_rename_that_only_changes_case_is_not_two_projects() {
+        let t = Tree::new("case");
+        t.project("Proj", 1);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        fs::rename(t.p("Proj"), t.p("proj")).unwrap();
+        let evs = [
+            ev(&t.p("Proj"), RENAMED | IS_DIR),
+            ev(&t.p("proj"), RENAMED | IS_DIR),
+        ];
+        check(&o, idx, &evs);
+    }
+
+    #[test]
+    fn other_disks_below_the_root_are_always_walked() {
+        // The journal says nothing about them: here, no event at all.
+        let t = Tree::new("mounts");
+        base(&t);
+        t.project("disk/old", 1);
+        t.project("disk/stays", 1);
+        let o = opts(&t, "node");
+        let idx = index_of(&o);
+        fs::remove_dir_all(t.p("disk/old")).unwrap();
+        t.project("disk/new", 2);
+        t.file("disk/stays/node_modules/more.js", 90_000);
+        let plan = plan_from(&o, idx, &[], &[t.p("disk")]).unwrap();
+        assert_eq!(plan.known.len(), 4);
+        assert_eq!(plan.deep, vec![t.p("disk")]);
+        assert_eq!(run(&o, Start::Incremental(plan)), full(&o));
+    }
+
+    #[test]
+    fn a_trash_folder_swapped_for_a_symlink_redirects_nothing() {
+        let t = Tree::new("trash-swap");
+        let mark = trash::MARK;
+        t.file(&format!("p/{mark}/{mark}"), 5);
+        t.file(&format!("p/{mark}/1-old/a.js"), 10);
+        t.file(&format!("p/{mark}/1-old/big.bin"), 1_000_000);
+        t.file(&format!("p/{mark}/loose"), 10);
+        fs::set_permissions(
+            t.p(&format!("p/{mark}/1-old")),
+            std::os::unix::fs::PermissionsExt::from_mode(0o555),
+        )
+        .unwrap();
+        // the victim has the same names, even a marker
+        for f in [mark, "notes.txt", "loose", "1-old/a.js"] {
+            t.file(&format!("victim/{f}"), 10);
+        }
+        t.file("victim/1-old/big.bin", 1_000_000);
+        let d = t.p(&format!("p/{mark}"));
+        let stuck = trash::empty_after(&opts(&t, "node"), &d, || {
+            fs::rename(&d, t.p("p/moved")).unwrap();
+            symlink(t.p("victim"), &d).unwrap();
+        });
+        assert_eq!(stuck, None);
+        for f in [mark, "notes.txt", "loose", "1-old/a.js"] {
+            assert_eq!(
+                fs::read(t.p(&format!("victim/{f}"))).unwrap(),
+                b"xxxxxxxxxx"
+            );
+        }
+        assert!(t.p("victim/1-old/big.bin").exists());
+        // the real trash folder was emptied, wherever it is now
+        assert!(!t.p("p/moved/1-old").exists() && !t.p("p/moved/loose").exists());
+    }
+
+    #[test]
     fn root_level_changes() {
         let t = Tree::new("rootlevel");
         base(&t);
@@ -4822,14 +5301,14 @@ mod tests {
             MOUNT,
             UNMOUNT,
         ] {
-            assert!(plan_from(&o, index_of(&o), &[ev(&t.p("a"), f)]).is_none());
+            assert!(plan_from(&o, index_of(&o), &[ev(&t.p("a"), f)], &[]).is_none());
         }
         // the root (or a folder above it) was moved or removed
         let up = t.0.parent().unwrap();
-        assert!(plan_from(&o, index_of(&o), &[ev(up, RENAMED | IS_DIR)]).is_none());
+        assert!(plan_from(&o, index_of(&o), &[ev(up, RENAMED | IS_DIR)], &[]).is_none());
         // unrelated paths elsewhere are ignored
         let other = Path::new("/somewhere/else/node_modules");
-        assert!(plan_from(&o, index_of(&o), &[ev(other, CREATED | IS_DIR)]).is_some());
+        assert!(plan_from(&o, index_of(&o), &[ev(other, CREATED | IS_DIR)], &[]).is_some());
     }
 
     #[test]
@@ -4841,16 +5320,19 @@ mod tests {
         fs::create_dir_all(t.p("c")).unwrap();
         symlink(&nm, t.p("c/node_modules")).unwrap();
         let o = opts(&t, "node,rust");
-        assert_eq!(changed_reason(&o, &nm, true), None);
-        let why = |p: &Path| changed_reason(&o, p, true).unwrap_or_default();
+        assert!(check_deletable(&o, &nm, false).is_ok());
+        let why = |p: &Path| {
+            let e = check_deletable(&o, p, false).err();
+            e.map(|e| e.changed()).unwrap_or_default()
+        };
         assert!(why(&t.p("c/node_modules")).contains("symlink"));
         assert!(why(&t.p("gone/node_modules")).contains("cannot access"));
         assert!(why(&t.p("a/package.json")).contains("not a directory"));
         assert!(why(&t.p("r/target")).contains("no longer")); // no Cargo.toml
         assert!(why(&t.p("r")).contains("no longer")); // not a target name
                                                        // `delete --force` may name any real directory, but never a symlink
-        assert_eq!(changed_reason(&o, &t.p("r"), false), None);
-        assert!(changed_reason(&o, &t.p("c/node_modules"), false).is_some());
+        assert!(check_deletable(&o, &t.p("r"), true).is_ok());
+        assert!(check_deletable(&o, &t.p("c/node_modules"), true).is_err());
     }
 
     #[test]
@@ -4865,16 +5347,18 @@ mod tests {
         let st = Stamp {
             uuid: "ABC-123".into(),
             event_id: 42,
+            mounts: vec!["/x/disk".into()],
         };
         let hits: Vec<_> = full(&o)
             .into_iter()
             .map(|(p, (b, m))| (p.clone(), cache::signature(&p), b, m))
             .collect();
-        index::save(&o, &st, &hits);
+        index::save(&o, &st, 1234, &hits);
         let idx = index::load(&o).expect("index written");
         std::env::remove_var("XDG_CACHE_HOME");
         assert_eq!(idx.stamp, st);
         assert_eq!(idx.root, o.root);
+        assert_eq!(idx.walked, 1234);
         assert_eq!(idx.hits.len(), 4);
         for (p, sig, b, m) in hits {
             assert_eq!(
@@ -4937,7 +5421,11 @@ mod tests {
         o.background = true;
         o.exe = Some(root.join("no-such-program"));
         let mut got = Vec::new();
-        delete_paths(&Arc::new(o), std::slice::from_ref(&nm), &mut |ev| {
+        let policy = DeletePolicy {
+            any_dir: true,
+            stop_in_place: true,
+        };
+        delete_paths(&Arc::new(o), std::slice::from_ref(&nm), policy, &mut |ev| {
             got.push(match ev {
                 Event::Deleted(0, Err(e)) => e,
                 _ => "unexpected event".into(),
