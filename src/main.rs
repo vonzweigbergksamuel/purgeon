@@ -1636,18 +1636,23 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
 /// waiting and hand what is in the trash over to the background reaper.
 static LEAVE: AtomicBool = AtomicBool::new(false);
 
-/// Ctrl-C / SIGTERM / SIGHUP set `LEAVE`; a second one ends the program right away.
+/// Ctrl-C / SIGTERM / SIGHUP set `LEAVE`. A second Ctrl-C ends the program right away. The
+/// others may arrive twice for one event (from the group and from a parent that passes them
+/// on), so repeats do not interrupt the handover.
 fn leave_on_signals() {
     extern "C" {
         fn signal(sig: c_int, handler: usize) -> usize;
     }
     const SIG_DFL: usize = 0;
     const SIG_IGN: usize = 1;
+    const SIGINT: c_int = 2;
     extern "C" fn on_signal(sig: c_int) {
         LEAVE.store(true, SeqCst);
-        unsafe { signal(sig, SIG_DFL) };
+        if sig == SIGINT {
+            unsafe { signal(sig, SIG_DFL) };
+        }
     }
-    for sig in [1, 2, 15] {
+    for sig in [1, SIGINT, 15] {
         let h: extern "C" fn(c_int) = on_signal;
         unsafe {
             if signal(sig, h as usize) == SIG_IGN {

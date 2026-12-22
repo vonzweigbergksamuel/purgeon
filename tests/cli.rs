@@ -692,6 +692,34 @@ fn ctrl_c_hands_the_rest_to_the_background() {
     });
 }
 
+#[test]
+fn a_repeated_term_or_hangup_does_not_break_the_handover() {
+    // `kill` on a process group reaches purgeon twice when a launcher (npx) passes it on.
+    for sig in [HUP, TERM] {
+        in_time(|| {
+            let fx = Fx::new("twice");
+            let a = fx.project("a", 40, 50);
+            let mut child = fx
+                .command(BIN)
+                .args(["delete", &s(&a), "--no-size", "-j", "1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(wait_gone(&a, WAIT));
+            while child.try_wait().unwrap().is_none() {
+                signal(&child, sig);
+            }
+            let status = child.wait().unwrap();
+            if status.code() == Some(0) {
+                return false;
+            }
+            assert_eq!(status.code(), Some(130), "signal {sig}: {status}");
+            assert!(wait_trash_empty(&fx.trash(), WAIT), "signal {sig}");
+            true
+        });
+    }
+}
+
 /// A TUI that is freeing the space of one big deleted folder.
 fn tui_deleting(fx: &Fx) -> Term {
     let a = fx.project("a", 40, 50);
