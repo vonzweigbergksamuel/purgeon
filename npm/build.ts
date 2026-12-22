@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// Makes the npm packages from the release archives:
+// Makes the npm packages (.tgz) from the release archives:
 //   node npm/build.ts ARCHIVE_DIR OUT_DIR
 // One small package per platform holds the program. `purgeon` holds launch.ts (as JavaScript) and lists them
 // as optional dependencies, so npm installs only the one that fits. No install scripts.
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 const TARGETS = {
   "darwin-arm64": "aarch64-apple-darwin",
@@ -18,6 +19,9 @@ const TARGETS = {
 const [archives, out] = process.argv.slice(2);
 if (!archives || !out) throw new Error("usage: build.ts ARCHIVE_DIR OUT_DIR");
 if (existsSync(out)) throw new Error(`${out} already exists`);
+mkdirSync(out, { recursive: true });
+const packages = resolve(out);
+const work = mkdtempSync(join(tmpdir(), "purgeon-npm-"));
 const root = join(import.meta.dirname, "..");
 const version = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)?.[1];
 if (!version) throw new Error("no version in Cargo.toml");
@@ -38,22 +42,23 @@ interface Package {
   [field: string]: unknown;
 }
 
-function write(dir: string, pkg: Package, readme: string) {
+function pack(dir: string, pkg: Package, readme: string) {
   writeFileSync(join(dir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
   writeFileSync(join(dir, "README.md"), readme);
   copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
+  execFileSync("npm", ["pack", "--silent", "--pack-destination", packages], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] });
 }
 
 const optionalDependencies: Record<string, string> = {};
 for (const [platform, target] of Object.entries(TARGETS)) {
   const name = `@vonzweigbergksamuel/purgeon-${platform}`;
-  const dir = join(out, platform);
+  const dir = join(work, platform);
   mkdirSync(join(dir, "bin"), { recursive: true });
   const archive = join(archives, `purgeon-v${version}-${target}.tar.gz`);
   execFileSync("tar", ["-xzf", archive, "-C", join(dir, "bin"), "purgeon"]);
   chmodSync(join(dir, "bin/purgeon"), 0o755);
   const [os, cpu] = platform.split("-");
-  write(
+  pack(
     dir,
     {
       name,
@@ -69,12 +74,12 @@ for (const [platform, target] of Object.entries(TARGETS)) {
   optionalDependencies[name] = version;
 }
 
-const dir = join(out, "purgeon");
+const dir = join(work, "purgeon");
 mkdirSync(join(dir, "bin"), { recursive: true });
 const launcher = join(dir, "bin/purgeon.mjs");
 writeFileSync(launcher, stripTypeScriptTypes(readFileSync(join(root, "npm/launch.ts"), "utf8")));
 chmodSync(launcher, 0o755);
-write(
+pack(
   dir,
   {
     name: "purgeon",
@@ -88,4 +93,5 @@ write(
   },
   readFileSync(join(root, "README.md"), "utf8"),
 );
+rmSync(work, { recursive: true });
 console.log(`purgeon ${version}: npm packages in ${out}`);
