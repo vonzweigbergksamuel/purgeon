@@ -6,6 +6,8 @@
 set -euo pipefail
 tag=${1:?usage: npm/publish.sh TAG}
 version=${tag#v}
+# A prerelease (v0.2.0-rc.1) is only installed by those who ask for purgeon@next.
+case $version in *-*) channel=next ;; *) channel=latest ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -33,7 +35,7 @@ for f in "${files[@]}"; do
   ours="sha512-$(openssl dgst -sha512 -binary "$f" | openssl base64 -A)"
   published=$(npm view "$name@$version" dist.integrity 2>/dev/null || true)
   if [ -z "$published" ]; then
-    npm publish "./$f"
+    npm publish "./$f" --tag "$channel"
   elif [ "$published" = "$ours" ]; then
     echo "$name@$version is already published"
   else

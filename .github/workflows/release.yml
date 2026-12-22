@@ -1,4 +1,4 @@
-# Release: push a tag `vX.Y.Z` that matches the version in Cargo.toml.
+# Release: push a tag `vX.Y.Z`, or `vX.Y.Z-rc.1` for a prerelease, that matches the version in Cargo.toml.
 # Builds and tests purgeon on every platform and makes a GitHub release. It also publishes
 # to npm once the repository variable NPM_PUBLISH is "true" (see RELEASING.md).
 # On pull requests that touch the packaging, everything but the publishing runs.
@@ -45,20 +45,19 @@ jobs:
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: rustup target add "$TARGET"
-      - run: cargo test --locked --target "$TARGET" --bin purgeon --test cli --test incremental
+      - run: cargo test --locked --target "$TARGET"
       - run: cargo build --locked --release --target "$TARGET"
       - name: Pack
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           mkdir dist
           cp "target/$TARGET/release/purgeon" LICENSE README.md dist/
           ./dist/purgeon --version
           case "$TARGET" in *linux*) file dist/purgeon | grep -E 'static-pie|statically' ;; esac
-          tar -czf "purgeon-v$version-$TARGET.tar.gz" -C dist purgeon LICENSE README.md
+          tar -czf "purgeon-$TARGET.tar.gz" -C dist purgeon LICENSE README.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: purgeon-v*.tar.gz
+          path: purgeon-*.tar.gz
           if-no-files-found: error
 
   # Built once: the files that are tried here are the ones in the release and on npm.
@@ -110,7 +109,8 @@ jobs:
         run: |
           cd files
           sha256sum *.tar.gz *.tgz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.tgz SHA256SUMS
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$kind" *.tar.gz *.tgz SHA256SUMS
 
   npm:
     if: github.ref_type == 'tag' && vars.NPM_PUBLISH == 'true'

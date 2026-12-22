@@ -9,12 +9,13 @@ import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const TARGETS = {
-  "darwin-arm64": "aarch64-apple-darwin",
-  "darwin-x64": "x86_64-apple-darwin",
-  "linux-arm64": "aarch64-unknown-linux-gnu",
-  "linux-x64": "x86_64-unknown-linux-gnu",
-};
+// Also in the two matrices of .github/workflows/release.yml.
+const PLATFORMS = [
+  { os: "darwin", cpu: "arm64", target: "aarch64-apple-darwin" },
+  { os: "darwin", cpu: "x64", target: "x86_64-apple-darwin" },
+  { os: "linux", cpu: "arm64", target: "aarch64-unknown-linux-gnu" },
+  { os: "linux", cpu: "x64", target: "x86_64-unknown-linux-gnu" },
+];
 
 const [archives, out] = process.argv.slice(2);
 if (!archives || !out) throw new Error("usage: build.ts ARCHIVE_DIR OUT_DIR");
@@ -38,8 +39,18 @@ interface Package {
   name: string;
   description: string;
   version: string;
+  license: string;
+  homepage: string;
+  repository: { type: string; url: string };
+  publishConfig: { access: string };
   files: string[];
-  [field: string]: unknown;
+  os?: string[];
+  cpu?: string[];
+  preferUnplugged?: boolean;
+  keywords?: string[];
+  bin?: Record<string, string>;
+  engines?: { node: string };
+  optionalDependencies?: Record<string, string>;
 }
 
 function pack(dir: string, pkg: Package, readme: string) {
@@ -50,14 +61,14 @@ function pack(dir: string, pkg: Package, readme: string) {
 }
 
 const optionalDependencies: Record<string, string> = {};
-for (const [platform, target] of Object.entries(TARGETS)) {
+for (const { os, cpu, target } of PLATFORMS) {
+  const platform = `${os}-${cpu}`;
   const name = `@vonzweigbergksamuel/purgeon-${platform}`;
   const dir = join(work, platform);
   mkdirSync(join(dir, "bin"), { recursive: true });
-  const archive = join(archives, `purgeon-v${version}-${target}.tar.gz`);
+  const archive = join(archives, `purgeon-${target}.tar.gz`);
   execFileSync("tar", ["-xzf", archive, "-C", join(dir, "bin"), "purgeon"]);
   chmodSync(join(dir, "bin/purgeon"), 0o755);
-  const [os, cpu] = platform.split("-");
   pack(
     dir,
     {
