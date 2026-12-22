@@ -421,7 +421,7 @@ WHAT TO FIND
       --older-than DAYS     Only folders whose project was last touched DAYS+ ago
       --limit N             Only the first N results (after sorting)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
-                            16 to delete)
+                            16 to delete, on macOS 6)
 
 OUTPUT
       --json                One JSON document (scan / delete / delete-all)
@@ -1092,6 +1092,8 @@ const AT_REMOVEDIR: c_int = 0x80;
 const AT_REMOVEDIR: c_int = 0x200;
 
 fn unlink_at(fd: &OwnedFd, name: &CStr, flags: c_int) -> io::Result<()> {
+    #[cfg(test)]
+    let _now = tests::Unlinking::start();
     if unsafe { unlinkat(fd.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
     } else {
@@ -1128,6 +1130,8 @@ struct Shared {
     opts: Arc<Opts>,
     /// Folders already reported by an incremental scan: the walker skips them.
     known: HashSet<PathBuf>,
+    /// how many workers this search has
+    threads: usize,
 }
 
 impl Shared {
@@ -1187,8 +1191,14 @@ fn worker(sh: Arc<Shared>) {
         match job {
             Job::Scan(dir, loc) => scan(&sh, &dir, loc, &mut buf, &mut local),
             Job::Size(found, loc) => size(&sh, found, loc, &mut buf, &mut local),
-            Job::Remove(node) => remove(&sh, node, &mut buf, &mut local),
-            Job::Big(id, loc) => remove_big(&sh, id, loc, &mut buf, &mut local),
+            Job::Remove(node) => {
+                let _slot = DELETE_SLOTS.take(sh.threads);
+                remove(&sh, node, &mut buf, &mut local)
+            }
+            Job::Big(id, loc) => {
+                let _slot = DELETE_SLOTS.take(sh.threads);
+                remove_big(&sh, id, loc, &mut buf, &mut local)
+            }
         }
         sh.finish_one();
         sh.share(&mut local);
@@ -1468,8 +1478,50 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
     }
 }
 
-/// Default number of threads that delete (`-j` overrides it).
-const DELETE_THREADS: usize = 16;
+/// Default number of threads that delete (`-j` overrides it). unlink(2) mostly waits on the
+/// file system, so on Linux more threads than CPUs keep it busy (~25 % faster than 6 on a
+/// small tree with 4 CPUs). APFS serializes much of it: above about 6, threads only fight
+/// over kernel locks and everything gets slower.
+const DELETE_THREADS: usize = if cfg!(target_os = "macos") { 6 } else { 16 };
+
+/// Every running delete takes its turns here, one per directory. In the TUI each keypress
+/// starts a delete with its own workers; without a common limit 24 folders deleted one by
+/// one meant 384 threads in unlink(2), more than 10x slower than one delete of all 24.
+static DELETE_SLOTS: Slots = Slots::new();
+
+struct Slots {
+    used: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// A turn, given back when dropped.
+struct Slot<'a>(&'a Slots);
+
+impl Slots {
+    const fn new() -> Slots {
+        Slots {
+            used: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Wait until fewer than `limit` turns are taken, by anyone, and take one.
+    fn take(&self, limit: usize) -> Slot<'_> {
+        let mut used = self.used.lock().unwrap();
+        while *used >= limit.max(1) {
+            used = self.cv.wait(used).unwrap();
+        }
+        *used += 1;
+        Slot(self)
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= 1;
+        self.0.cv.notify_one();
+    }
+}
 
 fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
     let is_remove = matches!(start, Start::Remove(..) | Start::RemoveBig(_));
@@ -1483,6 +1535,11 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             .collect(),
         _ => HashSet::new(),
     };
+    let threads = if is_remove && !opts.threads_set {
+        opts.threads.max(DELETE_THREADS)
+    } else {
+        opts.threads
+    };
     let sh = Arc::new(Shared {
         queue: Mutex::new(VecDeque::new()),
         cv: Condvar::new(),
@@ -1492,6 +1549,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         tx: tx.clone(),
         opts: opts.clone(),
         known,
+        threads,
     });
     match start {
         Start::Incremental(plan) => {
@@ -1550,13 +1608,6 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         }
     }
     let t0 = Instant::now();
-    // unlink(2) mostly waits on the file system: more threads than CPUs keep it busy
-    // (~25 % faster than 6 on a small tree on Linux with 4 CPUs).
-    let threads = if is_remove && !opts.threads_set {
-        opts.threads.max(DELETE_THREADS)
-    } else {
-        opts.threads
-    };
     let handles: Vec<_> = (0..threads)
         .map(|_| {
             let sh = sh.clone();
@@ -5455,5 +5506,78 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(got[0].contains("could not start"), "{got:?}");
         assert!(!nm.exists());
+    }
+
+    /// How many threads are in unlink_at right now, and the most there ever were.
+    pub struct Unlinking;
+    static UNLINKING: AtomicUsize = AtomicUsize::new(0);
+    static MOST_UNLINKING: AtomicUsize = AtomicUsize::new(0);
+    impl Unlinking {
+        pub fn start() -> Unlinking {
+            MOST_UNLINKING.fetch_max(UNLINKING.fetch_add(1, SeqCst) + 1, SeqCst);
+            Unlinking
+        }
+    }
+    impl Drop for Unlinking {
+        fn drop(&mut self) {
+            UNLINKING.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[test]
+    fn deletes_at_the_same_time_share_one_thread_limit() {
+        // The counter is for the whole process, so the check runs in one of its own.
+        let t = Tree::new("slots");
+        for i in 0..12 {
+            t.project(&format!("p{i}"), 60);
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::shared_limit_child", "--ignored"])
+            .env("XDG_CACHE_HOME", t.p("cache"))
+            .env("PURGEON_TEST_TREE", &t.0)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by deletes_at_the_same_time_share_one_thread_limit"]
+    fn shared_limit_child() {
+        let Some(root) = std::env::var_os("PURGEON_TEST_TREE").map(PathBuf::from) else {
+            return;
+        };
+        assert!(root.join(".purgeon-fixture").is_file());
+        let mut o = base_opts(false);
+        o.threads = 2;
+        o.threads_set = true;
+        let o = Arc::new(o);
+        // What pressing space on one folder after the other does in the TUI.
+        let deletes: Vec<_> = (0..12)
+            .map(|i| {
+                let (o, nm) = (o.clone(), root.join(format!("p{i}/node_modules")));
+                thread::spawn(move || {
+                    let policy = DeletePolicy {
+                        any_dir: false,
+                        stop_in_place: false,
+                    };
+                    let mut ok = false;
+                    delete_paths(&o, std::slice::from_ref(&nm), policy, &mut |ev| {
+                        if let Event::Deleted(0, r) = ev {
+                            ok = r.is_ok();
+                        }
+                    });
+                    ok && !nm.exists()
+                })
+            })
+            .collect();
+        for d in deletes {
+            assert!(d.join().unwrap());
+        }
+        // Each delete's own thread also removes its batch folder in the trash, outside
+        // the limit, but with remove_dir, which is not counted.
+        let most = MOST_UNLINKING.load(SeqCst);
+        assert!((1..=2).contains(&most), "{most} threads at once");
     }
 }
