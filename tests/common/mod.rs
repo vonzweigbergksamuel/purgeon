@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_purgeon");
 
@@ -41,7 +42,14 @@ impl Fx {
         self.root.join("work")
     }
 
+    /// A path inside the fixture's work folder; anything that could leave it is a test bug.
     pub fn p(&self, rel: &str) -> PathBuf {
+        assert!(
+            Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "fixture path must stay inside the fixture: {rel:?}"
+        );
         self.work().join(rel)
     }
 
@@ -79,14 +87,45 @@ impl Fx {
     }
 
     pub fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .args(args)
-            .current_dir(cwd)
+        self.run_env(cwd, args, &[])
+    }
+
+    /// Run with extra environment variables (on top of the sandboxed HOME / XDG_CACHE_HOME).
+    pub fn run_env(&self, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        let mut c = self.command(BIN);
+        c.args(args).current_dir(cwd);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().expect("run purgeon")
+    }
+
+    /// `program`, sandboxed: started in the work folder, with HOME and the cache in the fixture.
+    pub fn command(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.current_dir(self.work())
             .env("HOME", self.root.join("home"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env_remove("NO_COLOR")
-            .output()
-            .expect("run purgeon")
+            .env_remove("NO_COLOR");
+        // A shell starts background jobs (`cargo test &`) with Ctrl-C ignored, and purgeon
+        // respects that: undo it, so that tests can interrupt.
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+                for sig in [HUP, INT, TERM] {
+                    signal(sig, 0); // SIG_DFL
+                }
+                Ok(())
+            });
+        }
+        c
+    }
+
+    /// purgeon's trash folder inside this fixture's cache.
+    pub fn trash(&self) -> PathBuf {
+        self.root.join("cache/purgeon/.purgeon-trash")
     }
 
     /// Run with `--json` and parse stdout.
@@ -105,8 +144,185 @@ impl Fx {
     }
 }
 
+/// Entries of a trash folder other than its marker file (empty if it does not exist).
+pub fn trash_entries(t: &Path) -> Vec<PathBuf> {
+    fs::read_dir(t)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name() != ".purgeon-trash")
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Wait until the background reaper has emptied (or removed) trash folder `t`.
+pub fn wait_trash_empty(t: &Path, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if trash_entries(t).is_empty() {
+            return true;
+        }
+        if t0.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub const HUP: i32 = 1;
+pub const INT: i32 = 2;
+pub const TERM: i32 = 15;
+
+/// Send a signal right away (starting `kill` takes too long on a busy machine).
+pub fn signal(child: &std::process::Child, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    assert_eq!(unsafe { kill(child.id() as i32, sig) }, 0);
+}
+
+/// For tests that interrupt a delete: on a busy machine it may be done before the signal
+/// arrives. `attempt` returns false then, and is tried again.
+pub fn in_time(attempt: impl Fn() -> bool) {
+    assert!(
+        (0..10).any(|_| attempt()),
+        "the delete always finished first"
+    );
+}
+
+/// purgeon's TUI in a pseudo terminal.
+pub struct Term {
+    pub child: std::process::Child,
+    keys: fs::File,
+    screen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Term {
+    pub fn start(fx: &Fx, args: &[&str]) -> Term {
+        use std::ffi::CStr;
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::raw::{c_char, c_int};
+        extern "C" {
+            fn posix_openpt(flags: c_int) -> c_int;
+            fn grantpt(fd: c_int) -> c_int;
+            fn unlockpt(fd: c_int) -> c_int;
+            fn ptsname(fd: c_int) -> *const c_char;
+        }
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(()); // ptsname
+        let (keys, tty) = {
+            let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let fd = posix_openpt(2); // O_RDWR
+                assert!(fd >= 0 && grantpt(fd) == 0 && unlockpt(fd) == 0);
+                let name = CStr::from_ptr(ptsname(fd)).to_str().unwrap().to_string();
+                (fs::File::from_raw_fd(fd), name)
+            }
+        };
+        let tty = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tty)
+            .unwrap();
+        let child = fx
+            .command(BIN)
+            .args(args)
+            .stdin(tty.try_clone().unwrap())
+            .stdout(tty.try_clone().unwrap())
+            .stderr(tty)
+            .spawn()
+            .unwrap();
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut from, to) = (keys.try_clone().unwrap(), screen.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut b) {
+                to.lock().unwrap().extend(&b[..n]);
+            }
+        });
+        Term {
+            child,
+            keys,
+            screen,
+        }
+    }
+
+    pub fn press(&mut self, keys: &str) {
+        std::io::Write::write_all(&mut self.keys, keys.as_bytes()).unwrap();
+    }
+
+    pub fn shows(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).contains(text)
+    }
+
+    /// Wait until `text` has been drawn.
+    pub fn wait_for(&self, text: &str, timeout: Duration) {
+        let t0 = Instant::now();
+        loop {
+            let s = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+            if s.contains(text) {
+                return;
+            }
+            assert!(t0.elapsed() < timeout, "no {text:?} on screen:\n{s:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A small disk image, mounted inside the fixture; unmounted when dropped.
+#[cfg(target_os = "macos")]
+pub struct Disk {
+    pub at: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Disk {
+    pub fn mount(fx: &Fx, rel: &str, fs_name: &str) -> Disk {
+        let at = fx.dir(rel);
+        let image = fx.root.join(format!("{}.dmg", rel.replace('/', "-")));
+        let run = |args: &[&str]| {
+            let out = Command::new("hdiutil").args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "hdiutil {args:?}: {err}");
+        };
+        let (at_s, image) = (at.to_str().unwrap(), image.to_str().unwrap());
+        if !Path::new(image).exists() {
+            run(&[
+                "create", "-size", "20m", "-fs", fs_name, "-volname", "PURGEON", image,
+            ]);
+        }
+        run(&["attach", image, "-nobrowse", "-mountpoint", at_s]);
+        Disk { at }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.at)
+            .output();
+    }
+}
+
+/// Wait until `p` no longer exists.
+pub fn wait_gone(p: &Path, timeout: Duration) -> bool {
+    let t0 = Instant::now();
+    while exists(p) {
+        if t0.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 impl Drop for Fx {
     fn drop(&mut self) {
+        // Let a background reaper started by this test finish before removing the tree.
+        wait_trash_empty(&self.trash(), Duration::from_secs(10));
         // Make everything writable again (tests chmod things) and remove it.
         let _ = Command::new("chmod")
             .args(["-R", "u+rwx"])
