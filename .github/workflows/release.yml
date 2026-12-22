@@ -1,6 +1,6 @@
 # Release: push a tag `vX.Y.Z`, or `vX.Y.Z-rc.1` for a prerelease, that matches the version in Cargo.toml.
 # Builds and tests purgeon on every platform and makes a GitHub release. It also publishes
-# to npm once the repository variable NPM_PUBLISH is "true".
+# to npm once the repository variable NPM_PUBLISH is "true" (see RELEASING.md).
 # On pull requests that touch the packaging, everything but the publishing runs.
 name: release
 
