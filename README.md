@@ -12,7 +12,8 @@ npm install --global purgeon         # or install it
 Or download a program from [Releases](https://github.com/vonzweigbergksamuel/purgeon/releases), or build it with `cargo build --release` (→ `target/release/purgeon`).
 
 ```bash
-purgeon                              # TUI, node profile
+purgeon                              # TUI: Enter, Enter, Enter, y for the safe default
+purgeon --demo                       # try the TUI on made-up folders, nothing is deleted
 purgeon -t node_modules              # only node_modules
 purgeon -t .turbo,.next              # only those folders
 purgeon -p python,rust               # profiles; `purgeon -p` lists them
@@ -20,6 +21,38 @@ purgeon ~/code --select-all          # start with everything selected
 purgeon scan ~/code --json           # for scripts/agents
 purgeon delete <path>... --json      # agent-safe delete
 ```
+
+## The TUI
+
+```
+ purgeon  ~/code                                          ✓ scanned in 3.1 s
+ ● Types ── ○ How much ── ○ Delete
+
+ What do you want to clean up?
+
+▸ ▼ ● Default              13.6 GB  82 folders
+    ├─ ● node_modules      12.4 GB  75 folders    ████████████████
+    ├─ ● .next            801.0 MB  3 folders     █
+    └─ ● .turbo           437.0 MB  2 folders     ▋
+    ○ Worktrees             5.4 GB  4 folders     ███████
+  ▼ ○ Other languages       4.8 GB  5 folders
+    ├─ ○ target             3.1 GB  2 folders     ████▏
+    └─ ○ .venv              1.2 GB  1 folder      █▌
+```
+
+1. **Types.** *Default* (the types of the `node` profile) is chosen from the start. *Worktrees* deletes whole git worktrees. `-p` and `-t` replace the types; `-t` skips this step.
+2. **How much.**
+   - *Safe* keeps projects changed in the last 7 days, and worktrees with unsaved work. A project counts as changed when any file in it was (outside the build folders, and outside folders a scan skips), or when something was committed, staged or checked out in its git repository.
+   - *Unsafe* takes everything of the chosen types.
+   - *Manual* is one list of every folder, like npkill.
+3. **Delete.**
+   - Safe and Unsafe open a checklist with everything chosen. Space unchooses and chooses, Enter asks and then deletes.
+   - In Manual, space deletes the folder right away. `t` selects several, and those are asked about first.
+   - `/` filters, `s` sorts, `?` shows all keys.
+
+`--min-size` and `--older-than` also hold in the TUI. `--limit` does not, and is refused there.
+
+`purgeon --demo` shows all of this with made-up folders. It does not look at, or delete, any file on your disk.
 
 ## How it is fast
 
@@ -97,6 +130,13 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 - **Every folder is checked again right before it is deleted.**
 - **An interrupted delete is finished by the next purgeon command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If no trash folder can be used, the folder is deleted in place instead; interrupting that can leave half a folder, which is reported as failed.
 - **Space that cannot be freed is reported**, with exit code 1. When that happens in the background, the next purgeon command says so and tries again.
+- **A git worktree can hold work that is nowhere else**, so other rules apply to it:
+  - It is recognised by git's own link in both directions, never by name. The main checkout and locked worktrees are never offered, nor is a worktree with a locked one inside.
+  - *Unsaved work* means files that are not committed, commits on no branch or tag, a merge or rebase in progress, another repository or worktree inside (also in ignored and hidden folders, but not in build folders), or anything git cannot check. Files that git ignores (such as `.env`) do **not** count, as with `git worktree remove`.
+  - Safe never picks unsaved work. Unsafe and Manual ask first, and say so. Everything is checked again right before the delete, and a worktree is kept if it would lose anything the question did not mention.
+  - Looking runs no command from the repository. When its own configuration defines filters, git is not asked, and the worktree counts as unsaved.
+  - Branches stay in the repository.
+- **A git checkout is never a build folder**, whatever its name is: a worktree in `build`, or a repository in `vendor`, is not found by a scan, and `delete` refuses it without `--force`. (npkill would list it.)
 - Only folders named `.purgeon-trash` that hold a real marker file are ever emptied.
 - **There is no undo.** The trash is emptied right away.
 - Sizes count hard links like npkill does. Files that are also linked from a pnpm store count as freed, but take up space until the store is pruned.
@@ -107,12 +147,12 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 |---|---|
 | profiles `-p`, `-t` targets | ✓ (+ marker files: `target` only next to Cargo.toml/pom.xml) |
 | `-d`, `-f/--full`, `-E`, `--exclude-hidden-directories` | ✓ |
-| `-s size/path/age`, `--older-than` | ✓ (age = project lockfiles/package.json, not the newest file in the whole project) |
+| `-s size/path/age`, `--older-than` | ✓ (age = project lockfiles/package.json, not the newest file in the whole project; the TUI also notices files changed in the last 7 days, or in the `--older-than` period) |
 | `--include-sensitive`, `--no-ignore-default` | ✓ |
 | `--delete-all -y`, `--dry-run` | ✓ (`delete-all` subcommand) |
 | `--json`, `--json-stream` | ✓ (`--json`, `--ndjson`) |
 | `--no-size/--no-stats` | ✓ |
-| TUI: space/del, multi-select `t`, `/` search, `o` open, PgUp/PgDn | ✓ + `a` select all, `--select-all` |
+| TUI (list in step 3): space/del, multi-select `t`, `/` search, `o` open, PgUp/PgDn | ✓ + `a` select all, `--select-all` |
 | right-hand info panel (←/→), `e` error log, `--size-unit`, `.npkillrc` | – |
 | | `delete PATH…` with safety checks, `--min-size`, `--limit`, size cache |
 
@@ -122,9 +162,9 @@ Agent skill: `skills/purgeon/SKILL.md` (copy it to `~/.claude/skills/purgeon/`).
 
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # about 55 tests of our own (~5 s)
-cargo test --bin purgeon       # 27 unit tests (the incremental planner and safety, on every OS)
-cargo test --test incremental  # 16 macOS tests against the real FSEvents journal
+cargo test --test cli          # 65 tests of our own (~10 s)
+cargo test --bin purgeon       # 53 unit tests (the incremental planner, the TUI and safety, on every OS)
+cargo test --test incremental  # 18 macOS tests against the real FSEvents journal
 cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project

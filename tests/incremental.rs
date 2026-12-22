@@ -309,3 +309,68 @@ fn stale_or_foreign_index_means_a_full_walk() {
         assert_eq!(scan(&fx, &[flag]).get("index").str(), "off", "{flag}");
     }
 }
+
+#[test]
+fn a_rescan_finds_worktrees_of_old_and_new_repositories() {
+    let fx = Fx::new("inc-worktrees");
+    let wait = Duration::from_secs(30);
+    let repo = |name: &str| {
+        let dir = fx.dir(name);
+        fx.git(&dir, &["init", "-q"]);
+        fx.git(&dir, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        dir
+    };
+    let add = |repo: &std::path::Path, name: &str| {
+        let dir = fx.p(name);
+        fx.git(repo, &["worktree", "add", "-q", dir.to_str().unwrap()]);
+    };
+    let old = repo("old");
+    let plain = fx.dir("plain"); // a folder now, a repository later
+    let look = |scanned: &str, worktrees: &[&str]| {
+        let mut t = Term::start(&fx, &["--select-all"]);
+        t.wait_for(scanned, wait);
+        t.press("\rm");
+        for w in worktrees {
+            t.wait_for(w, wait);
+        }
+        t.press("q");
+        assert_eq!(t.child.wait().unwrap().code(), Some(0));
+        t
+    };
+    let t = look("✓ scanned in", &[]);
+    assert!(!t.shows("tree-of"));
+    add(&old, "tree-of-old");
+    let new = repo("new");
+    add(&new, "tree-of-new");
+    fx.git(&plain, &["init", "-q"]);
+    fx.git(&plain, &["commit", "-q", "--allow-empty", "-m", "a"]);
+    add(&plain, "tree-of-plain");
+    let all = ["tree-of-old", "tree-of-new", "tree-of-plain"];
+    look("✓ rescanned in", &all);
+    look("✓ rescanned in", &all); // now from the index
+}
+
+#[test]
+fn a_rescan_notices_edited_files() {
+    let fx = Fx::new("inc-edited");
+    let wait = Duration::from_secs(30);
+    for p in ["a", "b", "c"] {
+        fx.project(p, 1, 1);
+        fx.file(&format!("{p}/src/deep/x.js"), 10);
+    }
+    fx.age();
+    let safe = |scanned: &str, screen: &str| {
+        let mut t = Term::start(&fx, &["-t", "node_modules"]);
+        t.wait_for(scanned, wait);
+        t.press("\r");
+        t.wait_for(screen, wait);
+        t.press("q");
+        assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    };
+    fx.file("a/src/deep/x.js", 11);
+    safe("✓ scanned in", "in 2 of 2 folders will be deleted");
+    fx.file("b/src/deep/x.js", 11);
+    safe("✓ rescanned in", "in 1 of 1 folder will be deleted");
+    // both are in the index now
+    safe("✓ rescanned in", "in 1 of 1 folder will be deleted");
+}

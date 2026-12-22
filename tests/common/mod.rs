@@ -100,6 +100,31 @@ impl Fx {
         c.output().expect("run purgeon")
     }
 
+    /// Make it look as if nobody has touched anything here for years.
+    pub fn age(&self) {
+        let ok = Command::new("find")
+            .arg(self.work())
+            .args(["-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])
+            .status();
+        assert!(ok.unwrap().success());
+    }
+
+    /// Run git in `dir`, without the settings of whoever runs the tests.
+    pub fn git(&self, dir: &Path, args: &[&str]) {
+        assert!(dir.starts_with(&self.root));
+        let out = self
+            .command("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {err}");
+    }
+
     /// `program`, sandboxed: started in the work folder, with HOME and the cache in the fixture.
     pub fn command(&self, program: &str) -> Command {
         let mut c = Command::new(program);
@@ -252,15 +277,27 @@ impl Term {
         std::io::Write::write_all(&mut self.keys, keys.as_bytes()).unwrap();
     }
 
+    /// Everything drawn so far, without the styling.
+    fn drawn(&self) -> String {
+        let raw = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+        let mut parts = raw.split("\x1b[");
+        let mut out = parts.next().unwrap_or_default().to_string();
+        for p in parts {
+            let end = p.find(|c: char| c.is_ascii_alphabetic());
+            out += end.map_or("", |i| &p[i + 1..]);
+        }
+        out
+    }
+
     pub fn shows(&self, text: &str) -> bool {
-        String::from_utf8_lossy(&self.screen.lock().unwrap()).contains(text)
+        self.drawn().contains(text)
     }
 
     /// Wait until `text` has been drawn.
     pub fn wait_for(&self, text: &str, timeout: Duration) {
         let t0 = Instant::now();
         loop {
-            let s = String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned();
+            let s = self.drawn();
             if s.contains(text) {
                 return;
             }
