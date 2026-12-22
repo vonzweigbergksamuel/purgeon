@@ -980,7 +980,9 @@ fn an_interrupted_delete_in_place_is_reported() {
         signal(&child, INT);
         let out = child.wait_with_output().unwrap();
         let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
-        if out.status.code() == Some(0) {
+        if j.get("failed").arr().is_empty() {
+            // Done before the signal, or (exit code 130) just as it arrived.
+            assert!(!exists(&a), "{j:?}");
             return false;
         }
         assert_eq!(out.status.code(), Some(130), "{j:?}");
