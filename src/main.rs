@@ -358,14 +358,25 @@ enum TargetsFrom {
     Names,
 }
 
+/// What the TUI looks at, and what a delete does.
+#[derive(Clone, Copy, PartialEq)]
+enum World {
+    Disk,
+    /// `--dry-run`: the real folders, but nothing is deleted
+    DryRun,
+    /// `--demo`: made-up folders. No file is looked at or deleted
+    Demo,
+}
+
 struct Opts {
     root: PathBuf,
     targets: Vec<Target>,
     targets_from: TargetsFrom,
     /// also look for git worktrees (TUI only)
     worktrees: bool,
-    /// the TUI over made-up folders: no file is looked at or deleted
-    demo: bool,
+    /// also look for files changed in this many last seconds (TUI only, see `Ages`)
+    recent: Option<u64>,
+    world: World,
     /// user -E names: never reported, never entered
     excludes: Vec<Vec<u8>>,
     /// default ignore list: not entered, but still reported when they are a target
@@ -386,7 +397,6 @@ struct Opts {
     format: Format,
     sort: Sort,
     yes: bool,
-    dry_run: bool,
     force: bool,
     min_size: u64,
     older_than_days: Option<u64>,
@@ -434,7 +444,7 @@ WHAT TO FIND
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
       --older-than DAYS     Only folders whose project was last touched DAYS+ ago
-      --limit N             Only the first N results (after sorting)
+      --limit N             Only the first N results (after sorting; not in the TUI)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
                             16 to delete)
 
@@ -470,9 +480,10 @@ TUI OPTIONS
                             looked at or deleted
 
 TUI STEPS
-  1 Types      Default (what the node profile finds) is chosen already, so Enter goes on.
+  1 Types      Default (the types of the node profile) is chosen already, so Enter goes on.
                Worktrees deletes whole git worktrees. -p and -t replace the types here
-  2 How much   Safe     keeps projects changed in the last 7 days, and worktrees with
+  2 How much   Safe     keeps projects changed in the last 7 days (any file outside the
+                        build folders, or their git repository), and worktrees with
                         unsaved work (not committed, or commits on no branch)
                Unsafe   everything of the chosen types
                Manual   every folder in one list, like npkill
@@ -520,7 +531,8 @@ fn base_opts(interactive: bool) -> Opts {
         targets: profile_targets("node").unwrap(),
         targets_from: TargetsFrom::Default,
         worktrees: false,
-        demo: false,
+        recent: None,
+        world: World::Disk,
         excludes: Vec::new(),
         ignored: Vec::new(),
         exclude_hidden: false,
@@ -539,7 +551,6 @@ fn base_opts(interactive: bool) -> Opts {
         format: Format::Text,
         sort: Sort::Size,
         yes: false,
-        dry_run: false,
         force: false,
         min_size: 0,
         older_than_days: None,
@@ -685,8 +696,9 @@ fn parse_args() -> Opts {
             "--ndjson" | "--json-stream" => o.format = Format::Ndjson,
             "--delete-all" => o.mode = Mode::DeleteAll,
             "-y" | "--yes" => o.yes = true,
-            "--dry-run" => o.dry_run = true,
-            "--demo" => o.demo = true,
+            "--dry-run" if o.world == World::Demo => {}
+            "--dry-run" => o.world = World::DryRun,
+            "--demo" => o.world = World::Demo,
             "--force" => o.force = true,
             "-d" | "--directory" => positional.push(os_val(&a)),
             s if s.starts_with('-') && s.len() > 1 => die(&format!("unknown option '{s}'")),
@@ -699,18 +711,24 @@ fn parse_args() -> Opts {
             .map(|d| d.as_bytes().to_vec())
             .collect();
     }
-    if o.demo {
+    if o.world == World::Demo {
         if o.mode != Mode::Tui || !interactive {
             die("--demo only shows the TUI: run it in a terminal, without a command")
         }
-        // Belt and braces: even without the checks for `demo`, nothing is deleted or saved.
-        (o.dry_run, o.no_cache) = (true, true);
+        o.no_cache = true;
     }
     if !o.no_cache && !o.no_size {
         o.cache = cache::load();
     }
     if o.mode == Mode::Tui && !interactive {
         o.mode = Mode::Scan;
+    }
+    if o.mode == Mode::Tui {
+        if o.limit.is_some() {
+            die("--limit works with scan and delete-all, not in the TUI")
+        }
+        let days = o.older_than_days.unwrap_or(0);
+        o.recent = Some(days.saturating_mul(86400).max(RECENT_SECS));
     }
     if o.mode == Mode::Tui && o.targets_from == TargetsFrom::Default {
         // The first step of the TUI shows everything there is, and starts with the default.
@@ -733,7 +751,7 @@ fn parse_args() -> Opts {
         }
         o.root = fs::canonicalize(&o.root)
             .unwrap_or_else(|e| die(&format!("{}: {e}", o.root.display())));
-        if o.demo {
+        if o.world == World::Demo {
             o.root = PathBuf::from(demo::ROOT);
         }
     }
@@ -811,8 +829,16 @@ fn term_size() -> (usize, usize) {
 
 // ─────────────────────── listing one directory ───────────────────────
 //
-// `list_dir` calls `f(name, is_dir, allocated_bytes)` for every entry.
+// `list_fd` calls `f(name, is_dir, allocated_bytes, mtime)` for every entry.
 // Symlinks are never reported as directories, so they are never followed.
+
+/// What to look up besides names. What was not asked for may be 0.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Names,
+    Sizes,
+    Times,
+}
 
 extern "C" {
     fn openat(fd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -907,6 +933,7 @@ mod lister {
 
     const ATTR_CMN_NAME: u32 = 0x0000_0001;
     const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
     const ATTR_CMN_ERROR: u32 = 0x2000_0000;
     const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
     const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
@@ -935,14 +962,22 @@ mod lister {
     pub fn list_fd(
         dir: &OwnedFd,
         buf: &mut Buf,
-        _need_size: bool,
-        mut f: impl FnMut(&[u8], bool, u64),
+        want: Want,
+        mut f: impl FnMut(&[u8], bool, u64, u64),
     ) -> io::Result<()> {
         let fd = dir.as_raw_fd();
+        let times = match want {
+            Want::Times => ATTR_CMN_MODTIME,
+            _ => 0,
+        };
         let mut al = AttrList {
             bitmapcount: 5,
             reserved: 0,
-            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE,
+            commonattr: ATTR_CMN_RETURNED_ATTRS
+                | ATTR_CMN_NAME
+                | ATTR_CMN_ERROR
+                | ATTR_CMN_OBJTYPE
+                | times,
             volattr: 0,
             dirattr: 0,
             fileattr: ATTR_FILE_ALLOCSIZE,
@@ -991,12 +1026,17 @@ mod lister {
                     objtype = rd_u32(b, q);
                     q += 4;
                 }
+                let mut mtime = 0;
+                if ret_common & ATTR_CMN_MODTIME != 0 {
+                    mtime = rd_u64(b, q); // a timespec: seconds, then nanoseconds
+                    q += 16;
+                }
                 let alloc = if ret_file & ATTR_FILE_ALLOCSIZE != 0 {
                     rd_u64(b, q)
                 } else {
                     0
                 };
-                f(name, objtype == VDIR, alloc);
+                f(name, objtype == VDIR, alloc, mtime);
             }
         }
     }
@@ -1017,19 +1057,22 @@ mod lister {
     pub fn list_fd(
         dir: &OwnedFd,
         _buf: &mut Buf,
-        need_size: bool,
-        mut f: impl FnMut(&[u8], bool, u64),
+        want: Want,
+        mut f: impl FnMut(&[u8], bool, u64, u64),
     ) -> io::Result<()> {
         for e in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
             let Ok(e) = e else { continue };
             let Ok(ft) = e.file_type() else { continue };
             let is_dir = ft.is_dir();
-            let alloc = if need_size && !is_dir {
-                e.metadata().map(|m| m.blocks() * 512).unwrap_or(0)
-            } else {
-                0
+            let (alloc, mtime) = match want {
+                Want::Names => (0, 0),
+                _ if is_dir => (0, 0),
+                _ => e
+                    .metadata()
+                    .map(|m| (m.blocks() * 512, m.mtime() as u64))
+                    .unwrap_or((0, 0)),
             };
-            f(e.file_name().as_bytes(), is_dir, alloc);
+            f(e.file_name().as_bytes(), is_dir, alloc, mtime);
         }
         Ok(())
     }
@@ -1093,6 +1136,8 @@ impl Doomed {
 
 enum Job {
     Scan(PathBuf, Loc),
+    /// Only see whether a file in this directory was changed lately.
+    Look(PathBuf, Loc),
     Size(Arc<Found>, Loc),
     Remove(Arc<RmNode>),
     /// First pass of the reaper: unlink only the big files below this directory.
@@ -1161,6 +1206,10 @@ enum Event {
     Known(usize, PathBuf, u64, u64, Option<u64>),
     /// A folder with a `.git` in it (only with `Opts::worktrees`).
     Repo(PathBuf),
+    /// A folder that may not be opened (only with `Opts::worktrees`).
+    Closed,
+    /// The newest file in this folder, when it was changed lately (see `Opts::recent`).
+    Changed(PathBuf, u64),
     /// A git worktree was found. `Known` and `Checked` follow.
     Worktree(usize, worktree::Worktree),
     /// Whether deleting this worktree would lose work.
@@ -1187,6 +1236,8 @@ struct Shared {
     opts: Arc<Opts>,
     /// Folders already reported by an incremental scan: the walker skips them.
     known: HashSet<PathBuf>,
+    /// report files changed since then
+    changed_since: Option<u64>,
 }
 
 impl Shared {
@@ -1245,6 +1296,15 @@ fn worker(sh: Arc<Shared>) {
         };
         match job {
             Job::Scan(dir, loc) => scan(&sh, &dir, loc, &mut buf, &mut local),
+            Job::Look(dir, loc) => {
+                let mut newest = 0;
+                if let Ok(fd) = open_dir(&loc) {
+                    let _ = lister::list_fd(&fd, &mut buf, Want::Times, |name, is_dir, _, t| {
+                        newest = newest.max(file_time(name, is_dir, t));
+                    });
+                }
+                report_change(&sh, &dir, newest);
+            }
             Job::Size(found, loc) => size(&sh, found, loc, &mut buf, &mut local),
             Job::Remove(node) => remove(&sh, node, &mut buf, &mut local),
             Job::Big(id, loc) => remove_big(&sh, id, loc, &mut buf, &mut local),
@@ -1254,20 +1314,47 @@ fn worker(sh: Arc<Shared>) {
     }
 }
 
+/// When an entry says that somebody worked here. Finder writes a .DS_Store just for looking.
+fn file_time(name: &[u8], is_dir: bool, mtime: u64) -> u64 {
+    match is_dir || name == b".DS_Store" {
+        true => 0,
+        false => mtime,
+    }
+}
+
+fn report_change(sh: &Shared, dir: &Path, newest: u64) {
+    if sh.changed_since.is_some_and(|since| newest >= since) {
+        let _ = sh.tx.send(Event::Changed(dir.to_path_buf(), newest));
+    }
+}
+
 fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
     let o = &sh.opts;
-    let Ok(fd) = open_dir(&loc) else {
-        return;
+    let fd = match open_dir(&loc) {
+        Ok(fd) => fd,
+        Err(e) => {
+            if o.worktrees && e.kind() == io::ErrorKind::PermissionDenied {
+                let _ = sh.tx.send(Event::Closed);
+            }
+            return;
+        }
     };
     drop(loc);
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut repo = false;
-    let _ = lister::list_fd(&fd, buf, false, |name, is_dir, _| {
+    let mut newest = 0;
+    let want = match sh.changed_since {
+        Some(_) => Want::Times,
+        None => Want::Names,
+    };
+    let _ = lister::list_fd(&fd, buf, want, |name, is_dir, _, t| {
         repo |= name == b".git";
+        newest = newest.max(file_time(name, is_dir, t));
         if is_dir {
             names.push(name.to_vec());
         }
     });
+    report_change(sh, dir, newest);
     if repo && o.worktrees {
         let _ = sh.tx.send(Event::Repo(dir.to_path_buf()));
     }
@@ -1340,9 +1427,11 @@ fn classify(o: &Opts, parent: &Path, name: &[u8]) -> Class {
     if name == trash::MARK.as_bytes() || o.excludes.iter().any(|e| e == name) {
         return Class::Skip;
     }
-    // A target whose rules fail is just a normal folder (npkill R21).
+    // A target whose rules fail is just a normal folder (npkill R21). So is a git checkout
+    // that happens to be named like one: it is somebody's work, not the output of a build.
     if let Some(t) = o.targets.iter().find(|t| t.name == name) {
-        if t.matches(&parent.join(OsStr::from_bytes(name))) {
+        let dir = parent.join(OsStr::from_bytes(name));
+        if t.matches(&dir) && !is_checkout(&dir) {
             return Class::Found;
         }
     }
@@ -1355,12 +1444,30 @@ fn classify(o: &Opts, parent: &Path, name: &[u8]) -> Class {
     }
 }
 
+/// A git repository, worktree or submodule: a folder with a `.git` in it.
+fn is_checkout(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// Would a full scan get into `dir`?
+fn searched(o: &Opts, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(&o.root) else {
+        return false;
+    };
+    let mut at = o.root.clone();
+    rel.iter().all(|name| {
+        let enter = classify(o, &at, name.as_bytes()) == Class::Enter;
+        at.push(name);
+        enter
+    })
+}
+
 fn size(sh: &Shared, found: Arc<Found>, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
     let mut sum = 0u64;
     let mut subdirs: Vec<Vec<u8>> = Vec::new();
     if let Ok(fd) = open_dir(&loc) {
         drop(loc);
-        let _ = lister::list_fd(&fd, buf, true, |name, is_dir, alloc| {
+        let _ = lister::list_fd(&fd, buf, Want::Sizes, |name, is_dir, alloc, _| {
             if is_dir {
                 subdirs.push(name.to_vec());
             } else {
@@ -1395,7 +1502,7 @@ fn remove_big(sh: &Shared, id: usize, loc: Loc, buf: &mut lister::Buf, local: &m
     drop(loc);
     let mut big: Vec<(CString, u64)> = Vec::new();
     let mut dirs: Vec<Vec<u8>> = Vec::new();
-    let _ = lister::list_fd(&fd, buf, true, |name, is_dir, alloc| {
+    let _ = lister::list_fd(&fd, buf, Want::Sizes, |name, is_dir, alloc, _| {
         if is_dir {
             dirs.push(name.to_vec());
         } else if alloc >= BIG_FILE {
@@ -1428,7 +1535,8 @@ fn remove(sh: &Shared, node: Arc<RmNode>, buf: &mut lister::Buf, local: &mut Vec
             let count = node.tree.how.count;
             let mut files: Vec<(CString, u64)> = Vec::new();
             let mut dirs: Vec<CString> = Vec::new();
-            if let Err(e) = lister::list_fd(&fd, buf, count, |name, is_dir, alloc| {
+            let want = if count { Want::Sizes } else { Want::Names };
+            if let Err(e) = lister::list_fd(&fd, buf, want, |name, is_dir, alloc, _| {
                 if let Ok(c) = CString::new(name) {
                     if is_dir {
                         dirs.push(c)
@@ -1556,6 +1664,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         tx: tx.clone(),
         opts: opts.clone(),
         known,
+        changed_since: opts.recent.map(|secs| now_secs().saturating_sub(secs)),
     });
     match start {
         Start::Incremental(plan) => {
@@ -1574,6 +1683,10 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             for dir in plan.deep {
                 let loc = Loc::root(&dir);
                 sh.push(Job::Scan(dir, loc));
+            }
+            for dir in plan.look {
+                let loc = Loc::root(&dir);
+                sh.push(Job::Look(dir, loc));
             }
         }
         Start::Scan(root) => {
@@ -1638,6 +1751,7 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
 /// Search `opts.root` for TARGET folders. Uses the change journal when an index from an
 /// earlier run is valid (macOS), and writes a fresh index when the search is done.
 /// Sends `Index` first, then `Found` + `Known` per folder (never `Sized`), then `ScanDone`.
+/// With `Opts::recent`, `Known` comes again for a project that turns out to be younger.
 fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
     let t0 = Instant::now(); // reading the journal is part of the scan
     thread::spawn(move || {
@@ -1664,8 +1778,13 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
         start_search(opts.clone(), itx, start);
         let mut pending: HashMap<usize, (PathBuf, u64)> = HashMap::new();
         let mut done: Vec<(PathBuf, u64, u64, Option<u64>)> = Vec::new();
+        let mut ids: Vec<usize> = Vec::new(); // of `done`
+        let mut changed: BTreeMap<PathBuf, u64> = BTreeMap::new();
         for ev in irx {
             match ev {
+                Event::Changed(dir, newest) => {
+                    changed.insert(dir, newest);
+                }
                 Event::Repo(dir) => {
                     repos.insert(dir);
                 }
@@ -1678,22 +1797,33 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
                     if let Some((p, sig)) = pending.remove(&id) {
                         let m = project_mtime(&p);
                         done.push((p.clone(), sig, bytes, m));
+                        ids.push(id);
                         let _ = tx.send(Event::Known(id, p, sig, bytes, m));
                     }
                 }
                 Event::Known(id, p, sig, bytes, m) => {
                     pending.remove(&id);
                     done.push((p.clone(), sig, bytes, m));
+                    ids.push(id);
                     let _ = tx.send(Event::Known(id, p, sig, bytes, m));
                 }
                 Event::ScanDone(_) => {
                     // Written before ScanDone is passed on: the caller may exit right after.
                     repos.retain(|d| fs::symlink_metadata(d.join(".git")).is_ok());
                     if let Some(st) = &stamp {
-                        index::save(&opts, st, walked, &done, &repos);
+                        index::save(&opts, st, walked, &done, &repos, &changed);
+                    }
+                    let mut ages = Ages::new(changed);
+                    if opts.recent.is_some() {
+                        for (id, (p, sig, bytes, m)) in ids.into_iter().zip(done) {
+                            let real = p.parent().map_or(m, |dir| ages.of(dir, m));
+                            if real != m {
+                                let _ = tx.send(Event::Known(id, p, sig, bytes, real));
+                            }
+                        }
                     }
                     if opts.worktrees {
-                        worktree::report(&opts, &repos, next_id, &tx);
+                        worktree::report(&opts, &repos, &mut ages, next_id, &tx);
                     }
                     let _ = tx.send(Event::ScanDone(t0.elapsed()));
                     break;
@@ -1771,27 +1901,37 @@ fn run_removal(
     }
 }
 
-#[derive(Default)]
-struct DeletePolicy {
-    /// `delete --force`: any real directory may go, not only TARGET folders.
-    any_dir: bool,
-    /// Ctrl-C also stops deletes in place, which nothing can take over. (In the TUI, `q`
-    /// waits for them instead.)
-    stop_in_place: bool,
-    /// These are git worktrees, not TARGET folders. True: the user agreed to lose the work
-    /// in it that is saved nowhere else.
-    worktrees: HashMap<PathBuf, bool>,
+/// Why a folder may be deleted, and so what must still hold right before it goes.
+#[derive(Clone, Debug, PartialEq)]
+enum Grounds {
+    /// a build folder: named like a TARGET whose rules hold, and not a git checkout
+    Target,
+    /// `delete --force`: any real directory
+    AnyDir,
+    /// A linked git worktree. `agreed`: the unsaved work that the user was told about, and
+    /// agreed to lose. Any other unsaved work keeps it.
+    Worktree { agreed: Option<String> },
 }
 
-/// Delete `paths`. Each folder is first renamed into a trash folder on the same
+/// A folder to delete. It carries its own grounds, so no caller can forget to check it.
+#[derive(Clone, Debug, PartialEq)]
+struct Request {
+    path: PathBuf,
+    grounds: Grounds,
+}
+
+/// Delete the folders of `requests`. Each folder is first renamed into a trash folder on the same
 /// filesystem: all or nothing, so a project never ends up with half a folder. Then its
 /// space is freed, here (reporting progress) or by a detached background process
 /// (`--background`, or when the user leaves). Folders that cannot be moved are deleted
-/// in place. `on` gets any number of `Freed`, then one `Deleted` or `Pending` per path.
+/// in place. `on` gets any number of `Freed`, then one `Deleted` or `Pending` per request.
+///
+/// `stop_in_place`: Ctrl-C also stops deletes in place, which nothing can take over. (In the
+/// TUI, `q` waits for them instead.)
 fn delete_paths(
     opts: &Arc<Opts>,
-    paths: &[PathBuf],
-    policy: DeletePolicy,
+    requests: &[Request],
+    stop_in_place: bool,
     on: &mut dyn FnMut(Event),
 ) {
     let mut in_place: Vec<usize> = Vec::new();
@@ -1799,29 +1939,21 @@ fn delete_paths(
     let mut ids: Vec<usize> = Vec::new();
     let mut entries: Vec<Doomed> = Vec::new();
     let mut batches: Vec<trash::Batch> = Vec::new();
-    for (i, p) in paths.iter().enumerate() {
-        let mut tree = None;
-        let fail = if LEAVE.load(SeqCst) {
-            Some("interrupted, not deleted".to_string())
-        } else if let Some(&lose_work) = policy.worktrees.get(p) {
-            match worktree::check_deletable(p, lose_work) {
-                Ok(w) => {
-                    tree = Some(w);
-                    None
-                }
-                Err(why) => Some(why),
-            }
-        } else {
-            // Results may come from an index or a scan that ran a while ago (TUI): check
-            // each folder again right before it goes.
-            check_deletable(opts, p, policy.any_dir)
-                .err()
-                .map(|e| e.changed())
+    for (i, r) in requests.iter().enumerate() {
+        let p = &r.path;
+        // Results may come from an index or a scan that ran a while ago (TUI): check each
+        // folder again right before it goes.
+        let checked = match LEAVE.load(SeqCst) {
+            true => Err("interrupted, not deleted".to_string()),
+            false => check_deletable(opts, r).map_err(|e| e.changed()),
         };
-        if let Some(why) = fail {
-            on(Event::Deleted(i, Err(format!("{}: {why}", p.display()))));
-            continue;
-        }
+        let tree = match checked {
+            Ok(tree) => tree,
+            Err(why) => {
+                on(Event::Deleted(i, Err(format!("{}: {why}", p.display()))));
+                continue;
+            }
+        };
         match trash::move_in(p, &mut batches) {
             Ok(entry) => {
                 ids.push(i);
@@ -1845,7 +1977,7 @@ fn delete_paths(
                 let r = r.map_err(|e| {
                     format!(
                         "{}: moved to {}, but its space could not be freed: {e}",
-                        paths[ids[k]].display(),
+                        requests[ids[k]].path.display(),
                         entries[k].path.display()
                     )
                 });
@@ -1863,7 +1995,7 @@ fn delete_paths(
                 let why = format!(
                     "{}: moved to the trash, but the background process that frees its space \
                      could not start ({e}); the next purgeon run tries again",
-                    paths[i].display()
+                    requests[i].path.display()
                 );
                 on(Event::Deleted(i, Err(why)));
             }),
@@ -1872,7 +2004,7 @@ fn delete_paths(
         trash_dirs.iter().for_each(|d| trash::tidy(d));
     }
     let mut slow: Vec<Doomed> = Vec::new();
-    in_place.retain(|&i| match Doomed::at(&paths[i]) {
+    in_place.retain(|&i| match Doomed::at(&requests[i].path) {
         Ok(d) => {
             slow.push(d);
             true
@@ -1880,7 +2012,7 @@ fn delete_paths(
         Err(e) => {
             on(Event::Deleted(
                 i,
-                Err(format!("{}: {e}", paths[i].display())),
+                Err(format!("{}: {e}", requests[i].path.display())),
             ));
             false
         }
@@ -1894,8 +2026,8 @@ fn delete_paths(
         count: true,
     };
     let start = Start::Remove(slow, how);
-    let started = !(policy.stop_in_place && LEAVE.load(SeqCst));
-    run_removal(opts, start, policy.stop_in_place, |ev| match ev {
+    let started = !(stop_in_place && LEAVE.load(SeqCst));
+    run_removal(opts, start, stop_in_place, |ev| match ev {
         Event::Freed(k, b) => on(Event::Freed(in_place[k], b)),
         Event::Deleted(k, r) => {
             let i = in_place[k];
@@ -1906,7 +2038,7 @@ fn delete_paths(
                 .for_each(|w| worktree::forget(w));
             on(Event::Deleted(
                 i,
-                r.map_err(|e| format!("{}: {e}", paths[i].display())),
+                r.map_err(|e| format!("{}: {e}", requests[i].path.display())),
             ));
         }
         _ => {}
@@ -1916,7 +2048,7 @@ fn delete_paths(
             true => "interrupted while deleting",
             false => "interrupted, not deleted",
         };
-        let why = format!("{}: {what}", paths[i].display());
+        let why = format!("{}: {what}", requests[i].path.display());
         on(Event::Deleted(i, Err(why)));
     }
 }
@@ -1928,6 +2060,9 @@ enum NotDeletable<'a> {
     NotDir,
     NotTarget,
     RulesFail(&'a Target),
+    Checkout,
+    /// a git worktree that must stay
+    Kept(String),
 }
 
 impl NotDeletable<'_> {
@@ -1954,13 +2089,19 @@ impl std::fmt::Display for NotDeletable<'_> {
                     t.describe()
                 )
             }
+            Self::Checkout => write!(f, "is a git checkout, not a build folder"),
+            Self::Kept(why) => write!(f, "{why}"),
         }
     }
 }
 
-/// The one rule for what may be deleted: a real directory (never a symlink) and, unless
-/// `any_dir`, named like a TARGET whose rules hold.
-fn check_deletable<'a>(opts: &'a Opts, p: &Path, any_dir: bool) -> Result<(), NotDeletable<'a>> {
+/// The one check of what may be deleted: a real directory (never a symlink) whose
+/// grounds still hold. A worktree is returned, for git to be told that it is gone.
+fn check_deletable<'a>(
+    opts: &'a Arc<Opts>,
+    r: &Request,
+) -> Result<Option<worktree::Worktree>, NotDeletable<'a>> {
+    let p = &r.path;
     let m = fs::symlink_metadata(p).map_err(NotDeletable::Missing)?;
     if m.file_type().is_symlink() {
         return Err(NotDeletable::Symlink);
@@ -1968,14 +2109,20 @@ fn check_deletable<'a>(opts: &'a Opts, p: &Path, any_dir: bool) -> Result<(), No
     if !m.is_dir() {
         return Err(NotDeletable::NotDir);
     }
-    if any_dir {
-        return Ok(());
-    }
-    let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
-    match opts.targets.iter().find(|t| t.name == name) {
-        None => Err(NotDeletable::NotTarget),
-        Some(t) if !t.matches(p) => Err(NotDeletable::RulesFail(t)),
-        Some(_) => Ok(()),
+    match &r.grounds {
+        Grounds::AnyDir => Ok(None),
+        Grounds::Worktree { agreed } => worktree::check(opts, p, agreed.as_deref())
+            .map(Some)
+            .map_err(NotDeletable::Kept),
+        Grounds::Target => {
+            let name = p.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+            match opts.targets.iter().find(|t| t.name == name) {
+                None => Err(NotDeletable::NotTarget),
+                Some(t) if !t.matches(p) => Err(NotDeletable::RulesFail(t)),
+                Some(_) if is_checkout(p) => Err(NotDeletable::Checkout),
+                Some(_) => Ok(None),
+            }
+        }
     }
 }
 
@@ -2091,7 +2238,7 @@ mod trash {
             // Opened anew: listing a directory moves the position of its fd.
             if let Ok(fd) = open_dir(&Loc::child(&self.fd, b".")) {
                 let mut buf = lister::Buf::new();
-                let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
+                let _ = lister::list_fd(&fd, &mut buf, Want::Names, |name, is_dir, _, _| {
                     if name != MARK.as_bytes() {
                         v.extend(CString::new(name).map(|n| (n, is_dir)));
                     }
@@ -2414,7 +2561,7 @@ mod trash {
         {
             // freed before going deeper: it is big on macOS
             let mut buf = lister::Buf::new();
-            let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
+            let _ = lister::list_fd(&fd, &mut buf, Want::Names, |name, is_dir, _, _| {
                 if is_dir {
                     dirs.extend(CString::new(name));
                 }
@@ -2515,7 +2662,7 @@ mod worktree {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Work {
         Checking,
-        /// everything is committed, and the commits are on a branch or tag
+        /// `unsaved` has found nothing
         Saved,
         /// what would be lost, or why nobody can tell
         Unsaved(String),
@@ -2547,11 +2694,13 @@ mod worktree {
         {
             return None;
         }
+        // A locked one inside would go along.
+        let real = back.parent()?;
+        let inside = |w: &Linked| w.locked && w.dir != real && w.dir.starts_with(real);
+        if linked(all.parent()?).iter().any(inside) {
+            return None;
+        }
         let head = fs::read_to_string(admin.join("HEAD")).ok()?;
-        let mtime = |p: PathBuf| {
-            let t = fs::metadata(p).ok()?.modified().ok()?;
-            Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
-        };
         Some(Worktree {
             path: dir.to_path_buf(),
             repo: all.parent()?.to_path_buf(),
@@ -2559,16 +2708,41 @@ mod worktree {
                 .trim()
                 .strip_prefix("ref: refs/heads/")
                 .map(str::to_string),
-            mtime: [
-                dir.to_path_buf(),
-                admin.join("HEAD"),
-                admin.join("index"),
-                admin.join("logs/HEAD"),
-            ]
-            .into_iter()
-            .filter_map(mtime)
-            .max(),
+            mtime: mtime(dir).max(activity(dir)),
         })
+    }
+
+    fn mtime(p: &Path) -> Option<u64> {
+        let t = fs::metadata(p).ok()?.modified().ok()?;
+        Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+    }
+
+    /// When something was last committed, checked out or staged in the checkout at `dir`.
+    pub fn activity(dir: &Path) -> Option<u64> {
+        let git = dir.join(".git");
+        let git = pointer(&git, "gitdir: ").unwrap_or(git);
+        let files = ["HEAD", "index", "logs/HEAD"];
+        files.iter().filter_map(|f| mtime(&git.join(f))).max()
+    }
+
+    /// A worktree as its repository knows it.
+    struct Linked {
+        dir: PathBuf,
+        locked: bool,
+    }
+
+    /// The worktrees of the repository `git` (its `.git` folder) that exist.
+    fn linked(git: &Path) -> Vec<Linked> {
+        let entries = fs::read_dir(git.join("worktrees"));
+        let entries = entries.into_iter().flatten().flatten().map(|e| e.path());
+        let known = |admin: PathBuf| {
+            let link = pointer(&admin.join("gitdir"), "")?;
+            Some(Linked {
+                dir: fs::canonicalize(link.parent()?).ok()?,
+                locked: fs::symlink_metadata(admin.join("locked")).is_ok(),
+            })
+        };
+        entries.filter_map(known).collect()
     }
 
     /// The worktrees below the root that belong to `repos` (folders with a `.git` in them).
@@ -2590,16 +2764,12 @@ mod worktree {
         }
         let mut found: BTreeMap<PathBuf, Worktree> = BTreeMap::new();
         for git in &gits {
-            let Ok(entries) = fs::read_dir(git.join("worktrees")) else {
-                continue;
-            };
-            for e in entries.flatten() {
-                let dir = pointer(&e.path().join("gitdir"), "")
-                    .and_then(|link| fs::canonicalize(link.parent()?).ok());
-                let Some(dir) = dir else { continue };
-                let below = dir.strip_prefix(&o.root).ok();
-                let wanted = below.is_some_and(|rel| {
-                    let excluded = |c: &OsStr| o.excludes.iter().any(|e| e == c.as_bytes());
+            for Linked { dir, .. } in linked(git) {
+                let wanted = dir.strip_prefix(&o.root).is_ok_and(|rel| {
+                    let excluded = |c: &OsStr| {
+                        let hidden = o.exclude_hidden && c.as_bytes().starts_with(b".");
+                        hidden || o.excludes.iter().any(|e| e == c.as_bytes())
+                    };
                     !rel.as_os_str().is_empty() && !rel.iter().any(excluded)
                 });
                 if let Some(w) = wanted.then(|| at(&dir)).flatten() {
@@ -2620,9 +2790,12 @@ mod worktree {
         let out = c
             .arg("-C")
             .arg(dir)
-            // looking must not write to the repository, nor start its helpers
+            // Looking must not write to the repository, start its helpers, or fetch what a
+            // partial clone lacks (see also `brings_commands`).
             .args(["-c", "core.fsmonitor=false"])
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "none")
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -2633,70 +2806,130 @@ mod worktree {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Would deleting the worktree at `dir` lose work? Anything unclear counts as yes.
-    pub fn work(dir: &Path) -> Work {
-        let lost = || -> Option<String> {
-            let cannot_tell = || Some("git could not check it".to_string());
-            let plural = |n: usize, one: &str, many: &str| match n {
-                1 => format!("1 {one}"),
-                _ => format!("{n} {many}"),
-            };
-            let Some(admin) = pointer(&dir.join(".git"), "gitdir: ") else {
-                return cannot_tell();
-            };
-            let busy = [
-                "rebase-merge",
-                "rebase-apply",
-                "MERGE_HEAD",
-                "CHERRY_PICK_HEAD",
-                "REVERT_HEAD",
-                "BISECT_LOG",
-            ];
-            if busy.iter().any(|f| admin.join(f).exists()) {
-                return Some("in the middle of a merge or rebase".into());
+    /// Does the repository's own configuration define filters? `git status` runs those, and
+    /// the configuration may have come with an unpacked archive: looking at folders must not
+    /// run commands from them. The user's own filters (git-lfs) are fine. None = cannot tell.
+    fn brings_commands(dir: &Path) -> Option<bool> {
+        let all = git(dir, &["config", "--show-scope", "-z", "--list"])?;
+        let mut parts = all.split('\0');
+        while let (Some(scope), Some(entry)) = (parts.next(), parts.next()) {
+            let key = entry.split('\n').next().unwrap_or_default();
+            let filter = key.starts_with("filter.")
+                && [".clean", ".smudge", ".process"]
+                    .iter()
+                    .any(|e| key.ends_with(e));
+            if filter && !matches!(scope, "system" | "global") {
+                return Some(true);
             }
-            let status = [
-                "status",
-                "--porcelain",
-                "--untracked-files=normal",
-                "--ignore-submodules=none",
-            ];
-            let Some(changes) = git(dir, &status) else {
-                return cannot_tell();
-            };
-            if !changes.is_empty() {
-                let n = changes.lines().count();
-                return Some(plural(n, "file not committed", "files not committed"));
-            }
-            // A branch stays in the repository. Commits on no branch go with the worktree.
-            let alone = [
-                "rev-list",
-                "--count",
-                "HEAD",
-                "--not",
-                "--branches",
-                "--remotes",
-                "--tags",
-            ];
-            match git(dir, &alone).and_then(|n| n.trim().parse::<usize>().ok()) {
-                Some(0) => None,
-                Some(n) => Some(plural(n, "commit on no branch", "commits on no branch")),
-                None => cannot_tell(),
-            }
-        };
-        lost().map_or(Work::Saved, Work::Unsaved)
+        }
+        Some(false)
     }
 
-    /// The last check, right before `dir` is deleted. `lose_work`: the user was told what
-    /// would be lost, and agreed.
-    pub fn check_deletable(dir: &Path, lose_work: bool) -> Result<Worktree, String> {
+    /// Other repositories and worktrees inside `w`. git says nothing about those in ignored
+    /// folders, where agents like to put worktrees, so this looks everywhere, whatever the
+    /// scan was told to leave out. Only build folders are skipped: some package managers keep
+    /// checkouts in them. None = a folder cannot be read.
+    fn repos_inside(opts: &Opts, w: &Worktree) -> Option<usize> {
+        let dir = fs::canonicalize(&w.path).ok()?;
+        let mut o = base_opts(false);
+        o.root = dir.clone();
+        o.targets = opts.targets.clone();
+        o.include_sensitive = true;
+        o.no_size = true;
+        o.worktrees = true;
+        o.threads = 2;
+        let (tx, rx) = channel();
+        start_search(Arc::new(o), tx, Start::Scan(dir.clone()));
+        let mut found: BTreeSet<PathBuf> = linked(&w.repo)
+            .into_iter()
+            .map(|l| l.dir)
+            .filter(|d| d.starts_with(&dir))
+            .collect();
+        for ev in rx {
+            match ev {
+                Event::Repo(d) => drop(found.insert(d)),
+                Event::Closed => return None,
+                Event::ScanDone(_) => break,
+                _ => {}
+            }
+        }
+        found.remove(&dir);
+        Some(found.len())
+    }
+
+    /// What deleting `w` would lose. Anything unclear counts. None = nothing. The scan and
+    /// the last check both ask this, so they cannot disagree.
+    pub fn unsaved(opts: &Opts, w: &Worktree) -> Option<String> {
+        let dir = &w.path;
+        let mut lost: Vec<String> = Vec::new();
+        let mut count = |n: usize, one: &str, many: &str| match n {
+            0 => {}
+            1 => lost.push(format!("1 {one}")),
+            _ => lost.push(format!("{n} {many}")),
+        };
+        match repos_inside(opts, w) {
+            Some(n) => count(
+                n,
+                "other git repository inside",
+                "other git repositories inside",
+            ),
+            None => return Some("a folder in it cannot be read".into()),
+        }
+        let admin = pointer(&dir.join(".git"), "gitdir: ");
+        let busy = [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+        ];
+        let busy = |admin: &PathBuf| busy.iter().any(|f| admin.join(f).exists());
+        match brings_commands(dir) {
+            Some(false) => {}
+            Some(true) => {
+                return Some("not checked: its repository has filter commands of its own".into())
+            }
+            None => return Some("git could not check it".into()),
+        }
+        let status = [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            // A submodule that is checked out was counted above. git would start another
+            // git in it, with the configuration found there.
+            "--ignore-submodules=dirty",
+        ];
+        // A branch stays in the repository. Commits on no branch go with the worktree.
+        let alone = [
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--not",
+            "--branches",
+            "--remotes",
+            "--tags",
+        ];
+        let changes = git(dir, &status).map(|s| s.lines().count());
+        let alone = git(dir, &alone).and_then(|n| n.trim().parse::<usize>().ok());
+        let (Some(changes), Some(alone)) = (changes, alone) else {
+            return Some("git could not check it".into());
+        };
+        count(changes, "file not committed", "files not committed");
+        count(alone, "commit on no branch", "commits on no branch");
+        if admin.as_ref().is_none_or(busy) {
+            lost.push("in the middle of a merge or rebase".into());
+        }
+        (!lost.is_empty()).then(|| lost.join(", "))
+    }
+
+    /// The last check, right before `dir` is deleted. `agreed`: see `Grounds::Worktree`.
+    pub fn check(opts: &Opts, dir: &Path, agreed: Option<&str>) -> Result<Worktree, String> {
         let w = at(dir).ok_or("no longer a worktree that can be deleted")?;
-        match lose_work {
-            true => Ok(w),
-            false => match work(dir) {
-                Work::Unsaved(why) => Err(format!("kept, it has unsaved work now: {why}")),
-                _ => Ok(w),
-            },
+        match unsaved(opts, &w) {
+            None => Ok(w),
+            Some(now) if agreed == Some(now.as_str()) => Ok(w),
+            Some(now) => Err(format!("kept, it has unsaved work now: {now}")),
         }
     }
 
@@ -2716,10 +2949,14 @@ mod worktree {
     pub fn report(
         opts: &Arc<Opts>,
         repos: &BTreeSet<PathBuf>,
+        ages: &mut Ages,
         first_id: usize,
         tx: &Sender<Event>,
     ) {
-        let found = find(opts, repos);
+        let mut found = find(opts, repos);
+        for w in &mut found {
+            w.mtime = ages.of(&w.path, w.mtime);
+        }
         for (i, w) in found.iter().enumerate() {
             let _ = tx.send(Event::Worktree(first_id + i, w.clone()));
         }
@@ -2742,13 +2979,7 @@ mod worktree {
                         let i = next.fetch_add(1, SeqCst);
                         found.get(i).map(|w| (i, w))
                     } {
-                        // git does not look into ignored folders, where agents like to put
-                        // worktrees: the search has seen every repository in there.
-                        let inside = |r: &PathBuf| r != &w.path && r.starts_with(&w.path);
-                        let work = match repos.iter().any(inside) {
-                            true => Work::Unsaved("another git repository inside".into()),
-                            false => work(&w.path),
-                        };
+                        let work = unsaved(opts, w).map_or(Work::Saved, Work::Unsaved);
                         let _ = tx.send(Event::Checked(first_id + i, work));
                     }
                 });
@@ -2780,7 +3011,8 @@ mod worktree {
 /// volume's journal UUID, the journal event id captured *before* the walk, the time of
 /// the last full walk and the root; then one `mount \t path` line per mount point below
 /// the root and one `bytes \t mtime \t signature \t path` line per folder. Scans that look
-/// for git worktrees also remember where the repositories are.
+/// for git worktrees also remember where the repositories are, and scans for the TUI where
+/// files were changed lately.
 /// It is used only when the UUID and the mount points match, the last full walk is less
 /// than 3 days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything
 /// the replay cannot account for (dropped events, ids wrapped, root moved, mounts) means a
@@ -2806,7 +3038,7 @@ mod index {
         USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 
     const MAX_AGE_SECS: u64 = 3 * 86400;
-    const MAGIC: &str = "purgeon-index\t2";
+    const MAGIC: &str = "purgeon-index\t3";
 
     /// Journal position: which journal (volume UUID) and where in it. And the mount points
     /// below the root, which that journal does not cover.
@@ -2831,6 +3063,8 @@ mod index {
         pub root: PathBuf,
         pub hits: HashMap<PathBuf, Entry>,
         pub repos: BTreeSet<PathBuf>,
+        /// folders with a file that was changed lately
+        pub changed: BTreeSet<PathBuf>,
     }
 
     /// What an incremental scan reports and walks.
@@ -2846,6 +3080,8 @@ mod index {
         pub deep: Vec<PathBuf>,
         /// folders that have, or had, a `.git` in them
         pub repos: BTreeSet<PathBuf>,
+        /// folders that may hold a file that was changed lately
+        pub look: BTreeSet<PathBuf>,
     }
 
     /// Everything on the data volume also has a path without this prefix, and the journal
@@ -2893,6 +3129,9 @@ mod index {
         if o.worktrees {
             h = mix(h, b"worktrees");
         }
+        if let Some(secs) = o.recent {
+            h = mix(h, format!("recent {secs}").as_bytes());
+        }
         h
     }
 
@@ -2909,6 +3148,7 @@ mod index {
         let mut hits = HashMap::new();
         let mut mounts = Vec::new();
         let mut repos = BTreeSet::new();
+        let mut changed = BTreeSet::new();
         for line in lines {
             if let Some(m) = line.strip_prefix("mount\t") {
                 mounts.push(PathBuf::from(m));
@@ -2916,6 +3156,10 @@ mod index {
             }
             if let Some(r) = line.strip_prefix("repo\t") {
                 repos.insert(PathBuf::from(r));
+                continue;
+            }
+            if let Some(d) = line.strip_prefix("changed\t") {
+                changed.insert(PathBuf::from(d));
                 continue;
             }
             let mut it = line.splitn(4, '\t');
@@ -2944,6 +3188,7 @@ mod index {
             root: PathBuf::from(root),
             hits,
             repos,
+            changed,
         })
     }
 
@@ -2953,6 +3198,7 @@ mod index {
         walked: u64,
         hits: &[(PathBuf, u64, u64, Option<u64>)],
         repos: &BTreeSet<PathBuf>,
+        changed: &BTreeMap<PathBuf, u64>,
     ) {
         let Some(f) = file(o) else { return };
         let ok = |s: &str| !s.contains('\n') && !s.contains('\t');
@@ -2967,12 +3213,16 @@ mod index {
         }
         // a path we cannot write back exactly: no index, full walk next time
         let exact = |p: &Path| p.to_str().is_some_and(ok);
-        if !hits.iter().all(|h| exact(&h.0)) || !repos.iter().all(|r| exact(r)) {
+        let mut paths = hits.iter().map(|h| &h.0).chain(repos).chain(changed.keys());
+        if !paths.all(|p| exact(p)) {
             let _ = fs::remove_file(&f);
             return;
         }
         for r in repos {
             out.push_str(&format!("repo\t{}\n", r.display()));
+        }
+        for d in changed.keys() {
+            out.push_str(&format!("changed\t{}\n", d.display()));
         }
         for (p, sig, bytes, m) in hits {
             let ps = p.display();
@@ -3023,8 +3273,33 @@ mod index {
         if o.worktrees {
             repos.extend(changed_repos(&idx.hits, &events));
         }
+        let mut look = BTreeSet::new();
+        if o.recent.is_some() {
+            look = idx.changed;
+            look.extend(touched(&idx.hits, &events));
+            look.retain(|d| searched(o, d));
+        }
         let plan = plan_from(o, idx.hits, &events, &now.mounts)?;
-        Some((Plan { repos, ..plan }, idx.walked))
+        Some((
+            Plan {
+                repos,
+                look,
+                ..plan
+            },
+            idx.walked,
+        ))
+    }
+
+    /// Folders in which an entry has changed, without those inside found folders.
+    fn touched(hits: &HashMap<PathBuf, Entry>, events: &[(PathBuf, u32)]) -> BTreeSet<PathBuf> {
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for dir in events.iter().filter_map(|e| e.0.parent()) {
+            if !dirs.contains(dir) {
+                dirs.insert(dir.to_path_buf());
+            }
+        }
+        dirs.retain(|d| !d.ancestors().any(|a| hits.contains_key(a)));
+        dirs
     }
 
     /// Folders whose `.git` has changed: they may be repositories the index does not know.
@@ -3710,14 +3985,22 @@ fn sensitive_dir(o: &Opts, parent: &Path, name: &[u8]) -> bool {
 }
 
 fn is_risky(p: &Path) -> bool {
-    risk_reason(p).is_some()
+    risk_reason(p, Subject::Folder).is_some()
 }
 
-const HIDDEN_AT_HOME: &str = "Contains unsafe hidden folder";
+/// What a path is judged as.
+#[derive(Clone, Copy, PartialEq)]
+enum Subject {
+    /// a build folder
+    Folder,
+    /// Agents keep worktrees in hidden folders of the home folder. Those are only a risk for
+    /// folders nobody can check, and a worktree is checked with git. All other rules hold.
+    Worktree,
+}
 
 /// npkill 1.0's sensitivity rules (core/services/files/files.service.js:75-178),
 /// plus three extra purgeon rules marked (purgeon).
-fn risk_reason(p: &Path) -> Option<&'static str> {
+fn risk_reason(p: &Path, what: Subject) -> Option<&'static str> {
     let s = p.to_string_lossy().to_lowercase().replace('\\', "/");
     let home = std::env::var("HOME")
         .ok()
@@ -3740,8 +4023,8 @@ fn risk_reason(p: &Path) -> Option<&'static str> {
             if under(".npm") || under(".pnpm") {
                 return None;
             }
-            if rel.starts_with('.') {
-                return Some(HIDDEN_AT_HOME);
+            if rel.starts_with('.') && what == Subject::Folder {
+                return Some("Contains unsafe hidden folder");
             }
         }
     }
@@ -3841,6 +4124,71 @@ fn project_mtime(nm: &Path) -> Option<u64> {
     .max()
 }
 
+/// Safe leaves projects alone that were changed this recently.
+const RECENT_SECS: u64 = 7 * 86400;
+
+/// When projects were really changed. `project_mtime` only looks at a few files, which is
+/// cheap and what npkill's age is about, but it does not notice that somebody edited
+/// `src/main.rs`. The TUI promises not to touch projects in use, so it also asks:
+/// did the walk see a file below the project that was changed lately, and has anything
+/// happened in the git repository it belongs to?
+struct Ages {
+    /// folder -> its newest file, only of folders where that was lately
+    changed: BTreeMap<PathBuf, u64>,
+    /// repository -> its last change
+    repos: HashMap<PathBuf, u64>,
+    /// folder -> the repository it is in
+    repo_of: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl Ages {
+    fn new(changed: BTreeMap<PathBuf, u64>) -> Ages {
+        let mut a = Ages {
+            changed: BTreeMap::new(),
+            repos: HashMap::new(),
+            repo_of: HashMap::new(),
+        };
+        for (dir, &newest) in &changed {
+            if let Some(repo) = a.repo_of(dir) {
+                let t = a.repos.entry(repo).or_default();
+                *t = newest.max(*t);
+            }
+        }
+        a.changed = changed;
+        a
+    }
+
+    /// The nearest folder with a `.git`, from `dir` upwards.
+    fn repo_of(&mut self, dir: &Path) -> Option<PathBuf> {
+        if let Some(known) = self.repo_of.get(dir) {
+            return known.clone();
+        }
+        let repo = match is_checkout(dir) {
+            true => {
+                let t = self.repos.entry(dir.to_path_buf()).or_default();
+                *t = worktree::activity(dir).unwrap_or(0).max(*t);
+                Some(dir.to_path_buf())
+            }
+            false => dir.parent().and_then(|up| self.repo_of(up)),
+        };
+        self.repo_of.insert(dir.to_path_buf(), repo.clone());
+        repo
+    }
+
+    /// The last change of the project in `dir`; `known` is what its own folder says.
+    fn of(&mut self, dir: &Path, known: Option<u64>) -> Option<u64> {
+        let below = (std::ops::Bound::Included(dir), std::ops::Bound::Unbounded);
+        let below = self.changed.range::<Path, _>(below);
+        let below = below.take_while(|c| c.0.starts_with(dir)).map(|c| *c.1);
+        let below = below.max();
+        let repo = self.repo_of(dir).and_then(|r| self.repos.get(&r).copied());
+        [known, below, repo.filter(|&t| t > 0)]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+}
+
 struct Hit {
     path: PathBuf,
     bytes: u64,
@@ -3861,13 +4209,14 @@ impl Hit {
     }
 }
 
-fn passes(opts: &Opts, h: &Hit) -> bool {
-    if h.bytes < opts.min_size {
+/// `--min-size` and `--older-than`.
+fn passes(opts: &Opts, bytes: u64, mtime: Option<u64>) -> bool {
+    if bytes < opts.min_size {
         return false;
     }
     if let Some(days) = opts.older_than_days {
-        match h.mtime {
-            Some(m) if now_secs().saturating_sub(m) >= days * 86400 => {}
+        match mtime {
+            Some(m) if now_secs().saturating_sub(m) >= days.saturating_mul(86400) => {}
             _ => return false,
         }
     }
@@ -4040,7 +4389,7 @@ fn collect_all(opts: &Arc<Opts>) -> Collected {
                     path,
                     bytes,
                 };
-                if passes(opts, &h) && (opts.include_sensitive || !h.risky) {
+                if passes(opts, h.bytes, h.mtime) && (opts.include_sensitive || !h.risky) {
                     if stream && opts.npkill_format {
                         let _ = writeln!(
                             out,
@@ -4086,7 +4435,7 @@ fn collect_all(opts: &Arc<Opts>) -> Collected {
 
 /// One result in npkill 1.0's JSON shape (cli/services/json-output.service.js).
 fn npkill_result(h: &Hit, deletion: Option<&Result<(), String>>) -> String {
-    let risk = match risk_reason(&h.path) {
+    let risk = match risk_reason(&h.path, Subject::Folder) {
         Some(r) => format!("{{\"isSensitive\":true,\"reason\":{}}}", json_str(r)),
         None => "{\"isSensitive\":false}".to_string(),
     };
@@ -4186,16 +4535,29 @@ fn run_scan(opts: &Arc<Opts>) -> i32 {
 }
 
 /// Why a path must not be deleted (None = fine).
-fn refuse_reason(opts: &Opts, p: &Path) -> Option<String> {
-    match check_deletable(opts, p, opts.force) {
+fn refuse_reason(opts: &Arc<Opts>, p: &Path) -> Option<String> {
+    let request = Request {
+        path: p.to_path_buf(),
+        grounds: grounds(opts.force),
+    };
+    match check_deletable(opts, &request) {
         Err(NotDeletable::NotTarget) => Some(format!(
             "not one of the targets {} (use --force or -t)",
             target_names(opts)
         )),
-        Err(e @ NotDeletable::RulesFail(_)) => Some(format!("{e} (use --force)")),
+        Err(e @ (NotDeletable::RulesFail(_) | NotDeletable::Checkout)) => {
+            Some(format!("{e} (use --force)"))
+        }
         Err(e) => Some(e.to_string()),
-        Ok(()) if !opts.force && is_risky(p) => Some("risky location (use --force)".into()),
-        Ok(()) => None,
+        Ok(_) if !opts.force && is_risky(p) => Some("risky location (use --force)".into()),
+        Ok(_) => None,
+    }
+}
+
+fn grounds(any_dir: bool) -> Grounds {
+    match any_dir {
+        true => Grounds::AnyDir,
+        false => Grounds::Target,
     }
 }
 
@@ -4228,18 +4590,18 @@ fn delete_and_report(
     let mut freed: u64 = 0;
     let would: u64 = candidates.iter().map(|h| h.bytes).sum();
     let t0 = Instant::now();
-    if !opts.dry_run {
+    let dry_run = opts.world != World::Disk;
+    if !dry_run {
         leave_on_signals();
-        let paths: Vec<PathBuf> = candidates.iter().map(|h| h.path.clone()).collect();
+        let request = |h: &Hit| Request {
+            path: h.path.clone(),
+            grounds: grounds(any_dir),
+        };
+        let requests: Vec<Request> = candidates.iter().map(request).collect();
         let mut each: Vec<u64> = vec![0; candidates.len()];
         let progress = is_tty(2);
         let mut drawn = Instant::now();
-        let policy = DeletePolicy {
-            any_dir,
-            stop_in_place: true,
-            ..Default::default()
-        };
-        delete_paths(opts, &paths, policy, &mut |ev| match ev {
+        delete_paths(opts, &requests, true, &mut |ev| match ev {
             Event::Freed(i, b) => {
                 freed += b;
                 each[i] += b;
@@ -4298,7 +4660,7 @@ fn delete_and_report(
     let mut out = io::BufWriter::new(io::stdout().lock());
     if opts.format == Format::Text {
         for h in &candidates {
-            let state = if opts.dry_run {
+            let state = if dry_run {
                 "would delete"
             } else if deleted.iter().any(|d| d.path == h.path) {
                 "deleted"
@@ -4326,7 +4688,7 @@ fn delete_and_report(
             let _ = writeln!(out, "error: {e}");
         }
         let _ = out.flush();
-        if opts.dry_run {
+        if dry_run {
             eprintln!(
                 "dry run: {} folders, {} would be freed",
                 candidates.len(),
@@ -4349,9 +4711,9 @@ fn delete_and_report(
         let list = |v: Vec<String>| v.join(",");
         let _ = writeln!(out,
             "{{\"dry_run\":{},\"background\":{},\"freed_bytes\":{},\"freed\":{},\"pending_bytes\":{},\"would_free_bytes\":{},\"elapsed_ms\":{},\"deleted\":[{}],\"would_delete\":[{}],\"refused\":[{}],\"failed\":[{}]}}",
-            opts.dry_run, background, freed, json_str(&human(freed)), pending, would, t0.elapsed().as_millis(),
+            dry_run, background, freed, json_str(&human(freed)), pending, would, t0.elapsed().as_millis(),
             list(deleted.iter().map(|h| h.json()).collect()),
-            list(if opts.dry_run { candidates.iter().map(|h| h.json()).collect() } else { vec![] }),
+            list(if dry_run { candidates.iter().map(|h| h.json()).collect() } else { vec![] }),
             list(refused.iter().map(|(p, r)| format!("{{\"path\":{},\"reason\":{}}}", json_str(&p.to_string_lossy()), json_str(r))).collect()),
             list(failed.iter().map(|(h, e)| format!("{{\"path\":{},\"error\":{}}}", json_str(&h.path.to_string_lossy()), json_str(e))).collect()));
     }
@@ -4415,7 +4777,7 @@ fn run_delete(opts: &Arc<Opts>) -> i32 {
 }
 
 fn run_delete_all(opts: &Arc<Opts>) -> i32 {
-    if !opts.yes && !opts.dry_run {
+    if !opts.yes && opts.world == World::Disk {
         die("delete-all needs -y (or --dry-run to preview)");
     }
     let hits = collect_all(opts).hits;
@@ -4428,2155 +4790,2822 @@ fn run_delete_all(opts: &Arc<Opts>) -> i32 {
     delete_and_report(opts, safe, refused, false)
 }
 
-// ───────────────────────────── TUI ─────────────────────────────
+// ───────────────────────────── terminal ─────────────────────────────
 
-#[derive(PartialEq)]
-enum Status {
-    Idle,
-    Deleting,
-    Deleted,
-    /// gone, its space is being freed in the background
-    Pending,
-    Failed(String),
-}
+/// Drawing styled lines of the right width, and reading keys. Knows nothing of folders.
+mod term {
+    use super::*;
 
-struct Item {
-    path: PathBuf,
-    bytes: Option<u64>,
-    mtime: Option<u64>,
-    status: Status,
-    risky: bool,
-    selected: bool,
-    sig: u64,
-    /// how much of it is deleted so far
-    freed: u64,
-    /// it is a git worktree
-    tree: Option<Tree>,
-}
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Look {
+        Color,
+        /// NO_COLOR: only bold and dim
+        Mono,
+        /// the row under the cursor: reversed, and nothing that could make it hard to read.
+        /// Only its bar has a color (not with NO_COLOR).
+        Cursor {
+            color: bool,
+        },
+    }
 
-struct Tree {
-    branch: Option<String>,
-    work: worktree::Work,
-}
+    #[derive(Clone, Copy)]
+    pub enum BarColor {
+        Size,
+        /// the size of something that is not chosen
+        Faint,
+        Freed,
+    }
 
-impl Item {
-    /// What deleting it would lose.
-    fn unsaved(&self) -> Option<String> {
-        match &self.tree.as_ref()?.work {
-            worktree::Work::Unsaved(what) => Some(what.clone()),
-            worktree::Work::Checking => Some("not checked yet".into()),
-            worktree::Work::Saved => None,
+    /// A styled line that never gets wider than `max` columns.
+    pub struct Line {
+        pub text: String,
+        pub used: usize,
+        max: usize,
+        look: Look,
+    }
+
+    impl Line {
+        pub fn new(max: usize, look: Look) -> Line {
+            Line {
+                text: String::new(),
+                used: 0,
+                max,
+                look,
+            }
         }
-    }
 
-    /// Would deleting it lose work, as far as we know?
-    fn loses_work(&self) -> bool {
-        let saved = |t: &Tree| t.work == worktree::Work::Saved;
-        self.tree.as_ref().is_some_and(|t| !saved(t))
-    }
-}
-
-enum Prompt {
-    None,
-    Filter(String),
-    Confirm(Vec<usize>),
-    Help,
-}
-
-struct Tui {
-    opts: Arc<Opts>,
-    items: Vec<Item>,
-    order: Vec<usize>, // visible items, sorted
-    cursor: usize,     // index into `order`
-    scroll: usize,
-    sort: Sort,
-    filter: String,
-    prompt: Prompt,
-    scanning: bool,
-    took: Duration,
-    started: Instant,
-    freed: u64,
-    deleting: usize,
-    hidden_sensitive: usize,
-    quitting: bool,
-    tx: Sender<Event>,
-    /// results came from the change journal
-    journal: bool,
-    /// rows in the list when it was last drawn
-    list_h: usize,
-    step: Step,
-    groups: Vec<Group>,
-    /// the types chosen in step 1
-    chosen: HashSet<String>,
-    at_kind: KindRow,
-    amount: Amount,
-    /// what Safe or Unsafe picked: step 3 shows nothing else
-    only: Option<HashSet<usize>>,
-    /// how much all deletes so far should free
-    goal: u64,
-    home: Option<PathBuf>,
-    color: bool,
-}
-
-impl Tui {
-    fn new(opts: Arc<Opts>, tx: Sender<Event>) -> Tui {
-        let home = match opts.demo {
-            true => Some(PathBuf::from(demo::HOME)),
-            false => std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()),
-        };
-        let groups = groups(&opts);
-        let mut chosen: HashSet<String> = groups[0].kinds.iter().cloned().collect();
-        if opts.select_all {
-            chosen.extend(groups.iter().flat_map(|g| g.kinds.iter().cloned()));
-            chosen.extend(opts.worktrees.then(|| WORKTREES.into()));
+        pub fn room(&self) -> usize {
+            self.max - self.used
         }
-        Tui {
-            step: match opts.targets_from {
-                TargetsFrom::Names => Step::Amount, // `-t` has answered step 1
-                _ => Step::Kinds,
-            },
-            groups,
-            chosen,
-            at_kind: KindRow::Group(0),
-            amount: Amount::Safe,
-            only: None,
-            goal: 0,
-            sort: opts.sort,
-            opts,
-            items: Vec::new(),
-            order: Vec::new(),
-            cursor: 0,
-            scroll: 0,
-            filter: String::new(),
-            prompt: Prompt::None,
-            scanning: true,
-            took: Duration::ZERO,
-            started: Instant::now(),
-            freed: 0,
-            deleting: 0,
-            hidden_sensitive: 0,
-            quitting: false,
-            tx,
-            journal: false,
-            list_h: 1,
-            home,
-            color: std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-        }
-    }
 
-    fn item_mut(&mut self, id: usize) -> &mut Item {
-        if self.items.len() <= id {
-            self.items.resize_with(id + 1, || Item {
-                path: PathBuf::new(),
-                bytes: None,
-                mtime: None,
-                status: Status::Idle,
-                risky: false,
-                selected: false,
-                sig: 0,
-                freed: 0,
-                tree: None,
-            });
-        }
-        &mut self.items[id]
-    }
-
-    /// Found, and not hidden as something apps need.
-    fn offered(&self, i: usize) -> bool {
-        let it = &self.items[i];
-        !it.path.as_os_str().is_empty() && (self.opts.include_sensitive || !it.risky)
-    }
-
-    /// In the list of step 3?
-    fn visible(&self, i: usize) -> bool {
-        let path = || self.items[i].path.to_string_lossy().to_lowercase();
-        self.offered(i)
-            && self.chosen.contains(&self.kind(i))
-            && self.only.as_ref().is_none_or(|o| o.contains(&i))
-            && (self.filter.is_empty() || path().contains(&self.filter.to_lowercase()))
-    }
-
-    /// `ids` without what lies inside a worktree that is also in `ids`.
-    fn outermost(&self, ids: &[usize]) -> Vec<usize> {
-        let tree = |&&i: &&usize| self.items[i].tree.is_some();
-        let trees: HashSet<&Path> = ids
-            .iter()
-            .filter(tree)
-            .map(|&i| self.items[i].path.as_path())
-            .collect();
-        let inside = |i: usize| {
-            let mut above = self.items[i].path.ancestors().skip(1);
-            above.any(|a| trees.contains(a))
-        };
-        let free = |&i: &usize| trees.is_empty() || !inside(i);
-        ids.iter().copied().filter(free).collect()
-    }
-
-    fn resort(&mut self) {
-        let keep = self.order.get(self.cursor).copied();
-        self.order = (0..self.items.len()).filter(|&i| self.visible(i)).collect();
-        let items = &self.items;
-        match self.sort {
-            Sort::Size => self.order.sort_by(|&a, &b| {
-                items[b]
-                    .bytes
-                    .unwrap_or(0)
-                    .cmp(&items[a].bytes.unwrap_or(0))
-                    .then(a.cmp(&b))
-            }),
-            Sort::Path => self
-                .order
-                .sort_by(|&a, &b| items[a].path.cmp(&items[b].path)),
-            Sort::Age => self.order.sort_by(|&a, &b| {
-                items[a]
-                    .mtime
-                    .unwrap_or(u64::MAX)
-                    .cmp(&items[b].mtime.unwrap_or(u64::MAX))
-                    .then(a.cmp(&b))
-            }),
-            Sort::None => {}
-        }
-        self.cursor = keep
-            .and_then(|k| self.order.iter().position(|&i| i == k))
-            .unwrap_or(self.cursor.min(self.order.len().saturating_sub(1)));
-    }
-
-    fn selected_ids(&self) -> Vec<usize> {
-        self.order
-            .iter()
-            .copied()
-            .filter(|&i| self.items[i].selected && self.items[i].status == Status::Idle)
-            .collect()
-    }
-
-    fn resort_from_top(&mut self) {
-        self.order.clear();
-        self.cursor = 0;
-        self.resort();
-    }
-
-    /// Space/d: delete the selection, or the current row if nothing is selected.
-    fn request_delete(&mut self) {
-        let sel = self.selected_ids();
-        if sel.is_empty() {
-            let Some(&id) = self.order.get(self.cursor) else {
-                return;
+        pub fn under_cursor(&mut self) {
+            self.look = Look::Cursor {
+                color: self.look == Look::Color,
             };
-            if self.items[id].status != Status::Idle {
-                return;
-            }
-            self.delete_or_ask(vec![id]);
-        } else {
-            self.delete_or_ask(sel);
         }
-    }
 
-    /// One folder goes right away, like in npkill. Several, or unsaved work, only after a yes.
-    fn delete_or_ask(&mut self, ids: Vec<usize>) {
-        match ids[..] {
-            [one] if !self.items[one].loses_work() => self.start_delete(ids),
-            _ => self.ask(ids),
-        }
-    }
-
-    /// Choose or unchoose the row under the cursor.
-    fn toggle_row(&mut self) {
-        if let Some(&id) = self.order.get(self.cursor) {
-            let it = &mut self.items[id];
-            it.selected = !it.selected && it.status == Status::Idle;
-        }
-    }
-
-    fn start_delete(&mut self, ids: Vec<usize>) {
-        let mut batch: Vec<(usize, PathBuf)> = Vec::new();
-        let mut worktrees: HashMap<PathBuf, bool> = HashMap::new();
-        for id in self.outermost(&ids) {
-            let it = &mut self.items[id];
-            if it.status != Status::Idle {
-                continue;
-            }
-            it.status = Status::Deleting;
-            it.selected = false;
-            self.deleting += 1;
-            self.goal += it.bytes.unwrap_or(0);
-            if it.tree.is_some() {
-                // The question named the unsaved work of these. The others must be saved still.
-                worktrees.insert(it.path.clone(), it.loses_work());
-            }
-            batch.push((id, it.path.clone()));
-        }
-        if batch.is_empty() {
-            return;
-        }
-        let tx = self.tx.clone();
-        let opts = self.opts.clone();
-        if opts.demo {
-            let bytes = |id: usize| self.items[id].bytes.unwrap_or(0);
-            let batch = batch.into_iter().map(|(id, p)| (id, p, bytes(id)));
-            return demo::delete(batch.collect(), tx);
-        }
-        // One parallel deletion for the whole batch, so selecting everything is as fast as `delete-all`.
-        thread::spawn(move || {
-            if opts.dry_run {
-                thread::sleep(Duration::from_millis(300));
-                for (id, _) in batch {
-                    let _ = tx.send(Event::Deleted(id, Ok(())));
-                }
-                return;
-            }
-            let paths: Vec<PathBuf> = batch.iter().map(|b| b.1.clone()).collect();
-            let policy = DeletePolicy {
-                any_dir: false,
-                stop_in_place: false,
-                worktrees,
+        /// The filled part of a bar.
+        pub fn put_bar(&mut self, color: BarColor, text: &str) -> &mut Line {
+            // A reversed cell shows its background color as the text color. A plain color would
+            // be lost there: the bar would look like a hole in the row.
+            let (sgr, reversed) = match color {
+                BarColor::Size => ("35", "45"),
+                BarColor::Faint => ("2", "100"),
+                BarColor::Freed => ("32", "42"),
             };
-            delete_paths(&opts, &paths, policy, &mut |ev| {
-                let _ = tx.send(match ev {
-                    Event::Freed(i, b) => Event::Freed(batch[i].0, b),
-                    Event::Deleted(i, r) => Event::Deleted(batch[i].0, r),
-                    Event::Pending(i) => Event::Pending(batch[i].0),
-                    _ => return,
-                });
-            });
-        });
-    }
-
-    fn ask(&mut self, ids: Vec<usize>) {
-        let mut ids = self.outermost(&ids);
-        // What would lose work goes first, so it cannot hide below the end of the list.
-        ids.sort_by_key(|&i| !self.items[i].loses_work());
-        self.prompt = Prompt::Confirm(ids);
-    }
-
-    /// A folder is out of its project. What it means for the others: a worktree takes the
-    /// folders inside it along, and is smaller without one of them.
-    fn gone(&mut self, id: usize, status: Status) {
-        let path = std::mem::take(&mut self.items[id].path);
-        let bytes = self.items[id].bytes.unwrap_or(0);
-        let whole = self.items[id].tree.is_some();
-        for it in self.items.iter_mut().filter(|i| i.status == Status::Idle) {
-            if whole && it.path.starts_with(&path) {
-                it.selected = false;
-                it.status = Status::Deleted;
-            } else if it.tree.is_some() && path.starts_with(&it.path) {
-                it.bytes = it.bytes.map(|b| b.saturating_sub(bytes));
+            match self.look {
+                Look::Cursor { .. } => self.put(reversed, text),
+                _ => self.put(sgr, text),
             }
         }
-        self.items[id].path = path;
-        self.items[id].status = status;
-    }
 
-    fn toggle_all(&mut self) {
-        let idle: Vec<usize> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|&i| self.items[i].status == Status::Idle)
-            .collect();
-        let all = idle.iter().all(|&i| self.items[i].selected);
-        for i in idle {
-            self.items[i].selected = !all;
-        }
-    }
-
-    fn handle_keys(&mut self, bytes: &[u8]) {
-        for key in parse_keys(bytes) {
-            match self.prompt {
-                Prompt::None => match self.step {
-                    Step::Kinds => self.kinds_key(key),
-                    Step::Amount => self.amount_key(key),
-                    Step::List => self.list_key(key),
-                },
-                Prompt::Filter(_) => self.filter_key(key),
-                Prompt::Confirm(_) => {
-                    let prompt = std::mem::replace(&mut self.prompt, Prompt::None);
-                    if let (Prompt::Confirm(ids), Key::Char('y' | 'Y')) = (prompt, key) {
-                        self.start_delete(ids);
+        /// Add text in a style (SGR codes such as "1;36"), cut off where the line ends.
+        pub fn put(&mut self, sgr: &str, text: &str) -> &mut Line {
+            let text = trunc_right(&printable(text), self.room());
+            if text.is_empty() {
+                return self;
+            }
+            self.used += width(&text);
+            let mut codes: Vec<&str> = sgr
+                .split(';')
+                .filter(|c| match self.look {
+                    Look::Color => !c.is_empty(),
+                    Look::Mono => matches!(*c, "1" | "2"),
+                    Look::Cursor { color } => {
+                        *c == "1" || (color && matches!(*c, "42" | "45" | "100"))
                     }
-                }
-                Prompt::Help => self.prompt = Prompt::None,
-            }
-        }
-    }
-
-    /// Typing a filter: the list follows every letter, and the arrows still move in it.
-    fn filter_key(&mut self, key: Key) {
-        let Prompt::Filter(text) = &mut self.prompt else {
-            return;
-        };
-        match key {
-            Key::Char('\r' | '\n') => {
-                self.prompt = Prompt::None;
-                return;
-            }
-            Key::Esc | Key::Char('\x03') => {
-                self.prompt = Prompt::None;
-                self.filter.clear();
-            }
-            Key::Char('\x7f' | '\x08') => {
-                text.pop();
-                self.filter = text.clone();
-            }
-            Key::Char(c) if !c.is_control() => {
-                text.push(c);
-                self.filter = text.clone();
-            }
-            Key::Char(_) => return,
-            _ => return self.move_cursor(key),
-        }
-        self.resort();
-    }
-
-    fn move_cursor(&mut self, key: Key) {
-        let last = self.order.len().saturating_sub(1);
-        self.cursor = match key {
-            Key::Up => self.cursor.saturating_sub(1),
-            Key::Down => (self.cursor + 1).min(last),
-            Key::PageUp => self.cursor.saturating_sub(self.list_h),
-            Key::PageDown => (self.cursor + self.list_h).min(last),
-            Key::Home => 0,
-            Key::End => last,
-            _ => self.cursor,
-        };
-    }
-
-    fn list_key(&mut self, key: Key) {
-        match key {
-            Key::Up | Key::Char('k') => self.move_cursor(Key::Up),
-            Key::Down | Key::Char('j') => self.move_cursor(Key::Down),
-            Key::PageUp | Key::Char('u' | '\x15') => self.move_cursor(Key::PageUp),
-            Key::PageDown | Key::Char('\x04') => self.move_cursor(Key::PageDown),
-            Key::Home | Key::Char('g') => self.move_cursor(Key::Home),
-            Key::End | Key::Char('G') => self.move_cursor(Key::End),
-            // Safe and Unsafe: a checklist. Space only chooses, and Enter asks.
-            Key::Char(' ' | 't' | 'v') if self.only.is_some() => self.toggle_row(),
-            Key::Delete | Key::Char('d' | '\r' | '\n') if self.only.is_some() => {
-                let ids = self.selected_ids();
-                if !ids.is_empty() {
-                    self.ask(ids);
-                }
-            }
-            Key::Delete | Key::Char(' ' | 'd') => self.request_delete(),
-            Key::Char('t' | 'v') => {
-                self.toggle_row();
-                self.move_cursor(Key::Down);
-            }
-            Key::Char('a') => self.toggle_all(),
-            Key::Char('s') => {
-                self.sort = match self.sort {
-                    Sort::Size => Sort::Path,
-                    Sort::Path => Sort::Age,
-                    Sort::Age => Sort::None,
-                    Sort::None => Sort::Size,
-                };
-                self.resort_from_top(); // a new order is read from its start
-            }
-            Key::Char('/') => {
-                self.filter.clear();
-                self.prompt = Prompt::Filter(String::new());
-                self.resort();
-            }
-            Key::Char('?') => self.prompt = Prompt::Help,
-            Key::Char('o') => self.open_project(),
-            Key::Esc if !self.filter.is_empty() => {
-                self.filter.clear();
-                self.resort();
-            }
-            Key::Esc | Key::Left => self.back_to_amount(),
-            Key::Char('q' | '\x03') => self.quitting = true,
-            Key::Right | Key::Char(_) => {}
-        }
-    }
-
-    fn open_project(&self) {
-        if self.opts.demo {
-            return;
-        }
-        let project = self
-            .order
-            .get(self.cursor)
-            .and_then(|&id| self.items[id].path.parent());
-        if let Some(project) = project {
-            let opener = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            let _ = Command::new(opener)
-                .arg(project)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-    }
-
-    /// How many folders, and how big together. What lies in a worktree counts once.
-    fn sum(&self, ids: &[usize]) -> (usize, u64) {
-        self.outermost(ids).iter().fold((0, 0), |(n, b), &i| {
-            (n + 1, b + self.items[i].bytes.unwrap_or(0))
-        })
-    }
-
-    fn line(&self, max: usize) -> Line {
-        Line::new(max, if self.color { Look::Color } else { Look::Mono })
-    }
-
-    /// One line with something at both ends. The right side goes first when room is short.
-    fn sides(
-        &self,
-        cols: usize,
-        left: impl FnOnce(&mut Line),
-        right: impl FnOnce(&mut Line),
-    ) -> String {
-        let mut r = self.line(cols.saturating_sub(12));
-        right(&mut r);
-        let mut l = self.line(cols.saturating_sub(r.used + 2));
-        left(&mut l);
-        let gap = cols.saturating_sub(l.used + r.used + 1);
-        format!("{}{}{}", l.text, " ".repeat(gap), r.text)
-    }
-
-    fn spinner(&self) -> &'static str {
-        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            [(self.started.elapsed().as_millis() / 80) as usize % 10]
-    }
-
-    /// The full path, with the home folder as `~`.
-    fn full_path(&self, p: &Path) -> String {
-        match self.home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
-            Some(rel) if rel.as_os_str().is_empty() => "~".into(),
-            Some(rel) => format!("~/{}", rel.display()),
-            None => p.display().to_string(),
-        }
-    }
-
-    // ── step 1: which types ──
-
-    /// The type of an item, as step 1 lists it.
-    fn kind(&self, i: usize) -> String {
-        match self.items[i].tree {
-            Some(_) => WORKTREES.into(),
-            None => name_of(&self.items[i].path),
-        }
-    }
-
-    /// Everything found that is still there and may be offered, by type.
-    fn by_kind(&self) -> HashMap<String, Vec<usize>> {
-        let mut kinds: HashMap<String, Vec<usize>> = HashMap::new();
-        for i in (0..self.items.len()).filter(|&i| self.offered(i)) {
-            if self.items[i].status == Status::Idle {
-                kinds.entry(self.kind(i)).or_default().push(i);
-            }
-        }
-        kinds
-    }
-
-    /// The rows of step 1: groups with their types below them, biggest first.
-    fn kind_rows(&self, kinds: &HashMap<String, Vec<usize>>) -> Vec<KindRow> {
-        let mut rows = Vec::new();
-        for (g, group) in self.groups.iter().enumerate() {
-            let mut found: Vec<(&String, u64)> = group
-                .kinds
-                .iter()
-                .filter_map(|k| Some((k, self.sum(kinds.get(k)?).1)))
-                .collect();
-            if g == 0 || !found.is_empty() {
-                rows.push(KindRow::Group(g));
-            }
-            if group.open {
-                found.sort_by_key(|f| std::cmp::Reverse(f.1));
-                rows.extend(found.iter().map(|f| KindRow::Kind(f.0.clone())));
-            }
-            if g == 0 && self.opts.worktrees {
-                rows.push(KindRow::Kind(WORKTREES.into()));
-            }
-        }
-        rows
-    }
-
-    fn kind_cursor(&self, rows: &[KindRow]) -> usize {
-        rows.iter().position(|r| *r == self.at_kind).unwrap_or(0)
-    }
-
-    /// The types a row of step 1 stands for.
-    fn kinds_of<'a>(&'a self, row: &'a KindRow) -> &'a [String] {
-        match row {
-            KindRow::Group(g) => &self.groups[*g].kinds,
-            KindRow::Kind(k) => std::slice::from_ref(k),
-        }
-    }
-
-    /// Choose all of `kinds`, or none when all are chosen already.
-    fn toggle_kinds(&mut self, kinds: Vec<String>) {
-        if kinds.iter().all(|k| self.chosen.contains(k)) {
-            kinds.iter().for_each(|k| {
-                self.chosen.remove(k);
-            });
-        } else {
-            self.chosen.extend(kinds);
-        }
-    }
-
-    fn kinds_key(&mut self, key: Key) {
-        let rows = self.kind_rows(&self.by_kind());
-        let at = self.kind_cursor(&rows);
-        match key {
-            Key::Up | Key::Char('k') => self.at_kind = rows[at.saturating_sub(1)].clone(),
-            Key::Down | Key::Char('j') => self.at_kind = rows[(at + 1).min(rows.len() - 1)].clone(),
-            Key::Char(' ' | 't' | 'v') => {
-                let kinds = self.kinds_of(&rows[at]).to_vec();
-                self.toggle_kinds(kinds);
-            }
-            Key::Char('a') => {
-                let kinds: Vec<String> = rows
-                    .iter()
-                    .flat_map(|r| self.kinds_of(r).to_vec())
-                    .collect();
-                self.toggle_kinds(kinds);
-            }
-            Key::Left | Key::Right => {
-                if let KindRow::Group(g) = rows[at] {
-                    self.groups[g].open = key == Key::Right;
-                }
-            }
-            Key::Char('\r' | '\n') if !self.chosen.is_empty() => self.step = Step::Amount,
-            Key::Esc | Key::Char('q' | '\x03') => self.quitting = true,
-            _ => {}
-        }
-    }
-
-    /// Everything of the chosen types.
-    fn chosen_ids(&self) -> Vec<usize> {
-        (0..self.items.len())
-            .filter(|&i| {
-                self.offered(i)
-                    && self.items[i].status == Status::Idle
-                    && self.chosen.contains(&self.kind(i))
-            })
-            .collect()
-    }
-
-    fn kinds_body(&self, h: usize, cols: usize) -> Vec<String> {
-        let kinds = self.by_kind();
-        let rows = self.kind_rows(&kinds);
-        let at = self.kind_cursor(&rows);
-        let name_w = rows
-            .iter()
-            .map(|r| match r {
-                KindRow::Group(g) => width(self.groups[*g].name),
-                KindRow::Kind(k) => width(k) + 3,
-            })
-            .max()
-            .unwrap_or(0)
-            .min(cols / 2);
-        let biggest = rows
-            .iter()
-            .filter(|r| matches!(r, KindRow::Kind(_)))
-            .map(|r| {
-                self.sum(kinds.get(&self.kinds_of(r)[0]).map_or(&[], |v| v))
-                    .1
-            })
-            .max()
-            .unwrap_or(0);
-        let lines = rows.iter().enumerate().map(|(i, row)| {
-            let names = self.kinds_of(row);
-            let ids: Vec<usize> = names
-                .iter()
-                .filter_map(|k| kinds.get(k))
-                .flatten()
-                .copied()
-                .collect();
-            let (n, bytes) = self.sum(&ids);
-            let on = names.iter().filter(|k| self.chosen.contains(*k)).count();
-            let mut l = self.line(cols);
-            if i == at {
-                l.under_cursor();
-            }
-            l.put("1;36", if i == at { "▸ " } else { "  " });
-            let (sgr, name) = match row {
-                KindRow::Group(g) => {
-                    l.put("2", if self.groups[*g].open { "▼ " } else { "▶ " });
-                    ("1", self.groups[*g].name)
-                }
-                KindRow::Kind(k) if k == WORKTREES => {
-                    l.put("", "  ");
-                    ("1", k.as_str())
-                }
-                KindRow::Kind(k) => {
-                    let last = !matches!(rows.get(i + 1), Some(KindRow::Kind(k)) if k != WORKTREES);
-                    l.put("2", if last { "  └─ " } else { "  ├─ " });
-                    ("", k.as_str())
-                }
-            };
-            let (mark_sgr, mark) = match on {
-                0 => ("2", "○"),
-                _ if on == names.len() => ("1;36", "●"),
-                _ => ("36", "◐"),
-            };
-            l.put(mark_sgr, mark).put("", " ");
-            let left = (name_w + 6).saturating_sub(l.used);
-            let name = trunc_right(name, left);
-            l.put(if on > 0 { sgr } else { "2" }, &name);
-            l.put("", &" ".repeat((name_w + 6).saturating_sub(l.used)));
-            if n == 0 {
-                let none = if self.scanning { "…" } else { "none found" };
-                l.put("2", &format!("  {none:>10}"));
-            } else {
-                let size = match self.opts.no_size {
-                    true => "-".into(),
-                    false => human(bytes),
-                };
-                let sgr = if on > 0 { "1" } else { "2" };
-                l.put(sgr, &format!("  {size:>10}"));
-                l.put("2", &format!("  {:<12}", folders(n)));
-                if matches!(row, KindRow::Kind(_)) && cols >= 72 && !self.opts.no_size {
-                    let (full, _) = bar(bytes, biggest, 16);
-                    let color = if on > 0 {
-                        BarColor::Size
-                    } else {
-                        BarColor::Faint
-                    };
-                    l.put_bar(color, &full);
-                }
-            }
-            if i == at {
-                l.put("", &" ".repeat(l.room()));
-            }
-            l.text
-        });
-        window(lines.collect(), at, h)
-    }
-
-    // ── step 2: how much of it ──
-
-    /// What Safe or Unsafe would delete.
-    fn preset(&self, how: Amount) -> Vec<usize> {
-        let old = |m: Option<u64>| m.is_some_and(|m| now_secs().saturating_sub(m) >= RECENT_SECS);
-        let ids = self.chosen_ids().into_iter().filter(|&i| {
-            let it = &self.items[i];
-            how == Amount::Unsafe || (!it.risky && old(it.mtime) && !it.loses_work())
-        });
-        self.outermost(&ids.collect::<Vec<_>>())
-    }
-
-    fn amount_key(&mut self, key: Key) {
-        let at = AMOUNTS.iter().position(|a| *a == self.amount).unwrap_or(0);
-        match key {
-            Key::Up | Key::Char('k') => self.amount = AMOUNTS[at.saturating_sub(1)],
-            Key::Down | Key::Char('j') => self.amount = AMOUNTS[(at + 1).min(2)],
-            Key::Char('\r' | '\n') => self.go(self.amount),
-            Key::Char('s') => self.go(Amount::Safe),
-            Key::Char('u') => self.go(Amount::Unsafe),
-            Key::Char('m') => self.go(Amount::Manual),
-            Key::Esc | Key::Left => self.step = Step::Kinds,
-            Key::Char('q' | '\x03') => self.quitting = true,
-            _ => {}
-        }
-    }
-
-    /// On to step 3: every folder of the chosen types, or a checklist of what a preset picks.
-    fn go(&mut self, how: Amount) {
-        self.amount = how;
-        if how != Amount::Manual {
-            let ids: HashSet<usize> = self.preset(how).into_iter().collect();
-            if self.scanning || ids.is_empty() {
-                return; // the screen says so
-            }
-            for (i, it) in self.items.iter_mut().enumerate() {
-                it.selected = ids.contains(&i);
-            }
-            self.only = Some(ids);
-        }
-        self.step = Step::List;
-        self.filter.clear();
-        self.resort_from_top();
-    }
-
-    fn back_to_amount(&mut self) {
-        if self.only.take().is_some() {
-            // What a preset picked is not a choice for the list of Manual.
-            let all = self.opts.select_all;
-            for it in &mut self.items {
-                it.selected = all && !it.risky && it.status == Status::Idle;
-            }
-        }
-        self.step = Step::Amount;
-    }
-
-    fn amount_body(&self, h: usize, cols: usize) -> Vec<String> {
-        let chosen = self.chosen_ids();
-        let unsaved = chosen.iter().filter(|&&i| self.items[i].loses_work());
-        let unsaved = unsaved.count();
-        let trees = self.chosen.contains(WORKTREES);
-        let mut lines = Vec::new();
-        let mut at = 0;
-        for how in AMOUNTS {
-            let cursor = how == self.amount;
-            if cursor {
-                at = lines.len();
-            }
-            let mut l = self.line(cols);
-            if cursor {
-                l.under_cursor();
-            }
-            let name = match how {
-                Amount::Safe => "Safe",
-                Amount::Unsafe => "Unsafe",
-                Amount::Manual => "Manual",
-            };
-            l.put("1;36", if cursor { "▸ " } else { "  " });
-            l.put("1", &format!("{name:<8}"));
-            if how != Amount::Manual {
-                let (n, bytes) = self.sum(&self.preset(how));
-                if !self.opts.no_size {
-                    l.put("1", &format!("{:>10}", human(bytes)));
-                }
-                l.put("", &format!("  {}", folders(n)));
-            }
-            if cursor {
-                l.put("", &" ".repeat(l.room()));
-            }
-            lines.push(l.text);
-            if h < 8 {
-                continue; // no room to explain
-            }
-            let mut l = self.line(cols);
-            l.put("", "          ");
-            match how {
-                Amount::Safe if trees => {
-                    l.put(
-                        "2",
-                        "Keeps projects changed in the last 7 days and worktrees with unsaved work",
-                    );
-                }
-                Amount::Safe => {
-                    l.put("2", "Keeps projects changed in the last 7 days");
-                }
-                Amount::Unsafe => {
-                    if unsaved > 0 {
-                        let what = match unsaved {
-                            1 => "1 worktree".into(),
-                            n => format!("{n} worktrees"),
-                        };
-                        l.put("31", &format!("Unsaved work in {what} is lost. "));
-                    }
-                    l.put("2", "Everything of the types you chose");
-                }
-                Amount::Manual => {
-                    l.put("2", "One list of everything: space deletes right away");
-                }
-            }
-            lines.push(l.text);
-            if h >= 11 {
-                lines.push(String::new());
-            }
-        }
-        window(lines, at, h)
-    }
-
-    /// Where the user is: done steps, this one, and what is left.
-    fn stepper(&self, cols: usize) -> String {
-        let mut l = self.line(cols);
-        let now = match self.step {
-            Step::Kinds => 0,
-            Step::Amount => 1,
-            Step::List => 2,
-        };
-        l.put("", " ");
-        for (i, name) in ["Types", "How much", "Delete"].iter().enumerate() {
-            if i > 0 {
-                l.put("2", " ── ");
-            }
-            let (sgr, mark) = match i.cmp(&now) {
-                std::cmp::Ordering::Less => ("32", "✓"),
-                std::cmp::Ordering::Equal => ("1;36", "●"),
-                std::cmp::Ordering::Greater => ("2", "○"),
-            };
-            l.put(sgr, &format!("{mark} {name}"));
-        }
-        l.text
-    }
-
-    /// The two lines below steps 1 and 2.
-    fn step_details(&self, cols: usize) -> [String; 2] {
-        let (mut a, mut b) = (self.line(cols), self.line(cols));
-        let (n, bytes) = self.sum(&self.chosen_ids());
-        if self.chosen.is_empty() {
-            a.put("33", " Nothing chosen yet");
-        } else if self.opts.no_size {
-            a.put("1", &format!(" {} chosen", folders(n)));
-        } else {
-            a.put("1", &format!(" {}", human(bytes)))
-                .put("", &format!(" in {} chosen", folders(n)));
-        }
-        if self.step == Step::Amount {
-            if self.scanning {
-                b.put(
-                    "33",
-                    " Still searching. Safe and Unsafe can be chosen when it is done",
-                );
-            } else if self.amount != Amount::Manual && self.preset(self.amount).is_empty() {
-                b.put("33", " There is nothing to delete this way");
-            }
-            return [a.text, b.text];
-        }
-        let rows = self.kind_rows(&self.by_kind());
-        b.put(
-            "2",
-            &match &rows[self.kind_cursor(&rows)] {
-                KindRow::Group(g) => format!(" {}", self.groups[*g].about),
-                KindRow::Kind(k) if k == WORKTREES => {
-                    " Whole git worktrees, not only their build folders. Branches are kept".into()
-                }
-                KindRow::Kind(k) => format!(" {}", about_kind(k)),
-            },
-        );
-        [a.text, b.text]
-    }
-
-    fn title(&self, cols: usize) -> String {
-        self.sides(
-            cols,
-            |l| {
-                l.put("1;35", " purgeon");
-                let room = l.room().saturating_sub(2);
-                l.put(
-                    "",
-                    &format!("  {}", trunc_left(&self.full_path(&self.opts.root), room)),
-                );
-            },
-            |r| {
-                if self.opts.demo {
-                    r.put("1;33", "DEMO, nothing is real").put("", "   ");
-                } else if self.opts.dry_run {
-                    r.put("1;33", "DRY RUN, nothing is deleted").put("", "   ");
-                }
-                if self.scanning {
-                    let t = short_time(self.started.elapsed());
-                    r.put("33", &format!("{} searching… {t}", self.spinner()));
-                } else {
-                    let how = if self.journal { "rescanned" } else { "scanned" };
-                    r.put("32", &format!("✓ {how} in {}", short_time(self.took)));
-                }
-            },
-        )
-    }
-
-    /// The headline: how much there is to win.
-    fn totals(&self, cols: usize) -> String {
-        let idle = |&i: &usize| self.items[i].status == Status::Idle;
-        let left: Vec<usize> = self.order.iter().copied().filter(idle).collect();
-        let (n, bytes) = self.sum(&left);
-        let mut l = self.line(cols);
-        if n == 0 && !self.order.is_empty() {
-            l.put("1", " Nothing left to delete here");
-        } else if self.only.is_some() {
-            let (chosen, bytes) = self.sum(&self.selected_ids());
-            let count = format!("{chosen} of {} will be deleted", folders(n));
-            if chosen == 0 {
-                l.put("1", " Nothing chosen")
-                    .put("", &format!(", {} left", folders(n)));
-            } else if self.opts.no_size {
-                l.put("1", &format!(" {count}"));
-            } else {
-                l.put("1", &format!(" {}", human(bytes)))
-                    .put("", &format!(" in {count}"));
-            }
-        } else if self.opts.no_size {
-            l.put("1", &format!(" {}", folders(n)))
-                .put("", " can be deleted");
-        } else {
-            l.put("1", &format!(" {}", human(bytes)))
-                .put("", &format!(" can be freed in {}", folders(n)));
-        }
-        if self.hidden_sensitive > 0 && !self.opts.include_sensitive {
-            l.put(
-                "2",
-                &format!(" · {} sensitive hidden", self.hidden_sensitive),
-            );
-        }
-        l.text
-    }
-
-    /// What is going on right now: freed space, the selection, the filter. None = nothing.
-    fn activity(&self, cols: usize) -> Option<String> {
-        let mut parts: Vec<Vec<(&str, String)>> = Vec::new();
-        if self.deleting > 0 {
-            let of = self.goal.max(self.freed);
-            let (full, rest) = bar(self.freed, of, 20.min(cols / 4));
-            parts.push(vec![
-                ("33", format!("{} freeing ", self.spinner())),
-                ("32", full),
-                ("2", "░".repeat(rest)),
-                ("", format!(" {} of {}", human(self.freed), human(of))),
-            ]);
-        } else if self.freed > 0 {
-            parts.push(vec![("1;32", format!("✓ {} freed", human(self.freed)))]);
-        }
-        let failed: Vec<&String> = self
-            .items
-            .iter()
-            .filter_map(|i| match &i.status {
-                Status::Failed(e) => Some(e),
-                _ => None,
-            })
-            .collect();
-        match failed[..] {
-            [] => {}
-            [e] => parts.push(vec![
-                ("1;31", "✗ 1 failed".into()),
-                ("31", format!(": {e}")),
-            ]),
-            _ => parts.push(vec![("1;31", format!("✗ {} failed", failed.len()))]),
-        }
-        let (n, bytes) = self.sum(&self.selected_ids());
-        if n > 0 && self.only.is_none() {
-            let size = match self.opts.no_size {
-                true => String::new(),
-                false => format!(", {}", human(bytes)),
-            };
-            parts.push(vec![("1;36", format!("● {n} selected{size}"))]);
-        }
-        if !self.filter.is_empty() {
-            parts.push(vec![
-                ("", "filter ".into()),
-                ("1;36", self.filter.clone()),
-                ("", format!(" ({})", folders(self.order.len()))),
-            ]);
-        }
-        if parts.is_empty() {
-            return None;
-        }
-        let mut l = self.line(cols);
-        for (i, part) in parts.iter().enumerate() {
-            l.put("", if i == 0 { " " } else { "   " });
-            for (sgr, text) in part {
-                l.put(sgr, text);
-            }
-        }
-        Some(l.text)
-    }
-
-    fn columns(&self, cols: usize) -> Columns {
-        let name_w = |&i: &usize| match self.items[i].tree {
-            Some(_) => width("worktree"),
-            None => width(&name_of(&self.items[i].path)),
-        };
-        Columns {
-            bar: match cols {
-                _ if self.opts.no_size => 0,
-                0..=71 => 0,
-                72..=99 => 6,
-                100..=129 => 10,
-                _ => 16,
-            },
-            age: cols >= 44,
-            folder: match cols {
-                0..=59 => 0,
-                _ => self
-                    .order
-                    .iter()
-                    .map(name_w)
-                    .max()
-                    .unwrap_or(0)
-                    .clamp(6, 18),
-            },
-            biggest: self
-                .order
-                .iter()
-                .filter_map(|&i| self.items[i].bytes)
-                .max()
-                .unwrap_or(0),
-        }
-    }
-
-    fn heading(&self, c: &Columns, cols: usize) -> String {
-        let on = |s: Sort| if self.sort == s { "1" } else { "2" };
-        let mark = |s: Sort, up: &'static str| if self.sort == s { up } else { "" };
-        let mut l = self.line(cols);
-        l.put(
-            on(Sort::Size),
-            &format!("    {:>9}", format!("{}SIZE", mark(Sort::Size, "▼ "))),
-        );
-        if c.bar > 0 {
-            l.put("", &" ".repeat(c.bar + 2));
-        }
-        if c.age {
-            let age = format!("AGE{}", mark(Sort::Age, " ▼"));
-            l.put(on(Sort::Age), &format!("  {age:<9}"));
-        }
-        if c.folder > 0 {
-            l.put("2", &format!("  {:<w$}", "FOLDER", w = c.folder));
-        }
-        l.put(
-            on(Sort::Path),
-            &format!("  PROJECT{}", mark(Sort::Path, " ▲")),
-        );
-        l.text
-    }
-
-    fn row(&self, id: usize, cursor: bool, c: &Columns, cols: usize) -> String {
-        let it = &self.items[id];
-        let mut l = self.line(cols);
-        if cursor {
-            l.under_cursor();
-        }
-        let gone = matches!(it.status, Status::Deleted | Status::Pending);
-        let (mark_sgr, mark) = match &it.status {
-            Status::Idle if matches!(self.prompt, Prompt::Confirm(_)) => ("1;31", "●"),
-            Status::Idle if it.selected => ("1;36", "●"),
-            Status::Idle => ("2", "○"),
-            Status::Deleting => ("33", self.spinner()),
-            Status::Deleted | Status::Pending => ("32", "✓"),
-            Status::Failed(_) => ("1;31", "✗"),
-        };
-        l.put("", if cursor { "▸ " } else { "  " })
-            .put(mark_sgr, mark);
-
-        let size = match it.bytes {
-            _ if self.opts.no_size => "-".into(),
-            Some(b) => human(b),
-            None => "…".into(),
-        };
-        let size_sgr = match it.bytes {
-            _ if gone => "2",
-            Some(b) if b >= 1 << 30 => "1",
-            Some(b) if b >= 10 << 20 => "",
-            _ => "2",
-        };
-        l.put(size_sgr, &format!(" {size:>9}"));
-
-        if c.bar > 0 {
-            l.put("", "  ");
-            let bytes = it.bytes.unwrap_or(0);
-            if it.status == Status::Deleting {
-                let (full, rest) = bar(it.freed, bytes, c.bar);
-                l.put_bar(BarColor::Freed, &full)
-                    .put("2", &"░".repeat(rest));
-            } else {
-                let show = if gone { 0 } else { bytes };
-                let (full, rest) = bar(show, c.biggest, c.bar);
-                l.put_bar(BarColor::Size, &full).put("", &" ".repeat(rest));
-            }
-        }
-        if c.age {
-            let (sgr, text) = match &it.status {
-                Status::Idle => ("", it.mtime.map(age_text).unwrap_or_default()),
-                Status::Deleting => ("33", "deleting".into()),
-                Status::Pending => ("32", "removed".into()),
-                Status::Deleted => ("32", "deleted".into()),
-                Status::Failed(_) => ("1;31", "failed".into()),
-            };
-            l.put(sgr, &format!("  {text:<9}"));
-        }
-        let name = match it.tree {
-            Some(_) => "worktree".into(),
-            None => name_of(&it.path),
-        };
-        if c.folder > 0 {
-            let short = trunc_right(&name, c.folder);
-            let pad = " ".repeat(c.folder - width(&short));
-            l.put(if gone { "2" } else { "" }, &format!("  {short}{pad}"));
-        }
-        l.put("", "  ");
-        if it.risky || (it.loses_work() && !gone) {
-            l.put("1;33", "⚠ ");
-        }
-        // The project's own name carries the row; the folders above it step back.
-        let whole = c.folder == 0 || it.tree.is_some();
-        let project = match it.path.parent() {
-            Some(p) if !whole => display_path(&self.opts.root, p),
-            _ => display_path(&self.opts.root, &it.path),
-        };
-        let project = trunc_left(&project, l.room());
-        let own = match whole && it.tree.is_none() {
-            true => project.trim_end_matches(&name).trim_end_matches('/'),
-            false => &project,
-        };
-        let split = own.rfind('/').map_or(0, |i| i + 1);
-        let (above, own_name) = project.split_at(split);
-        l.put("2", above).put(
-            match (gone, it.selected) {
-                (true, _) => "2",
-                (_, true) => "1;36",
-                _ => "1",
-            },
-            own_name,
-        );
-        l.put("", &" ".repeat(l.room()));
-        l.text
-    }
-
-    /// The middle of the screen: the folders, or what a prompt puts in their place.
-    fn list(&mut self, h: usize, cols: usize) -> Vec<String> {
-        let c = self.columns(cols);
-        let text = |sgr: &str, s: &str| {
-            let mut l = self.line(cols);
-            l.put(sgr, s);
-            l.text
-        };
-        if let Prompt::Help = self.prompt {
-            let first = match self.only {
-                Some(_) => CHECKLIST_KEYS,
-                None => MANUAL_KEYS,
-            };
-            return first
-                .iter()
-                .chain(KEYS)
-                .map(|(key, what)| {
-                    let mut l = self.line(cols);
-                    l.put("1;36", &format!("   {key:<15}")).put("", what);
-                    l.text
                 })
                 .collect();
-        }
-        if let Prompt::Confirm(ids) = &self.prompt {
-            // Exactly what is about to go, also when it is scrolled out of the list.
-            let n = if ids.len() > h { h - 1 } else { ids.len() };
-            let mut out: Vec<String> = ids[..n]
-                .iter()
-                .map(|&i| self.row(i, false, &c, cols))
-                .collect();
-            if n < ids.len() {
-                let (more, bytes) = self.sum(&ids[n..]);
-                out.push(text(
-                    "2",
-                    &format!("    … and {more} more, {}", human(bytes)),
-                ));
+            if matches!(self.look, Look::Cursor { .. }) {
+                codes.push("7");
             }
-            return out;
-        }
-        if self.order.is_empty() {
-            let names = trunc_right(
-                &target_names(&self.opts).replace(',', ", "),
-                cols.saturating_sub(17),
-            );
-            return if self.scanning {
-                vec![text("2", &format!("   Looking for {names}"))]
-            } else if !self.filter.is_empty() {
-                vec![text(
-                    "",
-                    "   No folder matches the filter. Press esc to clear it.",
-                )]
+            if codes.is_empty() {
+                self.text.push_str(&text);
             } else {
-                vec![
-                    text("1", "   Nothing to clean up here."),
-                    text("2", &format!("   Looked for {names}")),
-                    text(
-                        "2",
-                        "   Try another folder, or every profile: purgeon ~/code -p all",
-                    ),
-                ]
-            };
-        }
-        let n = self.order.len();
-        self.scroll = self
-            .scroll
-            .min(self.cursor)
-            .max((self.cursor + 1).saturating_sub(h))
-            .min(n.saturating_sub(h));
-        let bar_at = |row: usize| {
-            // The part of the list on screen, as a scroll bar.
-            let size = (h * h / n).max(1);
-            let top = self.scroll * (h - size) / (n - h);
-            if (top..top + size).contains(&row) {
-                "█"
-            } else {
-                "│"
+                self.text
+                    .push_str(&format!("\x1b[{}m{text}\x1b[0m", codes.join(";")));
             }
-        };
-        (0..h.min(n))
-            .map(|row| {
-                let at = self.scroll + row;
-                let line = self.row(self.order[at], at == self.cursor, &c, cols - cols.min(2));
-                if n <= h || cols < 8 {
-                    return line;
-                }
-                let mut l = self.line(2);
-                l.put("2", &format!(" {}", bar_at(row)));
-                line + &l.text
+            self
+        }
+    }
+
+    /// Folder names may hold anything. Characters that could steer the terminal are replaced.
+    pub fn printable(s: &str) -> String {
+        s.chars()
+            .map(|c| match c {
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '�',
+                c if c.is_control() => '�',
+                c => c,
             })
             .collect()
     }
 
-    /// Two lines about the row under the cursor, or about what is being asked.
-    fn details(&self, cols: usize) -> [String; 2] {
-        let (mut a, mut b) = (self.line(cols), self.line(cols));
-        if let Prompt::Confirm(ids) = &self.prompt {
-            a.put("1;31", &format!(" {}", self.question(ids)));
-            let lost: Vec<&Item> = ids.iter().map(|&i| &self.items[i]).collect();
-            let lost: Vec<&&Item> = lost.iter().filter(|i| i.loses_work()).collect();
-            match lost[..] {
-                [] => {}
-                [one] => {
-                    let what = one.unsaved().unwrap_or_default();
-                    b.put("1;31", &format!(" ⚠ A worktree has unsaved work: {what}."));
-                }
-                _ => {
-                    b.put(
-                        "1;31",
-                        &format!(" ⚠ {} worktrees have unsaved work.", lost.len()),
-                    );
-                }
-            }
-            b.put("", " There is no undo.");
-            return [a.text, b.text];
-        }
-        let it = match self.order.get(self.cursor) {
-            Some(&i) if !matches!(self.prompt, Prompt::Help) => &self.items[i],
-            _ => return [a.text, b.text],
-        };
-        a.put(
-            "",
-            &format!(
-                " {}",
-                trunc_left(&self.full_path(&it.path), cols.saturating_sub(1))
-            ),
-        );
-        match &it.status {
-            Status::Idle => {
-                let age = match it.mtime.map(age_text) {
-                    Some(t) if t == "today" => " Project last changed today".into(),
-                    Some(t) => format!(" Project last changed {t} ago"),
-                    None => String::new(),
-                };
-                b.put("2", &age);
-                if let Some(t) = &it.tree {
-                    let on = t.branch.as_ref().map(|b| format!("on branch {b}"));
-                    b.put("2", &format!(", {}", on.unwrap_or("on no branch".into())));
-                    match it.unsaved() {
-                        Some(what) => b.put("33", &format!(" ⚠ Unsaved work: {what}")),
-                        None => b.put("32", ", all work is saved"),
-                    };
-                }
-                if let Some(why) = risk_reason(&it.path).filter(|_| it.risky) {
-                    b.put("33", &format!(" ⚠ Apps may need this: {why}"));
-                }
-            }
-            Status::Deleting => {
-                let (freed, of) = (human(it.freed), human(it.bytes.unwrap_or(0).max(it.freed)));
-                b.put("33", &format!(" Freeing its space: {freed} of {of}"));
-            }
-            Status::Pending => {
-                b.put("32", " Removed. Its space is being freed in the background");
-            }
-            Status::Deleted if self.opts.dry_run && !self.opts.demo => {
-                b.put("32", " Would have been deleted (dry run)");
-            }
-            Status::Deleted => {
-                b.put("32", " Deleted, and its space is free");
-            }
-            Status::Failed(e) => {
-                b.put("31", &format!(" Could not be deleted: {e}"));
-            }
-        }
-        [a.text, b.text]
-    }
-
-    fn question(&self, ids: &[usize]) -> String {
-        let what = match ids {
-            [one] => self.full_path(&self.items[*one].path),
-            _ => folders(ids.len()),
-        };
-        let (_, bytes) = self.sum(ids);
-        let size = match self.opts.no_size {
-            true => String::new(),
-            false => format!(" ({})", human(bytes)),
-        };
-        let dry = match (self.opts.demo, self.opts.dry_run) {
-            (true, _) => " (demo)",
-            (_, true) => " (dry run)",
-            _ => "",
-        };
-        format!("Delete {what}{size}?{dry}")
-    }
-
-    /// The bottom line: the keys that matter now, and what they will do.
-    fn keys(&self, compact: bool, cols: usize) -> String {
-        let hint = |l: &mut Line, key: &str, what: &str| {
-            let gap = if l.used == 0 { " " } else { "   " };
-            if width(gap) + width(key) + 1 + width(what) <= l.room() {
-                l.put("", gap).put("1;36", key).put("", &format!(" {what}"));
-            }
-        };
-        match &self.prompt {
-            Prompt::Filter(t) => self.sides(
-                cols,
-                |l| {
-                    l.put("1;36", " / ").put("1", t).put("", "▏");
-                },
-                |r| {
-                    hint(r, "enter", "keep");
-                    hint(r, "esc", "clear");
-                },
-            ),
-            Prompt::Confirm(ids) => {
-                let mut l = self.line(cols);
-                if compact {
-                    let room = cols.saturating_sub(18);
-                    l.put(
-                        "1;31",
-                        &trunc_right(&format!(" {}", self.question(ids)), room),
-                    );
-                }
-                hint(&mut l, "y", "delete");
-                hint(&mut l, "n", "cancel");
-                l.text
-            }
-            Prompt::Help => {
-                let mut l = self.line(cols);
-                hint(&mut l, "any key", "back to the list");
-                l.text
-            }
-            Prompt::None if self.quitting && self.deleting > 0 => {
-                let mut l = self.line(cols);
-                let what = folders(self.deleting);
-                l.put("33", &format!(" Leaving: {what} go on in the background…"));
-                l.text
-            }
-            Prompt::None => self.sides(
-                cols,
-                |l| {
-                    match self.step {
-                        Step::Kinds => {
-                            if !self.chosen.is_empty() {
-                                hint(l, "enter", "next");
-                            }
-                            hint(l, "space", "choose");
-                            hint(l, "↑↓", "move");
-                            hint(l, "a", "all");
-                            hint(l, "←→", "fold");
-                            return hint(l, "q", "quit");
-                        }
-                        Step::Amount => {
-                            hint(l, "enter", "next");
-                            hint(l, "esc", "back");
-                            hint(l, "↑↓", "move");
-                            return hint(l, "q", "quit");
-                        }
-                        Step::List => {}
-                    }
-                    let selected = self.selected_ids().len();
-                    let current = self.order.get(self.cursor).map(|&i| &self.items[i].status);
-                    if self.only.is_some() {
-                        if selected > 0 {
-                            hint(l, "enter", &format!("delete {selected}"));
-                        }
-                        if current == Some(&Status::Idle) {
-                            hint(l, "space", "choose");
-                        }
-                        hint(l, "↑↓", "move");
-                        hint(l, "a", "all");
-                        hint(l, "/", "filter");
-                        hint(l, "s", "sort");
-                        hint(l, "esc", "back");
-                        return hint(l, "q", "quit");
-                    }
-                    hint(l, "↑↓", "move");
-                    if selected > 0 {
-                        hint(l, "space", &format!("delete {selected} selected"));
-                    } else if current == Some(&Status::Idle) {
-                        hint(l, "space", "delete this");
-                    }
-                    hint(l, "t", "select");
-                    hint(l, "a", "all");
-                    hint(l, "/", "filter");
-                    hint(l, "s", "sort");
-                    hint(l, "esc", "back");
-                    hint(l, "q", "quit");
-                },
-                |r| {
-                    if self.step == Step::List {
-                        hint(r, "?", "help");
-                    }
-                },
-            ),
+    /// How many terminal columns a character takes.
+    pub fn char_width(c: char) -> usize {
+        match c as u32 {
+            // combining marks (macOS likes "o" + "¨"), joiners and variation selectors
+            0x300..=0x36f | 0x200b..=0x200d | 0x20d0..=0x20ff | 0xfe00..=0xfe0f => 0,
+            // East Asian wide and emoji
+            0x1100..=0x115f
+            | 0x2e80..=0x303e
+            | 0x3041..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1f64f
+            | 0x1f680..=0x1f6ff
+            | 0x1f900..=0x1faff
+            | 0x20000..=0x3fffd => 2,
+            _ => 1,
         }
     }
 
-    /// The whole screen as lines, none wider than `cols`.
-    fn frame(&mut self, rows: usize, cols: usize) -> Vec<String> {
-        let compact = rows < 16; // little room: the list matters most
-        let activity = self.activity(cols);
-        let bold = |text: &str| {
-            let mut l = self.line(cols);
-            l.put("1", text);
-            l.text
-        };
-        let mut out = vec![self.title(cols)];
-        if !compact {
-            out.push(self.stepper(cols));
+    pub fn width(s: &str) -> usize {
+        s.chars().map(char_width).sum()
+    }
+
+    /// The start of `s`, at most `w` columns wide.
+    pub fn trunc_right(s: &str, w: usize) -> String {
+        if width(s) <= w {
+            return s.to_string();
         }
-        if rows >= 22 {
-            out.push(String::new());
+        let mut left = w.saturating_sub(1);
+        let mut out: String = s
+            .chars()
+            .take_while(|&c| {
+                let fits = char_width(c) <= left;
+                left = left.saturating_sub(char_width(c));
+                fits
+            })
+            .collect();
+        if w > 0 {
+            out.push('…');
         }
-        match self.step {
-            Step::Kinds => out.push(bold(" What do you want to clean up?")),
-            Step::Amount => out.push(bold(" How much of it should go?")),
-            // the warning must be read, also when there is no room for the details
-            Step::List if compact && matches!(self.prompt, Prompt::Confirm(_)) => {
-                let [_, warning] = self.details(cols);
-                out.push(warning);
-            }
-            Step::List if compact => out.extend(activity.clone().or(Some(self.totals(cols)))),
-            Step::List => out.push(self.totals(cols)),
-        }
-        if !compact {
-            out.push(activity.unwrap_or_default());
-        }
-        if self.step == Step::List {
-            out.push(match &self.prompt {
-                Prompt::Help => bold(" KEYS"),
-                _ => self.heading(&self.columns(cols), cols),
-            });
-        }
-        let foot = if compact { 1 } else { 4 };
-        self.list_h = rows.saturating_sub(out.len() + foot).max(1);
-        let mut body = match self.step {
-            Step::Kinds => self.kinds_body(self.list_h, cols),
-            Step::Amount => self.amount_body(self.list_h, cols),
-            Step::List => self.list(self.list_h, cols),
-        };
-        body.resize(self.list_h, String::new());
-        out.append(&mut body);
-        if !compact {
-            let n = self.order.len();
-            let order = match self.sort {
-                Sort::Size => "largest first",
-                Sort::Path => "by path",
-                Sort::Age => "oldest first",
-                Sort::None => "in the order found",
-            };
-            let listed = matches!(self.prompt, Prompt::None | Prompt::Filter(_));
-            let mut l = self.line(cols);
-            if self.step == Step::List && listed && n > 0 {
-                let last = (self.scroll + self.list_h).min(n);
-                let first = self.scroll + 1;
-                l.put("2", &format!("── {first}–{last} of {n}, {order} "));
-            }
-            l.put("2", &"─".repeat(l.room()));
-            out.push(l.text);
-            out.extend(match self.step {
-                Step::List => self.details(cols),
-                _ => self.step_details(cols),
-            });
-        }
-        out.push(self.keys(compact, cols));
-        out.truncate(rows);
         out
     }
 
-    fn draw(&mut self, (rows, cols): (usize, usize), out: &mut impl Write) {
-        // ?2026: terminals that know it show the frame in one go, without flicker.
-        let mut s = String::from("\x1b[?2026h\x1b[H");
-        for (i, line) in self.frame(rows, cols).iter().enumerate() {
-            s.push_str(if i == 0 { "\x1b[2K" } else { "\r\n\x1b[2K" });
-            s.push_str(line);
+    /// The end of `s`, at most `w` columns wide.
+    pub fn trunc_left(s: &str, w: usize) -> String {
+        if width(s) <= w {
+            return s.to_string();
         }
-        s.push_str("\x1b[?2026l");
-        let _ = out.write_all(s.as_bytes());
-        let _ = out.flush();
+        let mut left = w.saturating_sub(1);
+        let mut from = s.len();
+        for (i, c) in s.char_indices().rev() {
+            if char_width(c) > left {
+                break;
+            }
+            left -= char_width(c);
+            from = i;
+        }
+        format!("{}{}", if w > 0 { "…" } else { "" }, &s[from..])
+    }
+
+    /// A bar of `part` out of `whole` in `w` columns: the filled part, and the columns left.
+    pub fn bar(part: u64, whole: u64, w: usize) -> (String, usize) {
+        let eighths = match whole {
+            0 => 0,
+            _ => (part.min(whole) as f64 / whole as f64 * (w * 8) as f64).round() as usize,
+        };
+        let eighths = eighths.max((part > 0 && w > 0) as usize); // something is never nothing
+        let mut s = "█".repeat(eighths / 8);
+        if eighths % 8 > 0 {
+            s.push(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][eighths % 8 - 1]);
+        }
+        (s, w - eighths.div_ceil(8))
+    }
+
+    /// One key press.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Key {
+        Up,
+        Down,
+        Left,
+        Right,
+        PageUp,
+        PageDown,
+        Home,
+        End,
+        Delete,
+        Esc,
+        Char(char),
+    }
+
+    pub fn parse_keys(mut bytes: &[u8]) -> Vec<Key> {
+        const SEQUENCES: &[(&[u8], Key)] = &[
+            (b"\x1b[A", Key::Up),
+            (b"\x1bOA", Key::Up),
+            (b"\x1b[B", Key::Down),
+            (b"\x1bOB", Key::Down),
+            (b"\x1b[C", Key::Right),
+            (b"\x1bOC", Key::Right),
+            (b"\x1b[D", Key::Left),
+            (b"\x1bOD", Key::Left),
+            (b"\x1b[5~", Key::PageUp),
+            (b"\x1b[6~", Key::PageDown),
+            (b"\x1b[H", Key::Home),
+            (b"\x1bOH", Key::Home),
+            (b"\x1b[1~", Key::Home),
+            (b"\x1b[F", Key::End),
+            (b"\x1bOF", Key::End),
+            (b"\x1b[4~", Key::End),
+            (b"\x1b[3~", Key::Delete),
+        ];
+        let mut keys = Vec::new();
+        while let Some(&first) = bytes.first() {
+            let used = if let Some((seq, key)) = SEQUENCES.iter().find(|s| bytes.starts_with(s.0)) {
+                keys.push(*key);
+                seq.len()
+            } else if first == 0x1b {
+                if bytes.len() == 1 {
+                    keys.push(Key::Esc);
+                }
+                bytes.len() // an escape sequence we do not know: swallow it
+            } else {
+                let len = match first {
+                    0xf0.. => 4,
+                    0xe0.. => 3,
+                    0xc0.. => 2,
+                    _ => 1,
+                }
+                .min(bytes.len());
+                if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
+                    keys.extend(s.chars().map(Key::Char));
+                }
+                len
+            };
+            bytes = &bytes[used..];
+        }
+        keys
+    }
+
+    pub fn stty(args: &[&str]) -> Option<String> {
+        let out = Command::new("stty")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 }
 
-const WORKTREES: &str = "Worktrees";
+// ───────────────────────────── TUI ─────────────────────────────
 
-/// Safe leaves projects alone that were changed this recently.
-const RECENT_SECS: u64 = 7 * 86400;
+/// The interactive mode. `run` is all that the rest of the program sees. `Tui` decides what
+/// is offered, chosen and asked about, and draws it. It never deletes anything itself: folders
+/// come in as events (`Tui::apply`), and `delete` hands what has to go to `delete_paths`.
+mod tui {
+    use super::term::*;
+    use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Step {
-    /// 1: which types of folders
-    Kinds,
-    /// 2: safe, unsafe or manual
-    Amount,
-    /// 3: the folders themselves
-    List,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Amount {
-    Safe,
-    Unsafe,
-    Manual,
-}
-
-const AMOUNTS: [Amount; 3] = [Amount::Safe, Amount::Unsafe, Amount::Manual];
-
-/// Types that are chosen together in step 1.
-struct Group {
-    name: &'static str,
-    about: &'static str,
-    kinds: Vec<String>,
-    open: bool,
-}
-
-#[derive(Clone, PartialEq)]
-enum KindRow {
-    Group(usize),
-    Kind(String),
-}
-
-/// The groups of step 1. The first one is chosen from the start.
-fn groups(o: &Opts) -> Vec<Group> {
-    let names = |ts: &[Target]| -> Vec<String> {
-        ts.iter()
-            .map(|t| String::from_utf8_lossy(&t.name).into_owned())
-            .collect()
-    };
-    let all = names(&o.targets);
-    if o.targets_from != TargetsFrom::Default {
-        return vec![Group {
-            name: "All types",
-            about: "The types given on the command line",
-            kinds: all,
-            open: true,
-        }];
+    #[derive(PartialEq)]
+    enum Status {
+        Idle,
+        Deleting,
+        Deleted,
+        /// gone, its space is being freed in the background
+        Pending,
+        /// gone with the folder it was in
+        GoneAlong,
+        Failed(String),
     }
-    let default = names(&profile_targets("node").unwrap());
-    let more = all.into_iter().filter(|k| !default.contains(k)).collect();
-    vec![
-        Group {
-            name: "Default",
-            about: "JavaScript and TypeScript folders that an install or a build brings back",
-            kinds: default,
-            open: true,
-        },
-        Group {
-            name: "Other languages",
-            about: "Build and cache folders of Python, Rust, Java, Swift and others",
-            kinds: more,
-            open: true,
-        },
-    ]
-}
 
-/// Which languages a type belongs to.
-fn about_kind(kind: &str) -> String {
-    let of: Vec<&str> = PROFILES
-        .iter()
-        .filter(|p| p.2.iter().any(|e| parse_entry(e).name == kind.as_bytes()))
-        .map(|p| p.1.trim_end_matches(" (default)"))
-        .collect();
-    of.join(", ")
-}
+    /// What step 1 chooses from.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Kind {
+        /// folders of this name
+        Folder(String),
+        /// whole git worktrees
+        Worktree,
+    }
 
-/// The part of `lines` that fits in `h`, with line `at` in it.
-fn window(mut lines: Vec<String>, at: usize, h: usize) -> Vec<String> {
-    let from = (at + 1).saturating_sub(h);
-    lines.drain(..from);
-    lines.truncate(h);
-    lines
-}
+    impl Kind {
+        fn name(&self) -> &str {
+            match self {
+                Kind::Folder(name) => name,
+                Kind::Worktree => "worktree",
+            }
+        }
+    }
 
-/// The columns of the list that fit; a width of 0 leaves the column out.
-struct Columns {
-    bar: usize,
-    age: bool,
-    folder: usize,
-    /// the size a full bar stands for
-    biggest: u64,
-}
+    struct Item {
+        path: PathBuf,
+        kind: Kind,
+        bytes: Option<u64>,
+        mtime: Option<u64>,
+        status: Status,
+        /// why apps may need it
+        risk: Option<&'static str>,
+        selected: bool,
+        sig: u64,
+        /// how much of it is deleted so far
+        freed: u64,
+        /// it is a git worktree
+        tree: Option<Tree>,
+    }
 
-const MANUAL_KEYS: &[(&str, &str)] = &[
-    (
-        "space  d  del",
-        "delete this folder now, or the selected ones if there are any",
-    ),
-    ("t", "select or unselect this folder"),
-];
+    struct Tree {
+        branch: Option<String>,
+        work: worktree::Work,
+    }
 
-const CHECKLIST_KEYS: &[(&str, &str)] = &[
-    ("space  t", "choose or unchoose this folder"),
-    ("enter  d  del", "delete what is chosen, after a question"),
-];
+    impl Item {
+        /// What deleting it would lose.
+        fn unsaved(&self) -> Option<String> {
+            match &self.tree.as_ref()?.work {
+                worktree::Work::Unsaved(what) => Some(what.clone()),
+                worktree::Work::Checking => Some("not checked yet, kept if there is any".into()),
+                worktree::Work::Saved => None,
+            }
+        }
 
-const KEYS: &[(&str, &str)] = &[
-    ("↑ ↓  k j", "move"),
-    ("PgUp PgDn", "move a page"),
-    ("g G", "first / last"),
-    ("a", "select or unselect everything in the list"),
-    ("/", "filter by path"),
-    ("s", "sort by size, path, age or in the order found"),
-    ("o", "open the project in the file manager"),
-    ("esc  ←", "clear the filter, or go back a step"),
-    (
-        "q",
-        "quit; space still being freed goes on in the background",
-    ),
-];
+        fn gone(&self) -> bool {
+            matches!(
+                self.status,
+                Status::Deleted | Status::Pending | Status::GoneAlong
+            )
+        }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Look {
-    Color,
-    /// NO_COLOR: only bold and dim
-    Mono,
-    /// the row under the cursor: reversed, and nothing that could make it hard to read.
-    /// Only its bar has a color (not with NO_COLOR).
-    Cursor {
+        /// On what grounds it may be deleted, and what the user agrees to by saying yes now.
+        fn request(&self) -> Request {
+            let grounds = match &self.tree {
+                None => Grounds::Target,
+                Some(t) => Grounds::Worktree {
+                    agreed: match &t.work {
+                        worktree::Work::Unsaved(what) => Some(what.clone()),
+                        // Nobody can agree to what is not known yet: the last check decides.
+                        worktree::Work::Checking | worktree::Work::Saved => None,
+                    },
+                },
+            };
+            Request {
+                path: self.path.clone(),
+                grounds,
+            }
+        }
+    }
+
+    /// Folders to delete, by id, as they were when the user was asked.
+    type Batch = Vec<(usize, Request)>;
+
+    /// What an event means for the screen.
+    #[derive(Default)]
+    struct Redraw {
+        now: bool,
+        sort: bool,
+    }
+
+    enum Prompt {
+        None,
+        Filter(String),
+        Confirm(Batch),
+        Help,
+    }
+
+    struct Tui {
+        opts: Arc<Opts>,
+        items: Vec<Item>,
+        order: Vec<usize>, // visible items, sorted
+        cursor: usize,     // index into `order`
+        scroll: usize,
+        sort: Sort,
+        filter: String,
+        prompt: Prompt,
+        scanning: bool,
+        took: Duration,
+        started: Instant,
+        quitting: bool,
+        tx: Sender<Event>,
+        /// results came from the change journal
+        journal: bool,
+        /// rows in the list when it was last drawn
+        list_h: usize,
+        step: Step,
+        groups: Vec<Group>,
+        /// the types chosen in step 1
+        chosen: HashSet<Kind>,
+        at_kind: KindRow,
+        amount: Amount,
+        /// what Safe or Unsafe picked: step 3 shows nothing else
+        only: Option<HashSet<usize>>,
+        home: Option<PathBuf>,
         color: bool,
-    },
-}
-
-#[derive(Clone, Copy)]
-enum BarColor {
-    Size,
-    /// the size of something that is not chosen
-    Faint,
-    Freed,
-}
-
-/// A styled line that never gets wider than `max` columns.
-struct Line {
-    text: String,
-    used: usize,
-    max: usize,
-    look: Look,
-}
-
-impl Line {
-    fn new(max: usize, look: Look) -> Line {
-        Line {
-            text: String::new(),
-            used: 0,
-            max,
-            look,
-        }
     }
 
-    fn room(&self) -> usize {
-        self.max - self.used
-    }
-
-    fn under_cursor(&mut self) {
-        self.look = Look::Cursor {
-            color: self.look == Look::Color,
-        };
-    }
-
-    /// The filled part of a bar.
-    fn put_bar(&mut self, color: BarColor, text: &str) -> &mut Line {
-        // A reversed cell shows its background color as the text color. A plain color would
-        // be lost there: the bar would look like a hole in the row.
-        let (sgr, reversed) = match color {
-            BarColor::Size => ("35", "45"),
-            BarColor::Faint => ("2", "100"),
-            BarColor::Freed => ("32", "42"),
-        };
-        match self.look {
-            Look::Cursor { .. } => self.put(reversed, text),
-            _ => self.put(sgr, text),
-        }
-    }
-
-    /// Add text in a style (SGR codes such as "1;36"), cut off where the line ends.
-    fn put(&mut self, sgr: &str, text: &str) -> &mut Line {
-        let text = trunc_right(&printable(text), self.room());
-        if text.is_empty() {
-            return self;
-        }
-        self.used += width(&text);
-        let mut codes: Vec<&str> = sgr
-            .split(';')
-            .filter(|c| match self.look {
-                Look::Color => !c.is_empty(),
-                Look::Mono => matches!(*c, "1" | "2"),
-                Look::Cursor { color } => *c == "1" || (color && matches!(*c, "42" | "45" | "100")),
-            })
-            .collect();
-        if matches!(self.look, Look::Cursor { .. }) {
-            codes.push("7");
-        }
-        if codes.is_empty() {
-            self.text.push_str(&text);
-        } else {
-            self.text
-                .push_str(&format!("\x1b[{}m{text}\x1b[0m", codes.join(";")));
-        }
-        self
-    }
-}
-
-/// Folder names may hold anything. Characters that could steer the terminal are replaced.
-fn printable(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '�',
-            c if c.is_control() => '�',
-            c => c,
-        })
-        .collect()
-}
-
-/// How many terminal columns a character takes.
-fn char_width(c: char) -> usize {
-    match c as u32 {
-        // combining marks (macOS likes "o" + "¨"), joiners and variation selectors
-        0x300..=0x36f | 0x200b..=0x200d | 0x20d0..=0x20ff | 0xfe00..=0xfe0f => 0,
-        // East Asian wide and emoji
-        0x1100..=0x115f
-        | 0x2e80..=0x303e
-        | 0x3041..=0xa4cf
-        | 0xac00..=0xd7a3
-        | 0xf900..=0xfaff
-        | 0xfe30..=0xfe6f
-        | 0xff00..=0xff60
-        | 0xffe0..=0xffe6
-        | 0x1f300..=0x1f64f
-        | 0x1f680..=0x1f6ff
-        | 0x1f900..=0x1faff
-        | 0x20000..=0x3fffd => 2,
-        _ => 1,
-    }
-}
-
-fn width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
-}
-
-/// The start of `s`, at most `w` columns wide.
-fn trunc_right(s: &str, w: usize) -> String {
-    if width(s) <= w {
-        return s.to_string();
-    }
-    let mut left = w.saturating_sub(1);
-    let mut out: String = s
-        .chars()
-        .take_while(|&c| {
-            let fits = char_width(c) <= left;
-            left = left.saturating_sub(char_width(c));
-            fits
-        })
-        .collect();
-    if w > 0 {
-        out.push('…');
-    }
-    out
-}
-
-/// The end of `s`, at most `w` columns wide.
-fn trunc_left(s: &str, w: usize) -> String {
-    if width(s) <= w {
-        return s.to_string();
-    }
-    let mut left = w.saturating_sub(1);
-    let mut from = s.len();
-    for (i, c) in s.char_indices().rev() {
-        if char_width(c) > left {
-            break;
-        }
-        left -= char_width(c);
-        from = i;
-    }
-    format!("{}{}", if w > 0 { "…" } else { "" }, &s[from..])
-}
-
-/// A bar of `part` out of `whole` in `w` columns: the filled part, and the columns left.
-fn bar(part: u64, whole: u64, w: usize) -> (String, usize) {
-    let eighths = match whole {
-        0 => 0,
-        _ => (part.min(whole) as f64 / whole as f64 * (w * 8) as f64).round() as usize,
-    };
-    let eighths = eighths.max((part > 0 && w > 0) as usize); // something is never nothing
-    let mut s = "█".repeat(eighths / 8);
-    if eighths % 8 > 0 {
-        s.push(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][eighths % 8 - 1]);
-    }
-    (s, w - eighths.div_ceil(8))
-}
-
-fn name_of(p: &Path) -> String {
-    p.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn folders(n: usize) -> String {
-    format!("{n} folder{}", if n == 1 { "" } else { "s" })
-}
-
-fn age_text(mtime: u64) -> String {
-    let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
-    match now_secs().saturating_sub(mtime) / 86400 {
-        0 => "today".into(),
-        d @ 1..=59 => count(d, "day"),
-        d @ 60..=729 => count(d / 30, "month"),
-        d => count(d / 365, "year"),
-    }
-}
-
-fn short_time(d: Duration) -> String {
-    match d.as_millis() {
-        ms @ 0..=999 => format!("{ms} ms"),
-        _ => format!("{:.1} s", d.as_secs_f64()),
-    }
-}
-
-/// One key press.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Key {
-    Up,
-    Down,
-    Left,
-    Right,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Delete,
-    Esc,
-    Char(char),
-}
-
-fn parse_keys(mut bytes: &[u8]) -> Vec<Key> {
-    const SEQUENCES: &[(&[u8], Key)] = &[
-        (b"\x1b[A", Key::Up),
-        (b"\x1bOA", Key::Up),
-        (b"\x1b[B", Key::Down),
-        (b"\x1bOB", Key::Down),
-        (b"\x1b[C", Key::Right),
-        (b"\x1bOC", Key::Right),
-        (b"\x1b[D", Key::Left),
-        (b"\x1bOD", Key::Left),
-        (b"\x1b[5~", Key::PageUp),
-        (b"\x1b[6~", Key::PageDown),
-        (b"\x1b[H", Key::Home),
-        (b"\x1bOH", Key::Home),
-        (b"\x1b[1~", Key::Home),
-        (b"\x1b[F", Key::End),
-        (b"\x1bOF", Key::End),
-        (b"\x1b[4~", Key::End),
-        (b"\x1b[3~", Key::Delete),
-    ];
-    let mut keys = Vec::new();
-    while let Some(&first) = bytes.first() {
-        let used = if let Some((seq, key)) = SEQUENCES.iter().find(|s| bytes.starts_with(s.0)) {
-            keys.push(*key);
-            seq.len()
-        } else if first == 0x1b {
-            if bytes.len() == 1 {
-                keys.push(Key::Esc);
+    impl Tui {
+        fn new(opts: Arc<Opts>, tx: Sender<Event>) -> Tui {
+            let home = match opts.world {
+                World::Demo => Some(PathBuf::from(demo::HOME)),
+                _ => std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok()),
+            };
+            let groups = groups(&opts);
+            let from_start = if opts.select_all { groups.len() } else { 1 };
+            let chosen = groups[..from_start].iter().flat_map(|g| g.kinds.clone());
+            let chosen: HashSet<Kind> = chosen.collect();
+            Tui {
+                step: match opts.targets_from {
+                    TargetsFrom::Names => Step::Amount, // `-t` has answered step 1
+                    _ => Step::Kinds,
+                },
+                groups,
+                chosen,
+                at_kind: KindRow::Group(0),
+                amount: Amount::Safe,
+                only: None,
+                sort: opts.sort,
+                opts,
+                items: Vec::new(),
+                order: Vec::new(),
+                cursor: 0,
+                scroll: 0,
+                filter: String::new(),
+                prompt: Prompt::None,
+                scanning: true,
+                took: Duration::ZERO,
+                started: Instant::now(),
+                quitting: false,
+                tx,
+                journal: false,
+                list_h: 1,
+                home,
+                color: std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
             }
-            bytes.len() // an escape sequence we do not know: swallow it
-        } else {
-            let len = match first {
-                0xf0.. => 4,
-                0xe0.. => 3,
-                0xc0.. => 2,
-                _ => 1,
-            }
-            .min(bytes.len());
-            if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
-                keys.extend(s.chars().map(Key::Char));
-            }
-            len
-        };
-        bytes = &bytes[used..];
-    }
-    keys
-}
+        }
 
-fn stty(args: &[&str]) -> Option<String> {
-    let out = Command::new("stty")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn run_tui(opts: Arc<Opts>) -> i32 {
-    leave_on_signals();
-    let saved = stty(&["-g"]);
-    stty(&[
-        "-icanon", "-echo", "-isig", "-ixon", "min", "1", "time", "0",
-    ]);
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J");
-
-    let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();
-    {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let mut stdin = io::stdin().lock();
-            let mut b = [0u8; 64];
-            while let Ok(n) = stdin.read(&mut b) {
-                if n == 0 || tx.send(Event::Key(b[..n].to_vec())).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    match opts.demo {
-        true => demo::scan(opts.clone(), tx.clone()),
-        false => start_scan(opts.clone(), tx.clone()),
-    }
-
-    let mut ui = Tui::new(opts, tx);
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
-    let mut dirty = true;
-    let mut size = term_size();
-    let mut signalled = false;
-    loop {
-        let first = match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(ev) => Some(ev),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        let mut urgent = false;
-        let mut need_sort = false;
-        for ev in first
-            .into_iter()
-            .chain(std::iter::from_fn(|| rx.try_recv().ok()))
-        {
+        /// Take in what the scan, a delete or the keyboard has to say.
+        fn apply(&mut self, ev: Event) -> Redraw {
+            let (mut now, mut sort) = (false, false);
             match ev {
-                Event::Found(id, p, sig) => {
-                    let select_all = ui.opts.select_all;
-                    let risky = is_risky(&p);
-                    if risky {
-                        ui.hidden_sensitive += 1;
-                    }
-                    let it = ui.item_mut(id);
-                    it.risky = risky;
-                    it.selected = select_all && !risky;
-                    it.sig = sig;
-                    it.path = p;
-                    need_sort = true;
-                }
-                Event::Known(id, _, _, b, mtime) => {
-                    let it = ui.item_mut(id);
-                    it.bytes = Some(b);
-                    it.mtime = mtime;
-                    need_sort = true;
+                Event::Found(id, path, sig) => {
+                    let risk = risk_reason(&path, Subject::Folder);
+                    self.add(id, Kind::Folder(name_of(&path)), path, risk).sig = sig;
+                    sort = true;
                 }
                 Event::Worktree(id, w) => {
-                    // Agents keep worktrees in hidden folders of the home folder. Those are
-                    // only a risk for folders nobody can check, and these are checked.
-                    let risky = risk_reason(&w.path).is_some_and(|r| r != HIDDEN_AT_HOME);
-                    let select_all = ui.opts.select_all;
-                    let it = ui.item_mut(id);
-                    it.risky = risky;
-                    it.selected = select_all && !risky;
-                    it.path = w.path;
+                    let risk = risk_reason(&w.path, Subject::Worktree);
+                    let it = self.add(id, Kind::Worktree, w.path, risk);
                     it.mtime = w.mtime;
                     it.tree = Some(Tree {
                         branch: w.branch,
                         work: worktree::Work::Checking,
                     });
-                    ui.hidden_sensitive += risky as usize;
-                    need_sort = true;
+                    sort = true;
+                }
+                Event::Known(id, _, _, bytes, mtime) => {
+                    let it = &mut self.items[id];
+                    (it.bytes, it.mtime) = (Some(bytes), mtime);
+                    sort = true;
                 }
                 Event::Checked(id, work) => {
-                    if let Some(t) = &mut ui.item_mut(id).tree {
+                    if let Some(t) = &mut self.items[id].tree {
                         t.work = work;
                     }
                 }
-                Event::Repo(_) => {}
-                Event::Index(i) => ui.journal = i == "incremental",
-                Event::Sized(..) => {}
-                Event::ScanDone(d) => {
-                    ui.scanning = false;
-                    ui.took = d;
-                    urgent = true;
+                Event::Index(how) => self.journal = how == "incremental",
+                Event::ScanDone(took) => {
+                    (self.scanning, self.took) = (false, took);
+                    now = true;
                 }
                 Event::Key(k) => {
-                    ui.handle_keys(&k);
-                    urgent = true;
+                    self.handle_keys(&k);
+                    now = true;
                 }
-                Event::Freed(id, b) => {
-                    ui.freed += b;
-                    ui.items[id].freed += b;
-                }
+                Event::Freed(id, bytes) => self.items[id].freed += bytes,
                 Event::Pending(id) => {
-                    ui.deleting -= 1;
-                    ui.gone(id, Status::Pending);
-                    urgent = true;
+                    self.gone(id, Status::Pending);
+                    now = true;
                 }
-                Event::Deleted(id, r) => {
-                    ui.deleting -= 1;
-                    match r {
-                        Ok(()) => {
-                            if ui.opts.dry_run && !ui.opts.demo {
-                                ui.freed += ui.items[id].bytes.unwrap_or(0);
-                            }
-                            ui.gone(id, Status::Deleted);
+                Event::Deleted(id, result) => {
+                    match result {
+                        Ok(()) => self.gone(id, Status::Deleted),
+                        Err(why) => {
+                            // The row says which folder: leave the room to the reason.
+                            let it = &mut self.items[id];
+                            let path = format!("{}: ", it.path.display());
+                            let why = why.strip_prefix(&path).unwrap_or(&why).to_string();
+                            it.status = Status::Failed(why);
                         }
-                        Err(e) => ui.items[id].status = Status::Failed(e),
                     }
-                    urgent = true;
+                    now = true;
+                }
+                // only between the walk and `start_scan`
+                Event::Sized(..) | Event::Repo(_) | Event::Closed | Event::Changed(..) => {}
+            }
+            Redraw { now, sort }
+        }
+
+        fn add(
+            &mut self,
+            id: usize,
+            kind: Kind,
+            path: PathBuf,
+            risk: Option<&'static str>,
+        ) -> &mut Item {
+            if self.items.len() <= id {
+                // ids may arrive out of order: one without a path is not there yet
+                self.items.resize_with(id + 1, || Item {
+                    path: PathBuf::new(),
+                    kind: Kind::Folder(String::new()),
+                    bytes: None,
+                    mtime: None,
+                    status: Status::Idle,
+                    risk: None,
+                    selected: false,
+                    sig: 0,
+                    freed: 0,
+                    tree: None,
+                });
+            }
+            let it = &mut self.items[id];
+            (it.path, it.kind, it.risk) = (path, kind, risk);
+            it.selected = self.opts.select_all && risk.is_none();
+            it
+        }
+
+        fn is_idle(&self, i: usize) -> bool {
+            self.items[i].status == Status::Idle
+        }
+
+        /// Found, not hidden as something apps need, and let through by `--min-size` and
+        /// `--older-than`.
+        fn offered(&self, i: usize) -> bool {
+            let it = &self.items[i];
+            !it.path.as_os_str().is_empty()
+                && (self.opts.include_sensitive || it.risk.is_none())
+                && (!self.is_idle(i) || passes(&self.opts, it.bytes.unwrap_or(0), it.mtime))
+        }
+
+        /// In the list of step 3?
+        fn visible(&self, i: usize) -> bool {
+            let path = || self.items[i].path.to_string_lossy().to_lowercase();
+            self.offered(i)
+                && self.chosen.contains(&self.items[i].kind)
+                && self.only.as_ref().is_none_or(|o| o.contains(&i))
+                && (self.filter.is_empty() || path().contains(&self.filter.to_lowercase()))
+        }
+
+        /// What deleting it would lose, as far as we know: its own work, or that of a worktree
+        /// somebody has put inside a build folder.
+        fn unsaved(&self, i: usize) -> Option<String> {
+            let it = &self.items[i];
+            if it.tree.is_some() {
+                return it.unsaved();
+            }
+            let inside = |o: &Item| {
+                o.tree.is_some() && o.status == Status::Idle && o.path.starts_with(&it.path)
+            };
+            let mut inside = self.items.iter().filter(|o| inside(o));
+            inside.find_map(|o| Some(format!("{} in worktree {}", o.unsaved()?, name_of(&o.path))))
+        }
+
+        fn deleting(&self) -> usize {
+            let deleting = |i: &&Item| i.status == Status::Deleting;
+            self.items.iter().filter(deleting).count()
+        }
+
+        fn freed(&self) -> u64 {
+            self.items.iter().map(|i| i.freed).sum()
+        }
+
+        /// How much space there will be when the deletes so far are done. One that failed only
+        /// counts with what it did free.
+        fn goal(&self) -> u64 {
+            let goal = |i: &Item| match i.status {
+                Status::Deleting | Status::Deleted | Status::Pending => {
+                    i.bytes.unwrap_or(0).max(i.freed)
+                }
+                _ => i.freed,
+            };
+            self.items.iter().map(goal).sum()
+        }
+
+        /// `ids` without what goes along with another of them: the build folders in a worktree,
+        /// and a worktree that somebody has put in a build folder.
+        fn outermost(&self, ids: &[usize]) -> Vec<usize> {
+            let is_tree = |i: usize| self.items[i].tree.is_some();
+            let path = |&i: &usize| self.items[i].path.as_path();
+            let trees = ids.iter().filter(|&&i| is_tree(i));
+            let trees: HashSet<&Path> = trees.map(path).collect();
+            if trees.is_empty() {
+                return ids.to_vec(); // build folders are never inside each other
+            }
+            let all: HashSet<&Path> = ids.iter().map(path).collect();
+            let free = |i: &usize| {
+                let outer = if is_tree(*i) { &all } else { &trees };
+                !path(i).ancestors().skip(1).any(|a| outer.contains(a))
+            };
+            ids.iter().copied().filter(free).collect()
+        }
+
+        fn resort(&mut self) {
+            let keep = self.order.get(self.cursor).copied();
+            self.order = (0..self.items.len()).filter(|&i| self.visible(i)).collect();
+            let items = &self.items;
+            match self.sort {
+                Sort::Size => self.order.sort_by(|&a, &b| {
+                    items[b]
+                        .bytes
+                        .unwrap_or(0)
+                        .cmp(&items[a].bytes.unwrap_or(0))
+                        .then(a.cmp(&b))
+                }),
+                Sort::Path => self
+                    .order
+                    .sort_by(|&a, &b| items[a].path.cmp(&items[b].path)),
+                Sort::Age => self.order.sort_by(|&a, &b| {
+                    items[a]
+                        .mtime
+                        .unwrap_or(u64::MAX)
+                        .cmp(&items[b].mtime.unwrap_or(u64::MAX))
+                        .then(a.cmp(&b))
+                }),
+                Sort::None => {}
+            }
+            self.cursor = keep
+                .and_then(|k| self.order.iter().position(|&i| i == k))
+                .unwrap_or(self.cursor.min(self.order.len().saturating_sub(1)));
+        }
+
+        fn selected_ids(&self) -> Vec<usize> {
+            self.order
+                .iter()
+                .copied()
+                .filter(|&i| self.items[i].selected && self.is_idle(i))
+                .collect()
+        }
+
+        fn resort_from_top(&mut self) {
+            self.order.clear();
+            self.cursor = 0;
+            self.resort();
+        }
+
+        /// Space/d: delete the selection, or the current row if nothing is selected.
+        fn request_delete(&mut self) {
+            let sel = self.selected_ids();
+            if sel.is_empty() {
+                let Some(&id) = self.order.get(self.cursor) else {
+                    return;
+                };
+                if !self.is_idle(id) {
+                    return;
+                }
+                self.delete_or_ask(vec![id]);
+            } else {
+                self.delete_or_ask(sel);
+            }
+        }
+
+        /// One folder goes right away, like in npkill. Several, or unsaved work, only after a yes.
+        fn delete_or_ask(&mut self, ids: Vec<usize>) {
+            match ids[..] {
+                [one] if self.unsaved(one).is_none() => self.start_delete(self.batch(&ids)),
+                _ => self.ask(ids),
+            }
+        }
+
+        /// Choose or unchoose the row under the cursor.
+        fn toggle_row(&mut self) {
+            if let Some(&id) = self.order.get(self.cursor) {
+                let it = &mut self.items[id];
+                it.selected = !it.selected && it.status == Status::Idle;
+            }
+        }
+
+        /// The folders of `ids` that can still go, each with its grounds.
+        fn batch(&self, ids: &[usize]) -> Batch {
+            let ids = self.outermost(ids).into_iter();
+            ids.filter(|&i| self.is_idle(i))
+                .map(|i| (i, self.items[i].request()))
+                .collect()
+        }
+
+        fn start_delete(&mut self, mut batch: Batch) {
+            batch.retain(|(id, _)| self.items[*id].status == Status::Idle);
+            if batch.is_empty() {
+                return;
+            }
+            let mut sizes = Vec::new();
+            for (id, _) in &batch {
+                let it = &mut self.items[*id];
+                (it.status, it.selected) = (Status::Deleting, false);
+                sizes.push(it.bytes.unwrap_or(0));
+            }
+            delete(self.opts.clone(), batch, sizes, self.tx.clone());
+        }
+
+        fn ask(&mut self, ids: Vec<usize>) {
+            let mut batch = self.batch(&ids);
+            // What would lose work goes first, so it cannot hide below the end of the list.
+            batch.sort_by_key(|&(i, _)| self.unsaved(i).is_none());
+            self.prompt = Prompt::Confirm(batch);
+        }
+
+        /// A folder is out of its project. What it means for the others: those inside it went
+        /// along, and a worktree is smaller without one of its folders.
+        fn gone(&mut self, id: usize, status: Status) {
+            let path = std::mem::take(&mut self.items[id].path);
+            let bytes = self.items[id].bytes.unwrap_or(0);
+            for it in self.items.iter_mut().filter(|i| i.status == Status::Idle) {
+                if it.path.starts_with(&path) {
+                    it.selected = false;
+                    it.status = Status::GoneAlong;
+                } else if it.tree.is_some() && path.starts_with(&it.path) {
+                    it.bytes = it.bytes.map(|b| b.saturating_sub(bytes));
                 }
             }
-            dirty = true;
+            self.items[id].path = path;
+            self.items[id].status = status;
         }
-        // A closed terminal or `kill` leaves like `q` does.
-        signalled |= !ui.quitting && LEAVE.load(SeqCst);
-        ui.quitting |= signalled;
-        if ui.quitting {
-            LEAVE.store(true, SeqCst); // what is still being freed goes on in the background
-            if ui.deleting == 0 {
-                break;
+
+        fn toggle_all(&mut self) {
+            let idle: Vec<usize> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|&i| self.is_idle(i))
+                .collect();
+            let all = idle.iter().all(|&i| self.items[i].selected);
+            for i in idle {
+                self.items[i].selected = !all;
             }
         }
-        if need_sort {
-            ui.resort();
+
+        fn handle_keys(&mut self, bytes: &[u8]) {
+            for key in parse_keys(bytes) {
+                match self.prompt {
+                    Prompt::None => match self.step {
+                        Step::Kinds => self.kinds_key(key),
+                        Step::Amount => self.amount_key(key),
+                        Step::List => self.list_key(key),
+                    },
+                    Prompt::Filter(_) => self.filter_key(key),
+                    Prompt::Confirm(_) => {
+                        let prompt = std::mem::replace(&mut self.prompt, Prompt::None);
+                        if let (Prompt::Confirm(batch), Key::Char('y' | 'Y')) = (prompt, key) {
+                            self.start_delete(batch);
+                        }
+                    }
+                    Prompt::Help => self.prompt = Prompt::None,
+                }
+            }
         }
-        if ui.scanning || ui.deleting > 0 {
-            dirty = true; // keep the spinner moving
+
+        /// Typing a filter: the list follows every letter, and the arrows still move in it.
+        fn filter_key(&mut self, key: Key) {
+            let Prompt::Filter(text) = &mut self.prompt else {
+                return;
+            };
+            match key {
+                Key::Char('\r' | '\n') => {
+                    self.prompt = Prompt::None;
+                    return;
+                }
+                Key::Esc | Key::Char('\x03') => {
+                    self.prompt = Prompt::None;
+                    self.filter.clear();
+                }
+                Key::Char('\x7f' | '\x08') => {
+                    text.pop();
+                    self.filter = text.clone();
+                }
+                Key::Char(c) if !c.is_control() => {
+                    text.push(c);
+                    self.filter = text.clone();
+                }
+                Key::Char(_) => return,
+                _ => return self.move_cursor(key),
+            }
+            self.resort();
         }
-        if term_size() != size {
-            size = term_size();
-            let _ = out.write_all(b"\x1b[2J");
-            dirty = true;
-            urgent = true;
+
+        fn move_cursor(&mut self, key: Key) {
+            let last = self.order.len().saturating_sub(1);
+            self.cursor = match key {
+                Key::Up => self.cursor.saturating_sub(1),
+                Key::Down => (self.cursor + 1).min(last),
+                Key::PageUp => self.cursor.saturating_sub(self.list_h),
+                Key::PageDown => (self.cursor + self.list_h).min(last),
+                Key::Home => 0,
+                Key::End => last,
+                _ => self.cursor,
+            };
         }
-        if dirty && (urgent || last_draw.elapsed() >= Duration::from_millis(50)) {
-            ui.draw(size, &mut out);
-            last_draw = Instant::now();
-            dirty = false;
+
+        fn list_key(&mut self, key: Key) {
+            match key {
+                Key::Up | Key::Char('k') => self.move_cursor(Key::Up),
+                Key::Down | Key::Char('j') => self.move_cursor(Key::Down),
+                Key::PageUp | Key::Char('u' | '\x15') => self.move_cursor(Key::PageUp),
+                Key::PageDown | Key::Char('\x04') => self.move_cursor(Key::PageDown),
+                Key::Home | Key::Char('g') => self.move_cursor(Key::Home),
+                Key::End | Key::Char('G') => self.move_cursor(Key::End),
+                // Safe and Unsafe: a checklist. Space only chooses, and Enter asks.
+                Key::Char(' ' | 't' | 'v') if self.only.is_some() => self.toggle_row(),
+                Key::Delete | Key::Char('d' | '\r' | '\n') if self.only.is_some() => {
+                    let ids = self.selected_ids();
+                    if !ids.is_empty() {
+                        self.ask(ids);
+                    }
+                }
+                Key::Delete | Key::Char(' ' | 'd') => self.request_delete(),
+                Key::Char('t' | 'v') => {
+                    self.toggle_row();
+                    self.move_cursor(Key::Down);
+                }
+                Key::Char('a') => self.toggle_all(),
+                Key::Char('s') => {
+                    self.sort = match self.sort {
+                        Sort::Size => Sort::Path,
+                        Sort::Path => Sort::Age,
+                        Sort::Age => Sort::None,
+                        Sort::None => Sort::Size,
+                    };
+                    self.resort_from_top(); // a new order is read from its start
+                }
+                Key::Char('/') => {
+                    self.filter.clear();
+                    self.prompt = Prompt::Filter(String::new());
+                    self.resort();
+                }
+                Key::Char('?') => self.prompt = Prompt::Help,
+                Key::Char('o') => self.open_project(),
+                Key::Esc if !self.filter.is_empty() => {
+                    self.filter.clear();
+                    self.resort();
+                }
+                Key::Esc | Key::Left => self.back_to_amount(),
+                Key::Char('q' | '\x03') => self.quitting = true,
+                Key::Right | Key::Char(_) => {}
+            }
+        }
+
+        fn open_project(&self) {
+            if self.opts.world == World::Demo {
+                return;
+            }
+            let project = self
+                .order
+                .get(self.cursor)
+                .and_then(|&id| self.items[id].path.parent());
+            if let Some(project) = project {
+                let opener = if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                let _ = Command::new(opener)
+                    .arg(project)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
+
+        /// How many folders, and how big together. What lies in a worktree counts once.
+        fn sum(&self, ids: &[usize]) -> (usize, u64) {
+            self.outermost(ids).iter().fold((0, 0), |(n, b), &i| {
+                (n + 1, b + self.items[i].bytes.unwrap_or(0))
+            })
+        }
+
+        fn line(&self, max: usize) -> Line {
+            Line::new(max, if self.color { Look::Color } else { Look::Mono })
+        }
+
+        /// One line with something at both ends. The right side goes first when room is short.
+        fn sides(
+            &self,
+            cols: usize,
+            left: impl FnOnce(&mut Line),
+            right: impl FnOnce(&mut Line),
+        ) -> String {
+            let mut r = self.line(cols.saturating_sub(12));
+            right(&mut r);
+            let mut l = self.line(cols.saturating_sub(r.used + 2));
+            left(&mut l);
+            let gap = cols.saturating_sub(l.used + r.used + 1);
+            format!("{}{}{}", l.text, " ".repeat(gap), r.text)
+        }
+
+        fn spinner(&self) -> &'static str {
+            ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                [(self.started.elapsed().as_millis() / 80) as usize % 10]
+        }
+
+        /// The full path, with the home folder as `~`.
+        fn full_path(&self, p: &Path) -> String {
+            match self.home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+                Some(rel) if rel.as_os_str().is_empty() => "~".into(),
+                Some(rel) => format!("~/{}", rel.display()),
+                None => p.display().to_string(),
+            }
+        }
+
+        // ── step 1: which types ──
+
+        /// Everything found that is still there and may be offered, by type.
+        fn by_kind(&self) -> HashMap<&Kind, Vec<usize>> {
+            let mut kinds: HashMap<&Kind, Vec<usize>> = HashMap::new();
+            for (i, it) in self.items.iter().enumerate() {
+                if self.is_idle(i) && self.offered(i) {
+                    kinds.entry(&it.kind).or_default().push(i);
+                }
+            }
+            kinds
+        }
+
+        /// The rows of step 1: groups with their types below them, biggest first.
+        fn kind_rows(&self, kinds: &HashMap<&Kind, Vec<usize>>) -> Vec<KindRow> {
+            let mut rows = Vec::new();
+            for (g, group) in self.groups.iter().enumerate() {
+                let mut found: Vec<(&Kind, u64)> = group
+                    .kinds
+                    .iter()
+                    .filter_map(|k| Some((k, self.sum(kinds.get(k)?).1)))
+                    .collect();
+                if group.always || !found.is_empty() {
+                    rows.push(KindRow::Group(g));
+                }
+                if group.open && !group.solo {
+                    found.sort_by_key(|f| std::cmp::Reverse(f.1));
+                    rows.extend(found.iter().map(|f| KindRow::Kind(f.0.clone())));
+                }
+            }
+            rows
+        }
+
+        fn kind_cursor(&self, rows: &[KindRow]) -> usize {
+            rows.iter().position(|r| *r == self.at_kind).unwrap_or(0)
+        }
+
+        /// The types a row of step 1 stands for.
+        fn kinds_of<'a>(&'a self, row: &'a KindRow) -> &'a [Kind] {
+            match row {
+                KindRow::Group(g) => &self.groups[*g].kinds,
+                KindRow::Kind(k) => std::slice::from_ref(k),
+            }
+        }
+
+        /// Choose all of `kinds`, or none when all are chosen already.
+        fn toggle_kinds(&mut self, kinds: Vec<Kind>) {
+            if kinds.iter().all(|k| self.chosen.contains(k)) {
+                kinds.iter().for_each(|k| {
+                    self.chosen.remove(k);
+                });
+            } else {
+                self.chosen.extend(kinds);
+            }
+        }
+
+        fn kinds_key(&mut self, key: Key) {
+            let rows = self.kind_rows(&self.by_kind());
+            let at = self.kind_cursor(&rows);
+            match key {
+                Key::Up | Key::Char('k') => self.at_kind = rows[at.saturating_sub(1)].clone(),
+                Key::Down | Key::Char('j') => {
+                    self.at_kind = rows[(at + 1).min(rows.len() - 1)].clone()
+                }
+                Key::Char(' ' | 't' | 'v') => {
+                    let kinds = self.kinds_of(&rows[at]).to_vec();
+                    self.toggle_kinds(kinds);
+                }
+                Key::Char('a') => {
+                    let kinds: Vec<Kind> = rows
+                        .iter()
+                        .flat_map(|r| self.kinds_of(r).to_vec())
+                        .collect();
+                    self.toggle_kinds(kinds);
+                }
+                Key::Left | Key::Right => {
+                    if let KindRow::Group(g) = rows[at] {
+                        self.groups[g].open = key == Key::Right;
+                    }
+                }
+                Key::Char('\r' | '\n') if !self.chosen.is_empty() => self.step = Step::Amount,
+                Key::Esc | Key::Char('q' | '\x03') => self.quitting = true,
+                _ => {}
+            }
+        }
+
+        /// Everything of the chosen types.
+        fn chosen_ids(&self) -> Vec<usize> {
+            (0..self.items.len())
+                .filter(|&i| {
+                    self.is_idle(i) && self.offered(i) && self.chosen.contains(&self.items[i].kind)
+                })
+                .collect()
+        }
+
+        fn kinds_body(&self, h: usize, cols: usize) -> Vec<String> {
+            let kinds = self.by_kind();
+            let rows = self.kind_rows(&kinds);
+            let at = self.kind_cursor(&rows);
+            let name_w = rows
+                .iter()
+                .map(|r| match r {
+                    KindRow::Group(g) => width(self.groups[*g].name),
+                    KindRow::Kind(k) => width(k.name()) + 3,
+                })
+                .max()
+                .unwrap_or(0)
+                .min(cols / 2);
+            // Rows of one type have a bar; groups only add those up.
+            let single = |r: &KindRow| match r {
+                KindRow::Group(g) => self.groups[*g].solo,
+                KindRow::Kind(_) => true,
+            };
+            let biggest = rows
+                .iter()
+                .filter(|r| single(r))
+                .filter_map(|r| Some(self.sum(kinds.get(&self.kinds_of(r)[0])?).1))
+                .max()
+                .unwrap_or(0);
+            let lines = rows.iter().enumerate().map(|(i, row)| {
+                let names = self.kinds_of(row);
+                let ids: Vec<usize> = names
+                    .iter()
+                    .filter_map(|k| kinds.get(k))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let (n, bytes) = self.sum(&ids);
+                let on = names.iter().filter(|k| self.chosen.contains(*k)).count();
+                let mut l = self.line(cols);
+                if i == at {
+                    l.under_cursor();
+                }
+                l.put("1;36", if i == at { "▸ " } else { "  " });
+                let (sgr, name) = match row {
+                    KindRow::Group(g) => {
+                        let group = &self.groups[*g];
+                        let fold = match (group.solo, group.open) {
+                            (true, _) => "  ",
+                            (_, true) => "▼ ",
+                            (_, false) => "▶ ",
+                        };
+                        l.put("2", fold);
+                        ("1", group.name)
+                    }
+                    KindRow::Kind(k) => {
+                        let last = !matches!(rows.get(i + 1), Some(KindRow::Kind(_)));
+                        l.put("2", if last { "  └─ " } else { "  ├─ " });
+                        ("", k.name())
+                    }
+                };
+                let (mark_sgr, mark) = match on {
+                    0 => ("2", "○"),
+                    _ if on == names.len() => ("1;36", "●"),
+                    _ => ("36", "◐"),
+                };
+                l.put(mark_sgr, mark).put("", " ");
+                let left = (name_w + 6).saturating_sub(l.used);
+                let name = trunc_right(name, left);
+                l.put(if on > 0 { sgr } else { "2" }, &name);
+                l.put("", &" ".repeat((name_w + 6).saturating_sub(l.used)));
+                if n == 0 {
+                    let none = if self.scanning { "…" } else { "none found" };
+                    l.put("2", &format!("  {none:>10}"));
+                } else {
+                    let size = match self.opts.no_size {
+                        true => "-".into(),
+                        false => human(bytes),
+                    };
+                    let sgr = if on > 0 { "1" } else { "2" };
+                    l.put(sgr, &format!("  {size:>10}"));
+                    l.put("2", &format!("  {:<12}", folders(n)));
+                    if single(row) && cols >= 72 && !self.opts.no_size {
+                        let (full, _) = bar(bytes, biggest, 16);
+                        let color = if on > 0 {
+                            BarColor::Size
+                        } else {
+                            BarColor::Faint
+                        };
+                        l.put_bar(color, &full);
+                    }
+                }
+                if i == at {
+                    l.put("", &" ".repeat(l.room()));
+                }
+                l.text
+            });
+            window(lines.collect(), at, h)
+        }
+
+        // ── step 2: how much of it ──
+
+        /// What Safe or Unsafe would delete.
+        fn preset(&self, how: Amount) -> Vec<usize> {
+            let old =
+                |m: Option<u64>| m.is_some_and(|m| now_secs().saturating_sub(m) >= RECENT_SECS);
+            let ids = self.chosen_ids().into_iter().filter(|&i| {
+                let it = &self.items[i];
+                how == Amount::Unsafe
+                    || (it.risk.is_none() && old(it.mtime) && self.unsaved(i).is_none())
+            });
+            self.outermost(&ids.collect::<Vec<_>>())
+        }
+
+        fn amount_key(&mut self, key: Key) {
+            let at = AMOUNTS.iter().position(|a| *a == self.amount).unwrap_or(0);
+            match key {
+                Key::Up | Key::Char('k') => self.amount = AMOUNTS[at.saturating_sub(1)],
+                Key::Down | Key::Char('j') => self.amount = AMOUNTS[(at + 1).min(2)],
+                Key::Char('\r' | '\n') => self.go(self.amount),
+                Key::Char('s') => self.go(Amount::Safe),
+                Key::Char('u') => self.go(Amount::Unsafe),
+                Key::Char('m') => self.go(Amount::Manual),
+                Key::Esc | Key::Left => self.step = Step::Kinds,
+                Key::Char('q' | '\x03') => self.quitting = true,
+                _ => {}
+            }
+        }
+
+        /// On to step 3: every folder of the chosen types, or a checklist of what a preset picks.
+        fn go(&mut self, how: Amount) {
+            self.amount = how;
+            if how != Amount::Manual {
+                let ids: HashSet<usize> = self.preset(how).into_iter().collect();
+                if self.scanning || ids.is_empty() {
+                    return; // the screen says so
+                }
+                for (i, it) in self.items.iter_mut().enumerate() {
+                    it.selected = ids.contains(&i);
+                }
+                self.only = Some(ids);
+            }
+            self.step = Step::List;
+            self.filter.clear();
+            self.resort_from_top();
+        }
+
+        fn back_to_amount(&mut self) {
+            if self.only.take().is_some() {
+                // What a preset picked is not a choice for the list of Manual.
+                let all = self.opts.select_all;
+                for it in &mut self.items {
+                    it.selected = all && it.risk.is_none() && it.status == Status::Idle;
+                }
+            }
+            self.step = Step::Amount;
+        }
+
+        fn amount_body(&self, h: usize, cols: usize) -> Vec<String> {
+            let chosen = self.chosen_ids();
+            let unsaved = chosen.iter().filter(|&&i| self.unsaved(i).is_some());
+            let unsaved = unsaved.count();
+            let trees = self.chosen.contains(&Kind::Worktree);
+            let mut lines = Vec::new();
+            let mut at = 0;
+            for how in AMOUNTS {
+                let cursor = how == self.amount;
+                if cursor {
+                    at = lines.len();
+                }
+                let mut l = self.line(cols);
+                if cursor {
+                    l.under_cursor();
+                }
+                let name = match how {
+                    Amount::Safe => "Safe",
+                    Amount::Unsafe => "Unsafe",
+                    Amount::Manual => "Manual",
+                };
+                l.put("1;36", if cursor { "▸ " } else { "  " });
+                l.put("1", &format!("{name:<8}"));
+                if how != Amount::Manual {
+                    let (n, bytes) = self.sum(&self.preset(how));
+                    if !self.opts.no_size {
+                        l.put("1", &format!("{:>10}", human(bytes)));
+                    }
+                    l.put("", &format!("  {}", folders(n)));
+                }
+                if cursor {
+                    l.put("", &" ".repeat(l.room()));
+                }
+                lines.push(l.text);
+                if h < 8 {
+                    continue; // no room to explain
+                }
+                let mut l = self.line(cols);
+                l.put("", "          ");
+                match how {
+                    Amount::Safe if trees => {
+                        l.put(
+                            "2",
+                            "Keeps projects changed in the last 7 days and worktrees with unsaved work",
+                        );
+                    }
+                    Amount::Safe => {
+                        l.put("2", "Keeps projects changed in the last 7 days");
+                    }
+                    Amount::Unsafe => {
+                        if unsaved > 0 {
+                            let what = match unsaved {
+                                1 => "1 folder".into(),
+                                n => format!("{n} folders"),
+                            };
+                            l.put("31", &format!("Unsaved work in {what} is lost. "));
+                        }
+                        l.put("2", "Everything of the types you chose");
+                    }
+                    Amount::Manual => {
+                        l.put("2", "One list of everything: space deletes right away");
+                    }
+                }
+                lines.push(l.text);
+                if h >= 11 {
+                    lines.push(String::new());
+                }
+            }
+            window(lines, at, h)
+        }
+
+        /// Where the user is: done steps, this one, and what is left.
+        fn stepper(&self, cols: usize) -> String {
+            let mut l = self.line(cols);
+            let now = match self.step {
+                Step::Kinds => 0,
+                Step::Amount => 1,
+                Step::List => 2,
+            };
+            l.put("", " ");
+            for (i, name) in ["Types", "How much", "Delete"].iter().enumerate() {
+                if i > 0 {
+                    l.put("2", " ── ");
+                }
+                let (sgr, mark) = match i.cmp(&now) {
+                    std::cmp::Ordering::Less => ("32", "✓"),
+                    std::cmp::Ordering::Equal => ("1;36", "●"),
+                    std::cmp::Ordering::Greater => ("2", "○"),
+                };
+                l.put(sgr, &format!("{mark} {name}"));
+            }
+            l.text
+        }
+
+        /// The two lines below steps 1 and 2.
+        fn step_details(&self, cols: usize) -> [String; 2] {
+            let (mut a, mut b) = (self.line(cols), self.line(cols));
+            let (n, bytes) = self.sum(&self.chosen_ids());
+            if self.chosen.is_empty() {
+                a.put("33", " Nothing chosen yet");
+            } else if self.opts.no_size {
+                a.put("1", &format!(" {} chosen", folders(n)));
+            } else {
+                a.put("1", &format!(" {}", human(bytes)))
+                    .put("", &format!(" in {} chosen", folders(n)));
+            }
+            if self.step == Step::Amount {
+                if self.scanning {
+                    b.put(
+                        "33",
+                        " Still searching. Safe and Unsafe can be chosen when it is done",
+                    );
+                } else if self.amount != Amount::Manual && self.preset(self.amount).is_empty() {
+                    b.put("33", " There is nothing to delete this way");
+                }
+                return [a.text, b.text];
+            }
+            let rows = self.kind_rows(&self.by_kind());
+            b.put(
+                "2",
+                &match &rows[self.kind_cursor(&rows)] {
+                    KindRow::Group(g) => format!(" {}", self.groups[*g].about),
+                    KindRow::Kind(k) => format!(" {}", about_kind(k.name())),
+                },
+            );
+            [a.text, b.text]
+        }
+
+        fn title(&self, cols: usize) -> String {
+            self.sides(
+                cols,
+                |l| {
+                    l.put("1;35", " purgeon");
+                    let room = l.room().saturating_sub(2);
+                    l.put(
+                        "",
+                        &format!("  {}", trunc_left(&self.full_path(&self.opts.root), room)),
+                    );
+                },
+                |r| {
+                    let world = match self.opts.world {
+                        World::Disk => "",
+                        World::DryRun => "DRY RUN, nothing is deleted   ",
+                        World::Demo => "DEMO, nothing is real   ",
+                    };
+                    r.put("1;33", world);
+                    if self.scanning {
+                        let t = short_time(self.started.elapsed());
+                        r.put("33", &format!("{} searching… {t}", self.spinner()));
+                    } else {
+                        let how = if self.journal { "rescanned" } else { "scanned" };
+                        r.put("32", &format!("✓ {how} in {}", short_time(self.took)));
+                    }
+                },
+            )
+        }
+
+        /// The headline: how much there is to win.
+        fn totals(&self, cols: usize) -> String {
+            let idle = |&i: &usize| self.is_idle(i);
+            let left: Vec<usize> = self.order.iter().copied().filter(idle).collect();
+            let (n, bytes) = self.sum(&left);
+            let mut l = self.line(cols);
+            if n == 0 && !self.order.is_empty() {
+                l.put("1", " Nothing left to delete here");
+            } else if self.only.is_some() {
+                let (chosen, bytes) = self.sum(&self.selected_ids());
+                let count = format!("{chosen} of {} will be deleted", folders(n));
+                if chosen == 0 {
+                    l.put("1", " Nothing chosen")
+                        .put("", &format!(", {} left", folders(n)));
+                } else if self.opts.no_size {
+                    l.put("1", &format!(" {count}"));
+                } else {
+                    l.put("1", &format!(" {}", human(bytes)))
+                        .put("", &format!(" in {count}"));
+                }
+            } else if self.opts.no_size {
+                l.put("1", &format!(" {}", folders(n)))
+                    .put("", " can be deleted");
+            } else {
+                l.put("1", &format!(" {}", human(bytes)))
+                    .put("", &format!(" can be freed in {}", folders(n)));
+            }
+            let sensitive = self.items.iter().filter(|i| i.risk.is_some()).count();
+            if sensitive > 0 && !self.opts.include_sensitive {
+                l.put("2", &format!(" · {sensitive} sensitive hidden"));
+            }
+            l.text
+        }
+
+        /// What is going on right now: freed space, the selection, the filter. None = nothing.
+        fn activity(&self, cols: usize) -> Option<String> {
+            let mut parts: Vec<Vec<(&str, String)>> = Vec::new();
+            let freed = self.freed();
+            if self.deleting() > 0 {
+                let of = self.goal();
+                let (full, rest) = bar(freed, of, 20.min(cols / 4));
+                parts.push(vec![
+                    ("33", format!("{} freeing ", self.spinner())),
+                    ("32", full),
+                    ("2", "░".repeat(rest)),
+                    ("", format!(" {} of {}", human(freed), human(of))),
+                ]);
+            } else if freed > 0 {
+                parts.push(vec![("1;32", format!("✓ {} freed", human(freed)))]);
+            }
+            let failed: Vec<&String> = self
+                .items
+                .iter()
+                .filter_map(|i| match &i.status {
+                    Status::Failed(e) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            match failed[..] {
+                [] => {}
+                [e] => parts.push(vec![
+                    ("1;31", "✗ 1 failed".into()),
+                    ("31", format!(": {e}")),
+                ]),
+                _ => parts.push(vec![("1;31", format!("✗ {} failed", failed.len()))]),
+            }
+            let (n, bytes) = self.sum(&self.selected_ids());
+            if n > 0 && self.only.is_none() {
+                let size = match self.opts.no_size {
+                    true => String::new(),
+                    false => format!(", {}", human(bytes)),
+                };
+                parts.push(vec![("1;36", format!("● {n} selected{size}"))]);
+            }
+            if !self.filter.is_empty() {
+                parts.push(vec![
+                    ("", "filter ".into()),
+                    ("1;36", self.filter.clone()),
+                    ("", format!(" ({})", folders(self.order.len()))),
+                ]);
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            let mut l = self.line(cols);
+            for (i, part) in parts.iter().enumerate() {
+                l.put("", if i == 0 { " " } else { "   " });
+                for (sgr, text) in part {
+                    l.put(sgr, text);
+                }
+            }
+            Some(l.text)
+        }
+
+        fn columns(&self, cols: usize) -> Columns {
+            let name_w = |&i: &usize| width(self.items[i].kind.name());
+            Columns {
+                bar: match cols {
+                    _ if self.opts.no_size => 0,
+                    0..=71 => 0,
+                    72..=99 => 6,
+                    100..=129 => 10,
+                    _ => 16,
+                },
+                age: cols >= 44,
+                folder: match cols {
+                    0..=59 => 0,
+                    _ => self
+                        .order
+                        .iter()
+                        .map(name_w)
+                        .max()
+                        .unwrap_or(0)
+                        .clamp(6, 18),
+                },
+                biggest: self
+                    .order
+                    .iter()
+                    .filter_map(|&i| self.items[i].bytes)
+                    .max()
+                    .unwrap_or(0),
+            }
+        }
+
+        fn heading(&self, c: &Columns, cols: usize) -> String {
+            let on = |s: Sort| if self.sort == s { "1" } else { "2" };
+            let mark = |s: Sort, up: &'static str| if self.sort == s { up } else { "" };
+            let mut l = self.line(cols);
+            l.put(
+                on(Sort::Size),
+                &format!("    {:>9}", format!("{}SIZE", mark(Sort::Size, "▼ "))),
+            );
+            if c.bar > 0 {
+                l.put("", &" ".repeat(c.bar + 2));
+            }
+            if c.age {
+                let age = format!("AGE{}", mark(Sort::Age, " ▼"));
+                l.put(on(Sort::Age), &format!("  {age:<9}"));
+            }
+            if c.folder > 0 {
+                l.put("2", &format!("  {:<w$}", "FOLDER", w = c.folder));
+            }
+            l.put(
+                on(Sort::Path),
+                &format!("  PROJECT{}", mark(Sort::Path, " ▲")),
+            );
+            l.text
+        }
+
+        fn row(&self, id: usize, cursor: bool, c: &Columns, cols: usize) -> String {
+            let it = &self.items[id];
+            let mut l = self.line(cols);
+            if cursor {
+                l.under_cursor();
+            }
+            let gone = it.gone();
+            let (mark_sgr, mark) = match &it.status {
+                Status::Idle if matches!(self.prompt, Prompt::Confirm(_)) => ("1;31", "●"),
+                Status::Idle if it.selected => ("1;36", "●"),
+                Status::Idle => ("2", "○"),
+                Status::Deleting => ("33", self.spinner()),
+                Status::Deleted | Status::Pending | Status::GoneAlong => ("32", "✓"),
+                Status::Failed(_) => ("1;31", "✗"),
+            };
+            l.put("", if cursor { "▸ " } else { "  " })
+                .put(mark_sgr, mark);
+
+            let size = match it.bytes {
+                _ if self.opts.no_size => "-".into(),
+                Some(b) => human(b),
+                None => "…".into(),
+            };
+            let size_sgr = match it.bytes {
+                _ if gone => "2",
+                Some(b) if b >= 1 << 30 => "1",
+                Some(b) if b >= 10 << 20 => "",
+                _ => "2",
+            };
+            l.put(size_sgr, &format!(" {size:>9}"));
+
+            if c.bar > 0 {
+                l.put("", "  ");
+                let bytes = it.bytes.unwrap_or(0);
+                if it.status == Status::Deleting {
+                    let (full, rest) = bar(it.freed, bytes, c.bar);
+                    l.put_bar(BarColor::Freed, &full)
+                        .put("2", &"░".repeat(rest));
+                } else {
+                    let show = if gone { 0 } else { bytes };
+                    let (full, rest) = bar(show, c.biggest, c.bar);
+                    l.put_bar(BarColor::Size, &full).put("", &" ".repeat(rest));
+                }
+            }
+            if c.age {
+                let (sgr, text) = match &it.status {
+                    Status::Idle => ("", it.mtime.map(age_text).unwrap_or_default()),
+                    Status::Deleting => ("33", "deleting".into()),
+                    Status::Pending => ("32", "removed".into()),
+                    Status::Deleted | Status::GoneAlong => ("32", "deleted".into()),
+                    Status::Failed(_) => ("1;31", "failed".into()),
+                };
+                l.put(sgr, &format!("  {text:<9}"));
+            }
+            let name = it.kind.name();
+            if c.folder > 0 {
+                let short = trunc_right(name, c.folder);
+                let pad = " ".repeat(c.folder - width(&short));
+                l.put(if gone { "2" } else { "" }, &format!("  {short}{pad}"));
+            }
+            l.put("", "  ");
+            if it.risk.is_some() || (!gone && self.unsaved(id).is_some()) {
+                l.put("1;33", "⚠ ");
+            }
+            // The project's own name carries the row; the folders above it step back.
+            let whole = c.folder == 0 || it.tree.is_some();
+            let project = match it.path.parent() {
+                Some(p) if !whole => display_path(&self.opts.root, p),
+                _ => display_path(&self.opts.root, &it.path),
+            };
+            let project = trunc_left(&project, l.room());
+            let own = match whole && it.tree.is_none() {
+                true => project.trim_end_matches(name).trim_end_matches('/'),
+                false => &project,
+            };
+            let split = own.rfind('/').map_or(0, |i| i + 1);
+            let (above, own_name) = project.split_at(split);
+            l.put("2", above).put(
+                match (gone, it.selected) {
+                    (true, _) => "2",
+                    (_, true) => "1;36",
+                    _ => "1",
+                },
+                own_name,
+            );
+            l.put("", &" ".repeat(l.room()));
+            l.text
+        }
+
+        /// The middle of the screen: the folders, or what a prompt puts in their place.
+        fn list(&mut self, h: usize, cols: usize) -> Vec<String> {
+            let c = self.columns(cols);
+            let text = |sgr: &str, s: &str| {
+                let mut l = self.line(cols);
+                l.put(sgr, s);
+                l.text
+            };
+            if let Prompt::Help = self.prompt {
+                let first = match self.only {
+                    Some(_) => CHECKLIST_KEYS,
+                    None => MANUAL_KEYS,
+                };
+                return first
+                    .iter()
+                    .chain(KEYS)
+                    .map(|(key, what)| {
+                        let mut l = self.line(cols);
+                        l.put("1;36", &format!("   {key:<15}")).put("", what);
+                        l.text
+                    })
+                    .collect();
+            }
+            if let Prompt::Confirm(batch) = &self.prompt {
+                let ids: Vec<usize> = batch.iter().map(|b| b.0).collect();
+                // Exactly what is about to go, also when it is scrolled out of the list.
+                let n = if ids.len() > h { h - 1 } else { ids.len() };
+                let mut out: Vec<String> = ids[..n]
+                    .iter()
+                    .map(|&i| self.row(i, false, &c, cols))
+                    .collect();
+                if n < ids.len() {
+                    let (more, bytes) = self.sum(&ids[n..]);
+                    out.push(text(
+                        "2",
+                        &format!("    … and {more} more, {}", human(bytes)),
+                    ));
+                }
+                return out;
+            }
+            if self.order.is_empty() {
+                let names = trunc_right(
+                    &target_names(&self.opts).replace(',', ", "),
+                    cols.saturating_sub(17),
+                );
+                return if self.scanning {
+                    vec![text("2", &format!("   Looking for {names}"))]
+                } else if !self.filter.is_empty() {
+                    vec![text(
+                        "",
+                        "   No folder matches the filter. Press esc to clear it.",
+                    )]
+                } else {
+                    vec![
+                        text("1", "   Nothing to clean up here."),
+                        text("2", &format!("   Looked for {names}")),
+                        text(
+                            "2",
+                            "   Try another folder, or every profile: purgeon ~/code -p all",
+                        ),
+                    ]
+                };
+            }
+            let n = self.order.len();
+            self.scroll = self
+                .scroll
+                .min(self.cursor)
+                .max((self.cursor + 1).saturating_sub(h))
+                .min(n.saturating_sub(h));
+            let bar_at = |row: usize| {
+                // The part of the list on screen, as a scroll bar.
+                let size = (h * h / n).max(1);
+                let top = self.scroll * (h - size) / (n - h);
+                if (top..top + size).contains(&row) {
+                    "█"
+                } else {
+                    "│"
+                }
+            };
+            (0..h.min(n))
+                .map(|row| {
+                    let at = self.scroll + row;
+                    let line = self.row(self.order[at], at == self.cursor, &c, cols - cols.min(2));
+                    if n <= h || cols < 8 {
+                        return line;
+                    }
+                    let mut l = self.line(2);
+                    l.put("2", &format!(" {}", bar_at(row)));
+                    line + &l.text
+                })
+                .collect()
+        }
+
+        /// Two lines about the row under the cursor, or about what is being asked.
+        fn details(&self, cols: usize) -> [String; 2] {
+            let (mut a, mut b) = (self.line(cols), self.line(cols));
+            if let Prompt::Confirm(batch) = &self.prompt {
+                a.put("1;31", &format!(" {}", self.question(batch)));
+                // For a worktree, exactly what a yes agrees to.
+                let lost = |(i, r): &(usize, Request)| match &r.grounds {
+                    Grounds::Worktree { agreed: Some(what) } => Some(what.clone()),
+                    _ => self.unsaved(*i),
+                };
+                let lost: Vec<String> = batch.iter().filter_map(lost).collect();
+                match &lost[..] {
+                    [] => {}
+                    [what] => {
+                        b.put("1;31", &format!(" ⚠ Unsaved work: {what}."));
+                    }
+                    _ => {
+                        let n = lost.len();
+                        b.put("1;31", &format!(" ⚠ {n} folders have unsaved work."));
+                    }
+                }
+                b.put("", " There is no undo.");
+                return [a.text, b.text];
+            }
+            let it = match self.order.get(self.cursor) {
+                Some(&i) if !matches!(self.prompt, Prompt::Help) => &self.items[i],
+                _ => return [a.text, b.text],
+            };
+            a.put(
+                "",
+                &format!(
+                    " {}",
+                    trunc_left(&self.full_path(&it.path), cols.saturating_sub(1))
+                ),
+            );
+            match &it.status {
+                Status::Idle => {
+                    let age = match it.mtime.map(age_text) {
+                        Some(t) if t == "today" => " Project last changed today".into(),
+                        Some(t) => format!(" Project last changed {t} ago"),
+                        None => String::new(),
+                    };
+                    b.put("2", &age);
+                    if let Some(t) = &it.tree {
+                        let on = t.branch.as_ref().map(|b| format!("on branch {b}"));
+                        b.put("2", &format!(", {}", on.unwrap_or("on no branch".into())));
+                    }
+                    match self.unsaved(self.order[self.cursor]) {
+                        Some(what) => {
+                            b.put("33", &format!(" ⚠ Unsaved work: {what}"));
+                        }
+                        None if it.tree.is_some() => {
+                            b.put("32", ", all work is saved");
+                        }
+                        None => {}
+                    }
+                    if let Some(why) = it.risk {
+                        b.put("33", &format!(" ⚠ Apps may need this: {why}"));
+                    }
+                }
+                Status::Deleting => {
+                    let (freed, of) = (human(it.freed), human(it.bytes.unwrap_or(0).max(it.freed)));
+                    b.put("33", &format!(" Freeing its space: {freed} of {of}"));
+                }
+                Status::Pending => {
+                    b.put("32", " Removed. Its space is being freed in the background");
+                }
+                Status::GoneAlong => {
+                    b.put("32", " Gone with the folder it was in");
+                }
+                Status::Deleted if self.opts.world == World::DryRun => {
+                    b.put("32", " Would have been deleted (dry run)");
+                }
+                Status::Deleted => {
+                    b.put("32", " Deleted, and its space is free");
+                }
+                Status::Failed(e) => {
+                    b.put("31", &format!(" Could not be deleted: {e}"));
+                }
+            }
+            [a.text, b.text]
+        }
+
+        fn question(&self, batch: &[(usize, Request)]) -> String {
+            let what = match batch {
+                [(_, one)] => self.full_path(&one.path),
+                _ => folders(batch.len()),
+            };
+            let bytes = batch.iter().filter_map(|b| self.items[b.0].bytes);
+            let bytes: u64 = bytes.sum();
+            let size = match self.opts.no_size {
+                true => String::new(),
+                false => format!(" ({})", human(bytes)),
+            };
+            let dry = match self.opts.world {
+                World::Disk => "",
+                World::DryRun => " (dry run)",
+                World::Demo => " (demo)",
+            };
+            format!("Delete {what}{size}?{dry}")
+        }
+
+        /// The bottom line: the keys that matter now, and what they will do.
+        fn keys(&self, compact: bool, cols: usize) -> String {
+            let hint = |l: &mut Line, key: &str, what: &str| {
+                let gap = if l.used == 0 { " " } else { "   " };
+                if width(gap) + width(key) + 1 + width(what) <= l.room() {
+                    l.put("", gap).put("1;36", key).put("", &format!(" {what}"));
+                }
+            };
+            match &self.prompt {
+                Prompt::Filter(t) => self.sides(
+                    cols,
+                    |l| {
+                        l.put("1;36", " / ").put("1", t).put("", "▏");
+                    },
+                    |r| {
+                        hint(r, "enter", "keep");
+                        hint(r, "esc", "clear");
+                    },
+                ),
+                Prompt::Confirm(batch) => {
+                    let mut l = self.line(cols);
+                    if compact {
+                        let room = cols.saturating_sub(18);
+                        l.put(
+                            "1;31",
+                            &trunc_right(&format!(" {}", self.question(batch)), room),
+                        );
+                    }
+                    hint(&mut l, "y", "delete");
+                    hint(&mut l, "n", "cancel");
+                    l.text
+                }
+                Prompt::Help => {
+                    let mut l = self.line(cols);
+                    hint(&mut l, "any key", "back to the list");
+                    l.text
+                }
+                Prompt::None if self.quitting && self.deleting() > 0 => {
+                    let mut l = self.line(cols);
+                    let what = folders(self.deleting());
+                    l.put("33", &format!(" Leaving: {what} go on in the background…"));
+                    l.text
+                }
+                Prompt::None => self.sides(
+                    cols,
+                    |l| {
+                        match self.step {
+                            Step::Kinds => {
+                                if !self.chosen.is_empty() {
+                                    hint(l, "enter", "next");
+                                }
+                                hint(l, "space", "choose");
+                                hint(l, "↑↓", "move");
+                                hint(l, "a", "all");
+                                hint(l, "←→", "fold");
+                                return hint(l, "q", "quit");
+                            }
+                            Step::Amount => {
+                                hint(l, "enter", "next");
+                                hint(l, "esc", "back");
+                                hint(l, "↑↓", "move");
+                                return hint(l, "q", "quit");
+                            }
+                            Step::List => {}
+                        }
+                        let selected = self.selected_ids().len();
+                        let current = self.order.get(self.cursor).map(|&i| &self.items[i].status);
+                        if self.only.is_some() {
+                            if selected > 0 {
+                                hint(l, "enter", &format!("delete {selected}"));
+                            }
+                            if current == Some(&Status::Idle) {
+                                hint(l, "space", "choose");
+                            }
+                            hint(l, "↑↓", "move");
+                            hint(l, "a", "all");
+                            hint(l, "/", "filter");
+                            hint(l, "s", "sort");
+                            hint(l, "esc", "back");
+                            return hint(l, "q", "quit");
+                        }
+                        hint(l, "↑↓", "move");
+                        if selected > 0 {
+                            hint(l, "space", &format!("delete {selected} selected"));
+                        } else if current == Some(&Status::Idle) {
+                            hint(l, "space", "delete this");
+                        }
+                        hint(l, "t", "select");
+                        hint(l, "a", "all");
+                        hint(l, "/", "filter");
+                        hint(l, "s", "sort");
+                        hint(l, "esc", "back");
+                        hint(l, "q", "quit");
+                    },
+                    |r| {
+                        if self.step == Step::List {
+                            hint(r, "?", "help");
+                        }
+                    },
+                ),
+            }
+        }
+
+        /// The whole screen as lines, none wider than `cols`.
+        fn frame(&mut self, rows: usize, cols: usize) -> Vec<String> {
+            let compact = rows < 16; // little room: the list matters most
+            let activity = self.activity(cols);
+            let bold = |text: &str| {
+                let mut l = self.line(cols);
+                l.put("1", text);
+                l.text
+            };
+            let mut out = vec![self.title(cols)];
+            if !compact {
+                out.push(self.stepper(cols));
+            }
+            if rows >= 22 {
+                out.push(String::new());
+            }
+            match self.step {
+                Step::Kinds => out.push(bold(" What do you want to clean up?")),
+                Step::Amount => out.push(bold(" How much of it should go?")),
+                // the warning must be read, also when there is no room for the details
+                Step::List if compact && matches!(self.prompt, Prompt::Confirm(_)) => {
+                    let [_, warning] = self.details(cols);
+                    out.push(warning);
+                }
+                Step::List if compact => out.extend(activity.clone().or(Some(self.totals(cols)))),
+                Step::List => out.push(self.totals(cols)),
+            }
+            if !compact {
+                out.push(activity.unwrap_or_default());
+            }
+            if self.step == Step::List {
+                out.push(match &self.prompt {
+                    Prompt::Help => bold(" KEYS"),
+                    _ => self.heading(&self.columns(cols), cols),
+                });
+            }
+            let foot = if compact { 1 } else { 4 };
+            self.list_h = rows.saturating_sub(out.len() + foot).max(1);
+            let mut body = match self.step {
+                Step::Kinds => self.kinds_body(self.list_h, cols),
+                Step::Amount => self.amount_body(self.list_h, cols),
+                Step::List => self.list(self.list_h, cols),
+            };
+            body.resize(self.list_h, String::new());
+            out.append(&mut body);
+            if !compact {
+                let n = self.order.len();
+                let order = match self.sort {
+                    Sort::Size => "largest first",
+                    Sort::Path => "by path",
+                    Sort::Age => "oldest first",
+                    Sort::None => "in the order found",
+                };
+                let listed = matches!(self.prompt, Prompt::None | Prompt::Filter(_));
+                let mut l = self.line(cols);
+                if self.step == Step::List && listed && n > 0 {
+                    let last = (self.scroll + self.list_h).min(n);
+                    let first = self.scroll + 1;
+                    l.put("2", &format!("── {first}–{last} of {n}, {order} "));
+                }
+                l.put("2", &"─".repeat(l.room()));
+                out.push(l.text);
+                out.extend(match self.step {
+                    Step::List => self.details(cols),
+                    _ => self.step_details(cols),
+                });
+            }
+            out.push(self.keys(compact, cols));
+            out.truncate(rows);
+            out
+        }
+
+        fn draw(&mut self, (rows, cols): (usize, usize), out: &mut impl Write) {
+            // ?2026: terminals that know it show the frame in one go, without flicker.
+            let mut s = String::from("\x1b[?2026h\x1b[H");
+            for (i, line) in self.frame(rows, cols).iter().enumerate() {
+                s.push_str(if i == 0 { "\x1b[2K" } else { "\r\n\x1b[2K" });
+                s.push_str(line);
+            }
+            s.push_str("\x1b[?2026l");
+            let _ = out.write_all(s.as_bytes());
+            let _ = out.flush();
         }
     }
 
-    let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
-    let _ = out.flush();
-    if let Some(s) = saved {
-        stty(&[&s]);
+    #[derive(Clone, Copy, PartialEq)]
+    enum Step {
+        /// 1: which types of folders
+        Kinds,
+        /// 2: safe, unsafe or manual
+        Amount,
+        /// 3: the folders themselves
+        List,
     }
-    if !ui.scanning && !ui.opts.no_size && !ui.opts.no_cache {
-        let measured: Vec<(PathBuf, u64, u64)> = ui
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Amount {
+        Safe,
+        Unsafe,
+        Manual,
+    }
+
+    const AMOUNTS: [Amount; 3] = [Amount::Safe, Amount::Unsafe, Amount::Manual];
+
+    /// Types that are chosen together in step 1.
+    struct Group {
+        name: &'static str,
+        about: &'static str,
+        kinds: Vec<Kind>,
+        open: bool,
+        /// one type, that is the group itself: no rows below it
+        solo: bool,
+        /// listed also when nothing was found
+        always: bool,
+    }
+
+    #[derive(Clone, PartialEq)]
+    enum KindRow {
+        Group(usize),
+        Kind(Kind),
+    }
+
+    /// The groups of step 1. The first one is chosen from the start.
+    fn groups(o: &Opts) -> Vec<Group> {
+        let kinds = |ts: &[Target]| -> Vec<Kind> {
+            ts.iter()
+                .map(|t| Kind::Folder(String::from_utf8_lossy(&t.name).into_owned()))
+                .collect()
+        };
+        let group = |name, about, kinds| Group {
+            name,
+            about,
+            kinds,
+            open: true,
+            solo: false,
+            always: false,
+        };
+        let all = kinds(&o.targets);
+        let mut groups = if o.targets_from != TargetsFrom::Default {
+            let about = "The types given on the command line";
+            vec![group("All types", about, all)]
+        } else {
+            let default = kinds(&profile_targets("node").unwrap());
+            let more = all.into_iter().filter(|k| !default.contains(k)).collect();
+            let about = "JavaScript and TypeScript folders that an install or a build brings back";
+            let default = group("Default", about, default);
+            let about = "Build and cache folders of Python, Rust, Java, Swift and others";
+            vec![default, group("Other languages", about, more)]
+        };
+        groups[0].always = true;
+        if o.worktrees {
+            let about = "Whole git worktrees, not only their build folders. Branches are kept";
+            let mut trees = group("Worktrees", about, vec![Kind::Worktree]);
+            (trees.solo, trees.always) = (true, true);
+            groups.insert(1, trees);
+        }
+        groups
+    }
+
+    /// Which languages a type belongs to.
+    fn about_kind(kind: &str) -> String {
+        let of: Vec<&str> = PROFILES
+            .iter()
+            .filter(|p| p.2.iter().any(|e| parse_entry(e).name == kind.as_bytes()))
+            .map(|p| p.1.trim_end_matches(" (default)"))
+            .collect();
+        of.join(", ")
+    }
+
+    /// The part of `lines` that fits in `h`, with line `at` in it.
+    fn window(mut lines: Vec<String>, at: usize, h: usize) -> Vec<String> {
+        let from = (at + 1).saturating_sub(h);
+        lines.drain(..from);
+        lines.truncate(h);
+        lines
+    }
+
+    /// The columns of the list that fit; a width of 0 leaves the column out.
+    struct Columns {
+        bar: usize,
+        age: bool,
+        folder: usize,
+        /// the size a full bar stands for
+        biggest: u64,
+    }
+
+    const MANUAL_KEYS: &[(&str, &str)] = &[
+        (
+            "space  d  del",
+            "delete this folder now, or the selected ones if there are any",
+        ),
+        ("t", "select or unselect this folder"),
+    ];
+
+    const CHECKLIST_KEYS: &[(&str, &str)] = &[
+        ("space  t", "choose or unchoose this folder"),
+        ("enter  d  del", "delete what is chosen, after a question"),
+    ];
+
+    const KEYS: &[(&str, &str)] = &[
+        ("↑ ↓  k j", "move"),
+        ("PgUp PgDn", "move a page"),
+        ("g G", "first / last"),
+        ("a", "select or unselect everything in the list"),
+        ("/", "filter by path"),
+        ("s", "sort by size, path, age or in the order found"),
+        ("o", "open the project in the file manager"),
+        ("esc  ←", "clear the filter, or go back a step"),
+        (
+            "q",
+            "quit; space still being freed goes on in the background",
+        ),
+    ];
+
+    fn name_of(p: &Path) -> String {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn folders(n: usize) -> String {
+        format!("{n} folder{}", if n == 1 { "" } else { "s" })
+    }
+
+    fn age_text(mtime: u64) -> String {
+        let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+        match now_secs().saturating_sub(mtime) / 86400 {
+            0 => "today".into(),
+            d @ 1..=59 => count(d, "day"),
+            d @ 60..=729 => count(d / 30, "month"),
+            d => count(d / 365, "year"),
+        }
+    }
+
+    fn short_time(d: Duration) -> String {
+        match d.as_millis() {
+            ms @ 0..=999 => format!("{ms} ms"),
+            _ => format!("{:.1} s", d.as_secs_f64()),
+        }
+    }
+
+    // Only these two know whether the folders are real.
+
+    fn scan_world(opts: Arc<Opts>, tx: Sender<Event>) {
+        match opts.world {
+            World::Demo => demo::scan(opts, tx),
+            World::Disk | World::DryRun => start_scan(opts, tx),
+        }
+    }
+
+    /// Delete `batch`, whose folders have these `sizes`, all at once: selecting everything is as
+    /// fast as `delete-all`.
+    fn delete(opts: Arc<Opts>, batch: Batch, sizes: Vec<u64>, tx: Sender<Event>) {
+        let (ids, requests): (Vec<usize>, Vec<Request>) = batch.into_iter().unzip();
+        thread::spawn(move || match opts.world {
+            World::Demo => {
+                let paths = requests.into_iter().map(|r| r.path);
+                for (id, (path, bytes)) in ids.into_iter().zip(paths.zip(sizes)) {
+                    demo::delete(id, &path, bytes, &tx);
+                }
+            }
+            World::DryRun => {
+                thread::sleep(Duration::from_millis(300));
+                for (id, bytes) in ids.into_iter().zip(sizes) {
+                    let _ = tx.send(Event::Freed(id, bytes));
+                    let _ = tx.send(Event::Deleted(id, Ok(())));
+                }
+            }
+            World::Disk => delete_paths(&opts, &requests, false, &mut |ev| {
+                let _ = tx.send(match ev {
+                    Event::Freed(i, b) => Event::Freed(ids[i], b),
+                    Event::Deleted(i, r) => Event::Deleted(ids[i], r),
+                    Event::Pending(i) => Event::Pending(ids[i]),
+                    _ => return,
+                });
+            }),
+        });
+    }
+
+    pub fn run(opts: Arc<Opts>) -> i32 {
+        leave_on_signals();
+        let saved = stty(&["-g"]);
+        stty(&[
+            "-icanon", "-echo", "-isig", "-ixon", "min", "1", "time", "0",
+        ]);
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J");
+
+        let (tx, rx): (Sender<Event>, Receiver<Event>) = channel();
+        {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut stdin = io::stdin().lock();
+                let mut b = [0u8; 64];
+                while let Ok(n) = stdin.read(&mut b) {
+                    if n == 0 || tx.send(Event::Key(b[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        scan_world(opts.clone(), tx.clone());
+
+        let mut ui = Tui::new(opts, tx);
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut dirty = true;
+        let mut size = term_size();
+        let mut signalled = false;
+        loop {
+            let first = match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let mut urgent = false;
+            let mut need_sort = false;
+            for ev in first
+                .into_iter()
+                .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+            {
+                let redraw = ui.apply(ev);
+                urgent |= redraw.now;
+                need_sort |= redraw.sort;
+                dirty = true;
+            }
+            // A closed terminal or `kill` leaves like `q` does.
+            signalled |= !ui.quitting && LEAVE.load(SeqCst);
+            ui.quitting |= signalled;
+            if ui.quitting {
+                LEAVE.store(true, SeqCst); // what is still being freed goes on in the background
+                if ui.deleting() == 0 {
+                    break;
+                }
+            }
+            if need_sort {
+                ui.resort();
+            }
+            if ui.scanning || ui.deleting() > 0 {
+                dirty = true; // keep the spinner moving
+            }
+            if term_size() != size {
+                size = term_size();
+                let _ = out.write_all(b"\x1b[2J");
+                dirty = true;
+                urgent = true;
+            }
+            if dirty && (urgent || last_draw.elapsed() >= Duration::from_millis(50)) {
+                ui.draw(size, &mut out);
+                last_draw = Instant::now();
+                dirty = false;
+            }
+        }
+
+        let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
+        if let Some(s) = saved {
+            stty(&[&s]);
+        }
+        if !ui.scanning && !ui.opts.no_size && !ui.opts.no_cache {
+            let measured: Vec<(PathBuf, u64, u64)> = ui
+                .items
+                .iter()
+                .filter(|i| i.status == Status::Idle && !i.path.as_os_str().is_empty())
+                .filter_map(|i| i.bytes.map(|b| (i.path.clone(), i.sig, b)))
+                .collect();
+            cache::save(&ui.opts.root, &measured);
+        }
+        let n_deleted = ui
             .items
             .iter()
-            .filter(|i| i.status == Status::Idle && !i.path.as_os_str().is_empty())
-            .filter_map(|i| i.bytes.map(|b| (i.path.clone(), i.sig, b)))
-            .collect();
-        cache::save(&ui.opts.root, &measured);
-    }
-    let n_deleted = ui
-        .items
-        .iter()
-        .filter(|i| matches!(i.status, Status::Deleted | Status::Pending))
-        .count();
-    let pending = ui.items.iter().any(|i| i.status == Status::Pending);
-    // Not println!: that panics when the terminal is gone.
-    let _ = writeln!(
-        out,
-        "purgeon: deleted {n_deleted} folder(s), freed {}{}.",
-        human(ui.freed),
-        if ui.opts.demo {
-            " (demo: nothing was)"
-        } else if ui.opts.dry_run {
-            " (dry run)"
-        } else if pending {
-            "; the rest is being freed in the background"
-        } else {
-            ""
+            .filter(|i| matches!(i.status, Status::Deleted | Status::Pending))
+            .count();
+        let pending = ui.items.iter().any(|i| i.status == Status::Pending);
+        // Not println!: that panics when the terminal is gone.
+        let _ = writeln!(
+            out,
+            "purgeon: deleted {n_deleted} folder(s), freed {}{}.",
+            human(ui.freed()),
+            match ui.opts.world {
+                World::Demo => " (demo: nothing was)",
+                World::DryRun => " (dry run)",
+                World::Disk if pending => "; the rest is being freed in the background",
+                World::Disk => "",
+            }
+        );
+        match signalled {
+            true => 130,
+            false => 0,
         }
-    );
-    match signalled {
-        true => 130,
-        false => 0,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A TUI over folders that do not exist; `(path, bytes)` below /work.
+        fn tui(found: &[(&str, u64)]) -> Tui {
+            let mut o = base_opts(true);
+            o.root = PathBuf::from("/work");
+            let mut ui = Tui::new(Arc::new(o), std::sync::mpsc::channel().0);
+            (ui.home, ui.color) = (Some("/work/me".into()), true);
+            ui.step = Step::List;
+            for (id, (path, bytes)) in found.iter().enumerate() {
+                let path = Path::new("/work").join(path);
+                let mtime = Some(now_secs() - 86400 * 40 * id as u64);
+                find(&mut ui, id, path, *bytes, mtime);
+                ui.chosen.insert(ui.items[id].kind.clone());
+            }
+            ui.scanning = false;
+            ui.resort();
+            ui
+        }
+
+        /// What a scan sends for one folder.
+        fn find(ui: &mut Tui, id: usize, path: PathBuf, bytes: u64, mtime: Option<u64>) {
+            ui.apply(Event::Found(id, path.clone(), 0));
+            ui.apply(Event::Known(id, path, 0, bytes, mtime));
+        }
+
+        /// The text of a screen, without its styling.
+        fn plain(lines: &[String]) -> Vec<String> {
+            let strip = |l: &String| {
+                let mut parts = l.split('\x1b');
+                let mut out = parts.next().unwrap().to_string();
+                for p in parts {
+                    assert!(p.starts_with('['), "a stray escape in {l:?}");
+                    out += p.split_once('m').expect("only styling inside a line").1;
+                }
+                out
+            };
+            lines.iter().map(strip).collect()
+        }
+
+        fn screen(ui: &mut Tui, rows: usize, cols: usize) -> String {
+            plain(&ui.frame(rows, cols)).join("\n")
+        }
+
+        fn under_cursor(ui: &Tui) -> String {
+            display_path(&ui.opts.root, &ui.items[ui.order[ui.cursor]].path)
+        }
+
+        const FOUND: &[(&str, u64)] = &[
+            ("me/shop/node_modules", 3 << 30),
+            ("räksmörgås/node_modules", 200 << 20),
+            ("ra\u{308}ka/.next", 90 << 20),
+            (
+                "日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules",
+                7 << 20,
+            ),
+            ("evil\x1b[2J\u{202e}\n/node_modules", 5000),
+            ("node_modules", 10),
+            ("emoji 🎉🎉/storybook-static", 0),
+        ];
+
+        #[test]
+        fn every_screen_fits_every_terminal() {
+            type Change = fn(&mut Tui);
+            let changes: &[Change] = &[
+                |_| {},
+                |ui| ui.step = Step::Kinds,
+                |ui| (ui.step, ui.scanning) = (Step::Kinds, true),
+                |ui| (ui.step, ui.at_kind) = (Step::Kinds, KindRow::Group(1)),
+                |ui| ui.step = Step::Amount,
+                |ui| {
+                    ui.step = Step::Amount;
+                    ui.handle_keys(b"u");
+                },
+                |ui| ui.handle_keys(b"tttt"),
+                |ui| ui.handle_keys(b"a "),
+                |ui| ui.handle_keys(b"?"),
+                |ui| ui.handle_keys("/räk".as_bytes()),
+                |ui| ui.handle_keys(b"/no such folder"),
+                |ui| ui.handle_keys(b"sG"),
+                |ui| {
+                    ui.items[0].status = Status::Deleting;
+                    ui.items[0].freed = 1 << 30;
+                    ui.items[1].status = Status::Deleted;
+                    ui.items[2].status = Status::Pending;
+                    ui.items[3].status = Status::Failed("Permission denied (os error 13)".into());
+                    ui.items[4].risk = Some("for a test");
+                },
+                |ui| {
+                    ui.scanning = true;
+                    ui.items.iter_mut().for_each(|i| i.bytes = None);
+                },
+                |ui| {
+                    ui.items.clear();
+                    ui.resort();
+                },
+            ];
+            for (n, change) in changes.iter().enumerate() {
+                for color in [true, false] {
+                    for rows in [1, 2, 3, 5, 8, 12, 15, 16, 21, 22, 24, 40] {
+                        for cols in
+                            (1..14).chain([20, 43, 44, 59, 60, 71, 72, 80, 99, 100, 130, 200])
+                        {
+                            let mut ui = tui(FOUND);
+                            make_tree(&mut ui, 3, worktree::Work::Unsaved("git\x1b".into()));
+                            ui.color = color;
+                            change(&mut ui);
+                            let lines = ui.frame(rows, cols);
+                            assert!(lines.len() <= rows, "{n}: {rows}x{cols}");
+                            for l in plain(&lines) {
+                                assert!(width(&l) <= cols, "{n}: {rows}x{cols}: {l:?}");
+                                assert!(!l.contains(char::is_control), "{n}: {l:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_row_under_the_cursor_is_always_on_screen() {
+            let many: Vec<(String, u64)> = (0..50)
+                .map(|i| (format!("p{i:02}/target"), 99 - i))
+                .collect();
+            let many: Vec<(&str, u64)> = many.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+            for rows in [5, 10, 24] {
+                let mut ui = tui(&many);
+                for key in [
+                    "G", "k", "u", "j", "g", "\x04", "\x1b[6~", "\x1b[5~", "\x1b[F", "\x1b[H",
+                ] {
+                    screen(&mut ui, rows, 80);
+                    ui.handle_keys(key.as_bytes());
+                    let s = screen(&mut ui, rows, 80);
+                    let row = s.lines().find(|l| l.starts_with('▸')).expect(&s);
+                    let project = under_cursor(&ui);
+                    assert!(
+                        row.contains(project.trim_end_matches("/target")),
+                        "{key:?}: {s}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn the_screen_says_what_space_will_do() {
+            let mut ui = tui(FOUND);
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("space delete this"), "{s}");
+            assert!(s.contains("~/shop/node_modules"), "{s}");
+            ui.handle_keys(b"tt");
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("space delete 2 selected"), "{s}");
+            assert!(s.contains("● 2 selected, 3.2 GB"), "{s}");
+            ui.handle_keys(b" ");
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("Delete 2 folders (3.2 GB)?"), "{s}");
+            assert!(s.contains("shop") && s.contains("räksmörgås"), "{s}");
+            assert!(!s.contains("storybook"), "only what will be deleted: {s}");
+            ui.handle_keys(b"n");
+            assert!(ui.items.iter().all(|i| i.status == Status::Idle));
+            assert_eq!(ui.selected_ids().len(), 2, "cancelling keeps the selection");
+        }
+
+        #[test]
+        fn a_long_delete_question_says_how_many_do_not_fit() {
+            let many: Vec<String> = (0..50).map(|i| format!("p{i:02}/target")).collect();
+            let many: Vec<(&str, u64)> = many.iter().map(|p| (p.as_str(), 1 << 20)).collect();
+            let mut ui = tui(&many);
+            ui.handle_keys(b"a ");
+            let s = screen(&mut ui, 24, 80);
+            let listed = s.lines().filter(|l| l.contains(" target ")).count();
+            let more = format!("… and {} more, {}.0 MB", 50 - listed, 50 - listed);
+            assert!(listed > 5 && s.contains(&more), "{s}");
+        }
+
+        #[test]
+        fn while_searching_the_cursor_stays_with_its_folder() {
+            let mut o = base_opts(true);
+            (o.root, o.world) = ("/work".into(), World::DryRun);
+            let mut ui = Tui::new(Arc::new(o), channel().0);
+            (ui.step, ui.scanning) = (Step::List, true);
+            ui.chosen.insert(Kind::Folder("target".into()));
+            for (path, bytes) in [
+                ("small/target", 1),
+                ("big/target", 100),
+                ("huge/target", 1000),
+            ] {
+                let path = Path::new("/work").join(path);
+                let id = ui.items.len();
+                find(&mut ui, id, path, bytes, None);
+                ui.resort();
+                assert_eq!(under_cursor(&ui), "small/target");
+            }
+            // So space deletes what it was aimed at, however the list moves meanwhile.
+            ui.handle_keys(b" ");
+            let deleting = |i: &Item| i.status == Status::Deleting;
+            let which: Vec<bool> = ui.items.iter().map(deleting).collect();
+            assert_eq!(which, [true, false, false]);
+        }
+
+        #[test]
+        fn the_filter_takes_any_letter_and_the_arrows_still_move() {
+            let mut ui = tui(FOUND);
+            ui.handle_keys("/RÄKx\x7f".as_bytes());
+            assert_eq!(ui.filter, "RÄK");
+            assert_eq!(under_cursor(&ui), "räksmörgås/node_modules");
+            ui.handle_keys(b"\x7f\x7f\x7fnode\x1b[B");
+            assert!(matches!(ui.prompt, Prompt::Filter(_)));
+            assert_eq!(
+                under_cursor(&ui),
+                "日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules"
+            );
+            ui.handle_keys(b"\r");
+            assert!(matches!(ui.prompt, Prompt::None));
+            assert_eq!(ui.order.len(), 5);
+            ui.handle_keys(b"\x1b");
+            assert!(ui.filter.is_empty() && ui.step == Step::List);
+            ui.handle_keys(b"\x1b");
+            assert!(ui.step == Step::Amount);
+        }
+
+        #[test]
+        fn the_bar_keeps_its_color_under_the_cursor() {
+            let mut ui = tui(FOUND);
+            let mut row = |change: fn(&mut Tui)| {
+                change(&mut ui);
+                let lines = ui.frame(24, 100);
+                let row = lines.iter().find(|l| l.contains('▸'));
+                row.expect("a cursor").clone()
+            };
+            let list = row(|_| {});
+            assert!(list.contains("\x1b[45;7m█"), "{list:?}");
+            let freeing = row(|ui| {
+                ui.items[0].status = Status::Deleting;
+                ui.items[0].freed = 2 << 30;
+            });
+            assert!(freeing.contains("\x1b[42;7m█"), "{freeing:?}");
+            ui.items[0].status = Status::Idle;
+            (ui.step, ui.at_kind) = (
+                Step::Kinds,
+                KindRow::Kind(Kind::Folder("node_modules".into())),
+            );
+            let mut row = |color, key: &[u8]| {
+                ui.color = color;
+                ui.handle_keys(key);
+                let lines = ui.frame(24, 100);
+                let row = lines.iter().find(|l| l.contains('▸'));
+                row.expect("a cursor").clone()
+            };
+            assert!(row(true, b"").contains("\x1b[45;7m█"));
+            assert!(row(true, b" ").contains("\x1b[100;7m█"), "not chosen");
+            assert!(row(false, b" ").contains("\x1b[7m█"), "NO_COLOR");
+        }
+
+        #[test]
+        fn text_is_cut_by_columns() {
+            assert_eq!(width("a\u{308}日🎉"), 5);
+            assert_eq!(trunc_left("abc日本", 5), "…日本");
+            assert_eq!(trunc_left("abc日本", 4), "…本");
+            assert_eq!(trunc_right("日本abc", 4), "日…");
+            assert_eq!(trunc_right("abc", 0), "");
+            assert_eq!(bar(1, 1_000_000, 4), ("▏".into(), 3));
+            assert_eq!(bar(9, 9, 4), ("████".into(), 0));
+            assert_eq!(bar(0, 0, 4), ("".into(), 4));
+            let ago = |days: u64| age_text(now_secs() - days * 86400);
+            assert_eq!([ago(0), ago(1), ago(59)], ["today", "1 day", "59 days"]);
+            assert_eq!(
+                [ago(60), ago(729), ago(730)],
+                ["2 months", "24 months", "2 years"]
+            );
+        }
+
+        fn make_tree(ui: &mut Tui, id: usize, work: worktree::Work) {
+            let tree = worktree::Worktree {
+                path: ui.items[id].path.clone(),
+                repo: "/work/.git".into(),
+                branch: Some("fix/räk".to_string()),
+                mtime: ui.items[id].mtime,
+            };
+            ui.apply(Event::Worktree(id, tree));
+            ui.apply(Event::Checked(id, work));
+            ui.chosen.insert(Kind::Worktree);
+            ui.resort();
+        }
+
+        #[test]
+        fn step_1_starts_with_the_default_chosen() {
+            let mut o = base_opts(true);
+            o.targets = profile_targets("all").unwrap();
+            o.worktrees = true;
+            let mut ui = Tui::new(Arc::new(o), std::sync::mpsc::channel().0);
+            ui.scanning = false;
+            for (path, bytes) in [
+                ("/a/node_modules", 100),
+                ("/a/.next", 200),
+                ("/b/target", 400),
+            ] {
+                let id = ui.items.len();
+                find(&mut ui, id, path.into(), bytes, None);
+            }
+            let s = screen(&mut ui, 24, 100);
+            for row in [
+                "▼ ● Default ",
+                "├─ ● .next ",
+                "└─ ● node_modules ",
+                "○ Worktrees ",
+                "▼ ○ Other languages",
+                "└─ ○ target ",
+                "300 B in 2 folders chosen",
+                "enter next",
+            ] {
+                assert!(s.contains(row), "{row:?}: {s}");
+            }
+            // one type less, and one from outside the default
+            ui.handle_keys(b"j jjj ");
+            let s = screen(&mut ui, 24, 100);
+            for row in [
+                "▼ ◐ Default ",
+                "├─ ○ .next ",
+                "● Other languages",
+                "500 B in 2 folders chosen",
+            ] {
+                assert!(s.contains(row), "{row:?}: {s}");
+            }
+            // folded, the group still counts
+            ui.handle_keys(b"\x1b[D");
+            let s = screen(&mut ui, 24, 100);
+            assert!(
+                s.contains("▶ ● Other languages") && !s.contains(" target "),
+                "{s}"
+            );
+            ui.handle_keys(b"aa");
+            assert!(ui.chosen.is_empty());
+            ui.handle_keys(b"\r");
+            assert!(ui.step == Step::Kinds, "nothing chosen: nowhere to go");
+            ui.handle_keys(b"a\r");
+            assert!(ui.step == Step::Amount);
+            ui.handle_keys(b"\x1b");
+            assert!(ui.step == Step::Kinds && !ui.quitting);
+        }
+
+        #[test]
+        fn enter_enter_asks_about_exactly_the_safe_folders() {
+            use worktree::Work::*;
+            let mut ui = tui(&[
+                ("new/node_modules", 1),
+                ("old/node_modules", 2),
+                ("risky/node_modules", 4),
+                ("saved", 8),
+                ("saved/node_modules", 7),
+                ("unsaved", 16),
+                ("unsaved/node_modules", 15),
+                ("unchecked", 32),
+                ("undated/node_modules", 64),
+            ]);
+            ui.items[2].risk = Some("for a test");
+            ui.items[8].mtime = None;
+            make_tree(&mut ui, 3, Saved);
+            make_tree(&mut ui, 5, Unsaved("1 file not committed".into()));
+            make_tree(&mut ui, 7, Checking);
+            let sorted = |mut v: Vec<usize>| {
+                v.sort();
+                v
+            };
+            assert_eq!(sorted(ui.preset(Amount::Safe)), [1, 3, 6]);
+            assert_eq!(sorted(ui.preset(Amount::Unsafe)), [0, 1, 3, 5, 7, 8]);
+
+            (ui.step, ui.scanning) = (Step::Kinds, true);
+            ui.handle_keys(b"\r\r");
+            assert!(
+                ui.step == Step::Amount,
+                "not before everything is found and checked"
+            );
+            ui.scanning = false;
+            ui.handle_keys(b"\r");
+            assert!(matches!(ui.prompt, Prompt::None), "first the checklist");
+            assert_eq!(sorted(ui.selected_ids()), [1, 3, 6]);
+            assert_eq!(sorted(ui.order.clone()), [1, 3, 6]);
+            // largest first: unsaved/node_modules, saved, old/node_modules
+            ui.handle_keys(b" j "); // space only chooses
+            assert_eq!(ui.selected_ids(), [1]);
+            ui.handle_keys(b"k "); // and chooses again
+            assert_eq!(sorted(ui.selected_ids()), [1, 6]);
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("17 B in 2 of 3 folders will be deleted"), "{s}");
+            assert!(s.contains("enter delete 2 "), "{s}");
+            ui.handle_keys(b"\r");
+            assert_eq!(sorted(asked(&ui)), [1, 6]);
+            ui.handle_keys(b"n");
+            assert_eq!(
+                sorted(ui.selected_ids()),
+                [1, 6],
+                "no: back to the checklist"
+            );
+            ui.handle_keys(b"aa\r");
+            assert!(matches!(ui.prompt, Prompt::None), "nothing chosen");
+            assert!(ui.items.iter().all(|i| i.status == Status::Idle));
+
+            ui.handle_keys(b"\x1bu\r");
+            ui.handle_keys(b"\x1b");
+            ui.handle_keys(b"u\r");
+            assert_eq!(
+                sorted(asked(&ui)[..2].to_vec()),
+                [5, 7],
+                "what loses work goes first"
+            );
+            for (rows, cols) in [(24, 100), (10, 40)] {
+                let s = screen(&mut ui, rows, cols);
+                assert!(s.contains("2 folders have unsaved work"), "{s}");
+            }
+            // Manual starts from nothing selected, or its space would delete all of these.
+            ui.handle_keys(b"n");
+            ui.handle_keys(b"\x1b");
+            ui.handle_keys(b"m");
+            assert!(ui.only.is_none() && ui.order.len() == 8);
+            assert!(ui.selected_ids().is_empty());
+        }
+
+        /// What the question on screen is about.
+        fn asked(ui: &Tui) -> Vec<usize> {
+            match &ui.prompt {
+                Prompt::Confirm(batch) => batch.iter().map(|b| b.0).collect(),
+                _ => panic!("no question"),
+            }
+        }
+
+        /// The unsaved work that a yes would agree to lose.
+        fn agreed(ui: &Tui) -> Vec<Option<String>> {
+            let Prompt::Confirm(batch) = &ui.prompt else {
+                panic!("no question");
+            };
+            let agreed = |r: &Request| match &r.grounds {
+                Grounds::Worktree { agreed } => agreed.clone(),
+                g => panic!("not as a worktree: {g:?}"),
+            };
+            batch.iter().map(|b| agreed(&b.1)).collect()
+        }
+
+        #[test]
+        fn a_yes_only_agrees_to_what_the_question_said() {
+            use worktree::Work::*;
+            let mut ui = tui(&[("a", 1)]);
+            make_tree(&mut ui, 0, Checking);
+            ui.handle_keys(b" ");
+            assert_eq!(agreed(&ui), [None], "nobody knows yet what would be lost");
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("not checked yet, kept if there is any"), "{s}");
+            // git answers while the question is open: neither the question nor the yes changes
+            ui.apply(Event::Checked(0, Unsaved("3 files not committed".into())));
+            assert_eq!(agreed(&ui), [None]);
+            ui.handle_keys(b"n ");
+            assert_eq!(agreed(&ui), [Some("3 files not committed".into())]);
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("Unsaved work: 3 files not committed."), "{s}");
+        }
+
+        #[test]
+        fn a_build_folder_with_an_unsaved_worktree_in_it_is_asked_about() {
+            use worktree::Work::*;
+            let mut ui = tui(&[("old", 1), ("app/build", 10), ("app/build/site", 4)]);
+            make_tree(&mut ui, 2, Unsaved("1 file not committed".into()));
+            assert_eq!(ui.preset(Amount::Safe), [] as [usize; 0]);
+            assert_eq!(ui.preset(Amount::Unsafe), [0, 1], "the worktree goes along");
+            ui.handle_keys(b"g ");
+            assert_eq!(asked(&ui), [1], "one folder, but not without a question");
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("1 file not committed in worktree site"), "{s}");
+            ui.handle_keys(b"n");
+            ui.apply(Event::Checked(2, Saved));
+            assert_eq!(ui.preset(Amount::Safe), [1]);
+            ui.gone(1, Status::Deleted);
+            assert!(ui.items[2].status == Status::GoneAlong);
+        }
+
+        #[test]
+        fn progress_only_counts_what_can_still_come() {
+            let mut ui = tui(&[("a/target", 100), ("b/target", 1000), ("c", 50), ("c/x", 9)]);
+            make_tree(&mut ui, 2, worktree::Work::Saved);
+            for it in ui.items.iter_mut().take(3) {
+                it.status = Status::Deleting;
+            }
+            assert_eq!((ui.deleting(), ui.freed(), ui.goal()), (3, 0, 1150));
+            ui.apply(Event::Freed(1, 10));
+            ui.apply(Event::Deleted(1, Err("Permission denied".into())));
+            assert_eq!((ui.deleting(), ui.freed(), ui.goal()), (2, 10, 160));
+            ui.apply(Event::Freed(2, 60)); // more than was measured
+            ui.apply(Event::Deleted(2, Ok(())));
+            assert_eq!((ui.deleting(), ui.freed(), ui.goal()), (1, 70, 170));
+            assert!(ui.items[3].status == Status::GoneAlong);
+        }
+
+        #[test]
+        fn filters_from_the_command_line_hold_in_the_tui() {
+            let mut o = base_opts(true);
+            (o.min_size, o.older_than_days) = (100, Some(30));
+            let mut ui = Tui::new(Arc::new(o), channel().0);
+            let days_ago = |d: u64| Some(now_secs() - d * 86400);
+            for (id, (bytes, mtime)) in [
+                (100, days_ago(30)),
+                (99, days_ago(30)),
+                (100, days_ago(29)),
+                (100, None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                find(
+                    &mut ui,
+                    id,
+                    format!("/{id}/node_modules").into(),
+                    bytes,
+                    mtime,
+                );
+            }
+            assert_eq!(ui.preset(Amount::Unsafe), [0]);
+            ui.gone(0, Status::Deleted);
+            ui.items[0].mtime = days_ago(0);
+            assert!(ui.visible(0), "a deleted folder stays in the list");
+        }
+
+        #[test]
+        fn worktrees_in_hidden_home_folders_are_offered_unless_apps_need_them() {
+            let home = std::env::var("HOME").unwrap();
+            let risk = |p: &str, what| risk_reason(&Path::new(&home).join(p), what);
+            for (path, worktree_too) in [
+                (".agents/worktrees/a", false),
+                (".vscode/extensions/a", true),
+                (".tool/lib/node_modules/a", true),
+                (".x/Some.app/a", true),
+                (".config/a", true),
+                ("Library/a", true),
+            ] {
+                assert!(risk(path, Subject::Folder).is_some(), "{path}");
+                let found = risk(path, Subject::Worktree).is_some();
+                assert_eq!(found, worktree_too, "{path}");
+            }
+        }
+
+        #[test]
+        fn unsaved_work_is_never_deleted_without_a_question() {
+            let mut ui = tui(&[("tree", 10), ("tree/node_modules", 9)]);
+            make_tree(&mut ui, 0, worktree::Work::Unsaved("x".into()));
+            for keys in ["g ", "gt "] {
+                ui.handle_keys(keys.as_bytes());
+                assert_eq!(asked(&ui), [0], "{keys}");
+                ui.handle_keys(b"n");
+            }
+            ui.handle_keys(b"a ");
+            // its node_modules goes along: one folder, counted once
+            let s = screen(&mut ui, 24, 100);
+            assert!(s.contains("Delete ") && s.contains("(10 B)?"), "{s}");
+            ui.handle_keys(b"n");
+            ui.gone(1, Status::Deleted);
+            assert_eq!(
+                ui.items[0].bytes,
+                Some(1),
+                "smaller without its node_modules"
+            );
+            ui.items[1].status = Status::Idle;
+            ui.gone(0, Status::Pending);
+            assert!(
+                ui.items[1].status == Status::GoneAlong,
+                "gone with its worktree"
+            );
+        }
     }
 }
 
@@ -6725,27 +7754,23 @@ mod demo {
         });
     }
 
-    /// Pretend to free `batch` (id, path, bytes), about 2 GB a second.
-    pub fn delete(batch: Vec<(usize, PathBuf, u64)>, tx: Sender<Event>) {
-        thread::spawn(move || {
-            for (id, path, bytes) in batch {
-                if path == Path::new(ROOT).join(STUCK) {
-                    let why = format!("{}: Permission denied (this is the demo)", path.display());
-                    let _ = tx.send(Event::Deleted(id, Err(why)));
-                    continue;
-                }
-                let mut left = bytes;
-                while left > 0 && !LEAVE.load(SeqCst) {
-                    thread::sleep(Duration::from_millis(20));
-                    let now = left.min(40 * MB);
-                    left -= now;
-                    let _ = tx.send(Event::Freed(id, now));
-                }
-                let _ = tx.send(match left {
-                    0 => Event::Deleted(id, Ok(())),
-                    _ => Event::Pending(id),
-                });
-            }
+    /// Pretend to free a folder, about 2 GB a second.
+    pub fn delete(id: usize, path: &Path, bytes: u64, tx: &Sender<Event>) {
+        if path == Path::new(ROOT).join(STUCK) {
+            let why = format!("{}: Permission denied (this is the demo)", path.display());
+            let _ = tx.send(Event::Deleted(id, Err(why)));
+            return;
+        }
+        let mut left = bytes;
+        while left > 0 && !LEAVE.load(SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+            let now = left.min(40 * MB);
+            left -= now;
+            let _ = tx.send(Event::Freed(id, now));
+        }
+        let _ = tx.send(match left {
+            0 => Event::Deleted(id, Ok(())),
+            _ => Event::Pending(id),
         });
     }
 }
@@ -6753,11 +7778,11 @@ mod demo {
 fn main() {
     raise_fd_limit();
     let opts = Arc::new(parse_args());
-    if opts.mode != Mode::Reap && !opts.dry_run {
+    if opts.mode != Mode::Reap && opts.world == World::Disk {
         trash::resume_leftovers(&opts);
     }
     let code = match opts.mode {
-        Mode::Tui => run_tui(opts),
+        Mode::Tui => tui::run(opts),
         Mode::Scan => run_scan(&opts),
         Mode::Delete => run_delete(&opts),
         Mode::DeleteAll => run_delete_all(&opts),
@@ -6880,6 +7905,19 @@ mod tests {
         out
     }
 
+    /// May `p` go, as a build folder or as any folder?
+    fn allowed<'a>(
+        o: &'a Arc<Opts>,
+        p: &Path,
+        any_dir: bool,
+    ) -> std::result::Result<(), NotDeletable<'a>> {
+        let request = Request {
+            path: p.to_path_buf(),
+            grounds: grounds(any_dir),
+        };
+        check_deletable(o, &request).map(drop)
+    }
+
     fn full(o: &Arc<Opts>) -> Result {
         run(o, Start::Scan(o.root.clone()))
     }
@@ -6910,6 +7948,7 @@ mod tests {
             new_hits: p.new_hits.clone(),
             deep: p.deep.clone(),
             repos: p.repos.clone(),
+            look: p.look.clone(),
         }
     }
 
@@ -7352,9 +8391,9 @@ mod tests {
         fs::create_dir_all(t.p("c")).unwrap();
         symlink(&nm, t.p("c/node_modules")).unwrap();
         let o = opts(&t, "node,rust");
-        assert!(check_deletable(&o, &nm, false).is_ok());
+        assert!(allowed(&o, &nm, false).is_ok());
         let why = |p: &Path| {
-            let e = check_deletable(&o, p, false).err();
+            let e = allowed(&o, p, false).err();
             e.map(|e| e.changed()).unwrap_or_default()
         };
         assert!(why(&t.p("c/node_modules")).contains("symlink"));
@@ -7363,8 +8402,8 @@ mod tests {
         assert!(why(&t.p("r/target")).contains("no longer")); // no Cargo.toml
         assert!(why(&t.p("r")).contains("no longer")); // not a target name
                                                        // `delete --force` may name any real directory, but never a symlink
-        assert!(check_deletable(&o, &t.p("r"), true).is_ok());
-        assert!(check_deletable(&o, &t.p("c/node_modules"), true).is_err());
+        assert!(allowed(&o, &t.p("r"), true).is_ok());
+        assert!(allowed(&o, &t.p("c/node_modules"), true).is_err());
     }
 
     #[test]
@@ -7385,12 +8424,16 @@ mod tests {
             .into_iter()
             .map(|(p, (b, m))| (p.clone(), cache::signature(&p), b, m))
             .collect();
-        index::save(&o, &st, 1234, &hits, &BTreeSet::new());
+        let repos = BTreeSet::from([t.p("a")]);
+        let changed = BTreeMap::from([(t.p("b/src"), 99)]);
+        index::save(&o, &st, 1234, &hits, &repos, &changed);
         let idx = index::load(&o).expect("index written");
         std::env::remove_var("XDG_CACHE_HOME");
         assert_eq!(idx.stamp, st);
         assert_eq!(idx.root, o.root);
         assert_eq!(idx.walked, 1234);
+        assert_eq!(idx.repos, repos);
+        assert_eq!(idx.changed, BTreeSet::from([t.p("b/src")]));
         assert_eq!(idx.hits.len(), 4);
         for (p, sig, b, m) in hits {
             assert_eq!(
@@ -7453,12 +8496,11 @@ mod tests {
         o.background = true;
         o.exe = Some(root.join("no-such-program"));
         let mut got = Vec::new();
-        let policy = DeletePolicy {
-            any_dir: true,
-            stop_in_place: true,
-            ..Default::default()
+        let request = Request {
+            path: nm.clone(),
+            grounds: Grounds::AnyDir,
         };
-        delete_paths(&Arc::new(o), std::slice::from_ref(&nm), policy, &mut |ev| {
+        delete_paths(&Arc::new(o), &[request], true, &mut |ev| {
             got.push(match ev {
                 Event::Deleted(0, Err(e)) => e,
                 _ => "unexpected event".into(),
@@ -7467,442 +8509,6 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(got[0].contains("could not start"), "{got:?}");
         assert!(!nm.exists());
-    }
-
-    // ── the TUI ──
-
-    /// A TUI over folders that do not exist; `(path, bytes)` below /work.
-    fn tui(found: &[(&str, u64)]) -> Tui {
-        let mut o = base_opts(true);
-        o.root = PathBuf::from("/work");
-        let mut ui = Tui::new(Arc::new(o), std::sync::mpsc::channel().0);
-        (ui.home, ui.color) = (Some("/work/me".into()), true);
-        ui.step = Step::List;
-        for (id, (path, bytes)) in found.iter().enumerate() {
-            let it = ui.item_mut(id);
-            it.path = Path::new("/work").join(path);
-            it.bytes = Some(*bytes);
-            it.mtime = Some(now_secs() - 86400 * 40 * id as u64);
-            ui.chosen.insert(ui.kind(id));
-        }
-        ui.scanning = false;
-        ui.resort();
-        ui
-    }
-
-    /// The text of a screen, without its styling.
-    fn plain(lines: &[String]) -> Vec<String> {
-        let strip = |l: &String| {
-            let mut parts = l.split('\x1b');
-            let mut out = parts.next().unwrap().to_string();
-            for p in parts {
-                assert!(p.starts_with('['), "a stray escape in {l:?}");
-                out += p.split_once('m').expect("only styling inside a line").1;
-            }
-            out
-        };
-        lines.iter().map(strip).collect()
-    }
-
-    fn screen(ui: &mut Tui, rows: usize, cols: usize) -> String {
-        plain(&ui.frame(rows, cols)).join("\n")
-    }
-
-    fn under_cursor(ui: &Tui) -> String {
-        display_path(&ui.opts.root, &ui.items[ui.order[ui.cursor]].path)
-    }
-
-    const FOUND: &[(&str, u64)] = &[
-        ("me/shop/node_modules", 3 << 30),
-        ("räksmörgås/node_modules", 200 << 20),
-        ("ra\u{308}ka/.next", 90 << 20),
-        (
-            "日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules",
-            7 << 20,
-        ),
-        ("evil\x1b[2J\u{202e}\n/node_modules", 5000),
-        ("node_modules", 10),
-        ("emoji 🎉🎉/storybook-static", 0),
-    ];
-
-    #[test]
-    fn every_screen_fits_every_terminal() {
-        type Change = fn(&mut Tui);
-        let changes: &[Change] = &[
-            |_| {},
-            |ui| ui.step = Step::Kinds,
-            |ui| (ui.step, ui.scanning) = (Step::Kinds, true),
-            |ui| (ui.step, ui.at_kind) = (Step::Kinds, KindRow::Kind(WORKTREES.into())),
-            |ui| ui.step = Step::Amount,
-            |ui| {
-                ui.step = Step::Amount;
-                ui.handle_keys(b"u");
-            },
-            |ui| ui.handle_keys(b"tttt"),
-            |ui| ui.handle_keys(b"a "),
-            |ui| ui.handle_keys(b"?"),
-            |ui| ui.handle_keys("/räk".as_bytes()),
-            |ui| ui.handle_keys(b"/no such folder"),
-            |ui| ui.handle_keys(b"sG"),
-            |ui| {
-                ui.items[0].status = Status::Deleting;
-                ui.items[0].freed = 1 << 30;
-                ui.items[1].status = Status::Deleted;
-                ui.items[2].status = Status::Pending;
-                ui.items[3].status = Status::Failed("Permission denied (os error 13)".into());
-                ui.items[4].risky = true;
-                (ui.deleting, ui.freed) = (1, 5 << 30);
-            },
-            |ui| {
-                ui.scanning = true;
-                ui.items.iter_mut().for_each(|i| i.bytes = None);
-            },
-            |ui| {
-                ui.items.clear();
-                ui.resort();
-            },
-        ];
-        for (n, change) in changes.iter().enumerate() {
-            for color in [true, false] {
-                for rows in [1, 2, 3, 5, 8, 12, 15, 16, 21, 22, 24, 40] {
-                    for cols in (1..14).chain([20, 43, 44, 59, 60, 71, 72, 80, 99, 100, 130, 200]) {
-                        let mut ui = tui(FOUND);
-                        make_tree(&mut ui, 3, worktree::Work::Unsaved("git\x1b".into()));
-                        ui.color = color;
-                        change(&mut ui);
-                        let lines = ui.frame(rows, cols);
-                        assert!(lines.len() <= rows, "{n}: {rows}x{cols}");
-                        for l in plain(&lines) {
-                            assert!(width(&l) <= cols, "{n}: {rows}x{cols}: {l:?}");
-                            assert!(!l.contains(char::is_control), "{n}: {l:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_row_under_the_cursor_is_always_on_screen() {
-        let many: Vec<(String, u64)> = (0..50)
-            .map(|i| (format!("p{i:02}/target"), 99 - i))
-            .collect();
-        let many: Vec<(&str, u64)> = many.iter().map(|(p, b)| (p.as_str(), *b)).collect();
-        for rows in [5, 10, 24] {
-            let mut ui = tui(&many);
-            for key in [
-                "G", "k", "u", "j", "g", "\x04", "\x1b[6~", "\x1b[5~", "\x1b[F", "\x1b[H",
-            ] {
-                screen(&mut ui, rows, 80);
-                ui.handle_keys(key.as_bytes());
-                let s = screen(&mut ui, rows, 80);
-                let row = s.lines().find(|l| l.starts_with('▸')).expect(&s);
-                let project = under_cursor(&ui);
-                assert!(
-                    row.contains(project.trim_end_matches("/target")),
-                    "{key:?}: {s}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_screen_says_what_space_will_do() {
-        let mut ui = tui(FOUND);
-        let s = screen(&mut ui, 24, 100);
-        assert!(s.contains("space delete this"), "{s}");
-        assert!(s.contains("~/shop/node_modules"), "{s}");
-        ui.handle_keys(b"tt");
-        let s = screen(&mut ui, 24, 100);
-        assert!(s.contains("space delete 2 selected"), "{s}");
-        assert!(s.contains("● 2 selected, 3.2 GB"), "{s}");
-        ui.handle_keys(b" ");
-        let s = screen(&mut ui, 24, 100);
-        assert!(s.contains("Delete 2 folders (3.2 GB)?"), "{s}");
-        assert!(s.contains("shop") && s.contains("räksmörgås"), "{s}");
-        assert!(!s.contains("storybook"), "only what will be deleted: {s}");
-        ui.handle_keys(b"n");
-        assert!(ui.items.iter().all(|i| i.status == Status::Idle));
-        assert_eq!(ui.selected_ids().len(), 2, "cancelling keeps the selection");
-    }
-
-    #[test]
-    fn a_long_delete_question_says_how_many_do_not_fit() {
-        let many: Vec<String> = (0..50).map(|i| format!("p{i:02}/target")).collect();
-        let many: Vec<(&str, u64)> = many.iter().map(|p| (p.as_str(), 1 << 20)).collect();
-        let mut ui = tui(&many);
-        ui.handle_keys(b"a ");
-        let s = screen(&mut ui, 24, 80);
-        let listed = s.lines().filter(|l| l.contains(" target ")).count();
-        let more = format!("… and {} more, {}.0 MB", 50 - listed, 50 - listed);
-        assert!(listed > 5 && s.contains(&more), "{s}");
-    }
-
-    #[test]
-    fn while_searching_the_cursor_stays_with_its_folder() {
-        let mut o = base_opts(true);
-        (o.root, o.dry_run) = ("/work".into(), true);
-        let mut ui = Tui::new(Arc::new(o), channel().0);
-        (ui.step, ui.scanning) = (Step::List, true);
-        ui.chosen.insert("target".into());
-        for (path, bytes) in [
-            ("small/target", 1),
-            ("big/target", 100),
-            ("huge/target", 1000),
-        ] {
-            let it = ui.item_mut(ui.items.len());
-            (it.path, it.bytes) = (Path::new("/work").join(path), Some(bytes));
-            ui.resort();
-            assert_eq!(under_cursor(&ui), "small/target");
-        }
-        // So space deletes what it was aimed at, however the list moves meanwhile.
-        ui.handle_keys(b" ");
-        let deleting = |i: &Item| i.status == Status::Deleting;
-        let which: Vec<bool> = ui.items.iter().map(deleting).collect();
-        assert_eq!(which, [true, false, false]);
-    }
-
-    #[test]
-    fn the_filter_takes_any_letter_and_the_arrows_still_move() {
-        let mut ui = tui(FOUND);
-        ui.handle_keys("/RÄKx\x7f".as_bytes());
-        assert_eq!(ui.filter, "RÄK");
-        assert_eq!(under_cursor(&ui), "räksmörgås/node_modules");
-        ui.handle_keys(b"\x7f\x7f\x7fnode\x1b[B");
-        assert!(matches!(ui.prompt, Prompt::Filter(_)));
-        assert_eq!(
-            under_cursor(&ui),
-            "日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules"
-        );
-        ui.handle_keys(b"\r");
-        assert!(matches!(ui.prompt, Prompt::None));
-        assert_eq!(ui.order.len(), 5);
-        ui.handle_keys(b"\x1b");
-        assert!(ui.filter.is_empty() && ui.step == Step::List);
-        ui.handle_keys(b"\x1b");
-        assert!(ui.step == Step::Amount);
-    }
-
-    #[test]
-    fn the_bar_keeps_its_color_under_the_cursor() {
-        let mut ui = tui(FOUND);
-        let mut row = |change: fn(&mut Tui)| {
-            change(&mut ui);
-            let lines = ui.frame(24, 100);
-            let row = lines.iter().find(|l| l.contains('▸'));
-            row.expect("a cursor").clone()
-        };
-        let list = row(|_| {});
-        assert!(list.contains("\x1b[45;7m█"), "{list:?}");
-        let freeing = row(|ui| {
-            ui.items[0].status = Status::Deleting;
-            ui.items[0].freed = 2 << 30;
-        });
-        assert!(freeing.contains("\x1b[42;7m█"), "{freeing:?}");
-        ui.items[0].status = Status::Idle;
-        (ui.step, ui.at_kind) = (Step::Kinds, KindRow::Kind("node_modules".into()));
-        let mut row = |color, key: &[u8]| {
-            ui.color = color;
-            ui.handle_keys(key);
-            let lines = ui.frame(24, 100);
-            let row = lines.iter().find(|l| l.contains('▸'));
-            row.expect("a cursor").clone()
-        };
-        assert!(row(true, b"").contains("\x1b[45;7m█"));
-        assert!(row(true, b" ").contains("\x1b[100;7m█"), "not chosen");
-        assert!(row(false, b" ").contains("\x1b[7m█"), "NO_COLOR");
-    }
-
-    #[test]
-    fn text_is_cut_by_columns() {
-        assert_eq!(width("a\u{308}日🎉"), 5);
-        assert_eq!(trunc_left("abc日本", 5), "…日本");
-        assert_eq!(trunc_left("abc日本", 4), "…本");
-        assert_eq!(trunc_right("日本abc", 4), "日…");
-        assert_eq!(trunc_right("abc", 0), "");
-        assert_eq!(bar(1, 1_000_000, 4), ("▏".into(), 3));
-        assert_eq!(bar(9, 9, 4), ("████".into(), 0));
-        assert_eq!(bar(0, 0, 4), ("".into(), 4));
-        let ago = |days: u64| age_text(now_secs() - days * 86400);
-        assert_eq!([ago(0), ago(1), ago(59)], ["today", "1 day", "59 days"]);
-        assert_eq!(
-            [ago(60), ago(729), ago(730)],
-            ["2 months", "24 months", "2 years"]
-        );
-    }
-
-    fn make_tree(ui: &mut Tui, id: usize, work: worktree::Work) {
-        let branch = Some("fix/räk".to_string());
-        ui.items[id].tree = Some(Tree { branch, work });
-        ui.chosen.insert(WORKTREES.into());
-        ui.resort();
-    }
-
-    #[test]
-    fn step_1_starts_with_the_default_chosen() {
-        let mut o = base_opts(true);
-        o.targets = profile_targets("all").unwrap();
-        o.worktrees = true;
-        let mut ui = Tui::new(Arc::new(o), std::sync::mpsc::channel().0);
-        ui.scanning = false;
-        for (path, bytes) in [
-            ("/a/node_modules", 100),
-            ("/a/.next", 200),
-            ("/b/target", 400),
-        ] {
-            let it = ui.item_mut(ui.items.len());
-            (it.path, it.bytes) = (path.into(), Some(bytes));
-        }
-        let s = screen(&mut ui, 24, 100);
-        for row in [
-            "▼ ● Default ",
-            "├─ ● .next ",
-            "└─ ● node_modules ",
-            "○ Worktrees ",
-            "▼ ○ Other languages",
-            "└─ ○ target ",
-            "300 B in 2 folders chosen",
-            "enter next",
-        ] {
-            assert!(s.contains(row), "{row:?}: {s}");
-        }
-        // one type less, and one from outside the default
-        ui.handle_keys(b"j jjj ");
-        let s = screen(&mut ui, 24, 100);
-        for row in [
-            "▼ ◐ Default ",
-            "├─ ○ .next ",
-            "● Other languages",
-            "500 B in 2 folders chosen",
-        ] {
-            assert!(s.contains(row), "{row:?}: {s}");
-        }
-        // folded, the group still counts
-        ui.handle_keys(b"\x1b[D");
-        let s = screen(&mut ui, 24, 100);
-        assert!(
-            s.contains("▶ ● Other languages") && !s.contains(" target "),
-            "{s}"
-        );
-        ui.handle_keys(b"aa");
-        assert!(ui.chosen.is_empty());
-        ui.handle_keys(b"\r");
-        assert!(ui.step == Step::Kinds, "nothing chosen: nowhere to go");
-        ui.handle_keys(b"a\r");
-        assert!(ui.step == Step::Amount);
-        ui.handle_keys(b"\x1b");
-        assert!(ui.step == Step::Kinds && !ui.quitting);
-    }
-
-    #[test]
-    fn enter_enter_asks_about_exactly_the_safe_folders() {
-        use worktree::Work::*;
-        let mut ui = tui(&[
-            ("new/node_modules", 1),
-            ("old/node_modules", 2),
-            ("risky/node_modules", 4),
-            ("saved", 8),
-            ("saved/node_modules", 7),
-            ("unsaved", 16),
-            ("unsaved/node_modules", 15),
-            ("unchecked", 32),
-            ("undated/node_modules", 64),
-        ]);
-        ui.items[2].risky = true;
-        ui.items[8].mtime = None;
-        make_tree(&mut ui, 3, Saved);
-        make_tree(&mut ui, 5, Unsaved("1 file not committed".into()));
-        make_tree(&mut ui, 7, Checking);
-        let sorted = |mut v: Vec<usize>| {
-            v.sort();
-            v
-        };
-        assert_eq!(sorted(ui.preset(Amount::Safe)), [1, 3, 6]);
-        assert_eq!(sorted(ui.preset(Amount::Unsafe)), [0, 1, 3, 5, 7, 8]);
-
-        (ui.step, ui.scanning) = (Step::Kinds, true);
-        ui.handle_keys(b"\r\r");
-        assert!(
-            ui.step == Step::Amount,
-            "not before everything is found and checked"
-        );
-        ui.scanning = false;
-        ui.handle_keys(b"\r");
-        assert!(matches!(ui.prompt, Prompt::None), "first the checklist");
-        assert_eq!(sorted(ui.selected_ids()), [1, 3, 6]);
-        assert_eq!(sorted(ui.order.clone()), [1, 3, 6]);
-        // largest first: unsaved/node_modules, saved, old/node_modules
-        ui.handle_keys(b" j "); // space only chooses
-        assert_eq!(ui.selected_ids(), [1]);
-        ui.handle_keys(b"k "); // and chooses again
-        assert_eq!(sorted(ui.selected_ids()), [1, 6]);
-        let s = screen(&mut ui, 24, 100);
-        assert!(s.contains("17 B in 2 of 3 folders will be deleted"), "{s}");
-        assert!(s.contains("enter delete 2 "), "{s}");
-        ui.handle_keys(b"\r");
-        assert!(matches!(&ui.prompt, Prompt::Confirm(ids) if sorted(ids.clone()) == [1, 6]));
-        ui.handle_keys(b"n");
-        assert_eq!(
-            sorted(ui.selected_ids()),
-            [1, 6],
-            "no: back to the checklist"
-        );
-        ui.handle_keys(b"aa\r");
-        assert!(matches!(ui.prompt, Prompt::None), "nothing chosen");
-        assert!(ui.items.iter().all(|i| i.status == Status::Idle));
-
-        ui.handle_keys(b"\x1bu\r");
-        ui.handle_keys(b"\x1b");
-        ui.handle_keys(b"u\r");
-        let Prompt::Confirm(ids) = &ui.prompt else {
-            panic!("no question");
-        };
-        assert_eq!(
-            sorted(ids[..2].to_vec()),
-            [5, 7],
-            "what loses work goes first"
-        );
-        for (rows, cols) in [(24, 100), (10, 40)] {
-            let s = screen(&mut ui, rows, cols);
-            assert!(s.contains("2 worktrees have unsaved work"), "{s}");
-        }
-        // Manual starts from nothing selected, or its space would delete all of these.
-        ui.handle_keys(b"n");
-        ui.handle_keys(b"\x1b");
-        ui.handle_keys(b"m");
-        assert!(ui.only.is_none() && ui.order.len() == 8);
-        assert!(ui.selected_ids().is_empty());
-    }
-
-    #[test]
-    fn unsaved_work_is_never_deleted_without_a_question() {
-        let mut ui = tui(&[("tree", 10), ("tree/node_modules", 9)]);
-        make_tree(&mut ui, 0, worktree::Work::Unsaved("x".into()));
-        for keys in ["g ", "gt "] {
-            ui.handle_keys(keys.as_bytes());
-            assert!(
-                matches!(&ui.prompt, Prompt::Confirm(ids) if ids == &[0]),
-                "{keys}"
-            );
-            ui.handle_keys(b"n");
-        }
-        ui.handle_keys(b"a ");
-        // its node_modules goes along: one folder, counted once
-        let s = screen(&mut ui, 24, 100);
-        assert!(s.contains("Delete ") && s.contains("(10 B)?"), "{s}");
-        ui.handle_keys(b"n");
-        ui.gone(1, Status::Deleted);
-        assert_eq!(
-            ui.items[0].bytes,
-            Some(1),
-            "smaller without its node_modules"
-        );
-        ui.items[1].status = Status::Idle;
-        ui.gone(0, Status::Pending);
-        assert!(
-            ui.items[1].status == Status::Deleted,
-            "gone with its worktree"
-        );
     }
 
     // ── git worktrees ──
@@ -7938,6 +8544,10 @@ mod tests {
             let path = t.p(w);
             git(&main, &["worktree", "add", "-q", path.to_str().unwrap()]);
         }
+        repo_opts(t)
+    }
+
+    fn repo_opts(t: &Tmp) -> Opts {
         let mut o = base_opts(true);
         (o.root, o.worktrees) = (t.p(""), true);
         o.exe = Some(t.p("no-such-program"));
@@ -7985,6 +8595,14 @@ mod tests {
         ] {
             assert_eq!(worktree::at(&t.p(not)), None, "{not}");
         }
+        // -x: nothing in hidden folders
+        git(
+            &main,
+            &["worktree", "add", "-q", t.p(".agents/w4").to_str().unwrap()],
+        );
+        assert_eq!(found(&o, std::slice::from_ref(&main)).len(), 3);
+        o.exclude_hidden = true;
+        assert_eq!(found(&o, std::slice::from_ref(&main)), want);
         // Only below the folder that is searched, never that folder itself.
         o.root = t.p("sub");
         assert_eq!(found(&o, std::slice::from_ref(&main)), [t.p("sub/w2")]);
@@ -7992,11 +8610,14 @@ mod tests {
         assert!(found(&o, &[main]).is_empty());
     }
 
+    fn unsaved(o: &Opts, dir: &Path) -> Option<String> {
+        worktree::unsaved(o, &worktree::at(dir).expect("a worktree"))
+    }
+
     #[test]
     fn knows_what_a_worktree_would_lose() {
-        use worktree::{work, Work::*};
         let t = Tmp::new("wt-work");
-        repo_with(
+        let o = repo_with(
             &t,
             &[
                 "clean", "new", "edited", "commit", "alone", "merge", "broken",
@@ -8004,29 +8625,60 @@ mod tests {
         );
         let commit = ["commit", "-q", "--allow-empty", "-m", "b"];
         fs::write(t.p("clean/ignored"), "x").unwrap();
-        fs::write(t.p("new/file"), "x").unwrap();
+        for i in 0..50 {
+            t.file(&format!("new/folder/{i}"), 1);
+        }
         fs::write(t.p("edited/.gitignore"), "x").unwrap();
         git(&t.p("commit"), &commit); // stays, on its branch
         git(&t.p("alone"), &["checkout", "-q", "--detach"]);
-        assert_eq!(work(&t.p("alone")), Saved);
+        assert_eq!(unsaved(&o, &t.p("alone")), None);
         // another message: the same commit as above would be on a branch
         git(&t.p("alone"), &["commit", "-q", "--allow-empty", "-m", "c"]);
+        fs::write(t.p("alone/file"), "x").unwrap();
         fs::write(t.p("main/.git/worktrees/merge/MERGE_HEAD"), "x").unwrap();
         fs::write(t.p("main/.git/worktrees/broken/HEAD"), "x").unwrap();
         for (dir, want) in [
-            ("clean", Saved),
-            ("commit", Saved),
-            ("new", Unsaved("1 file not committed".into())),
-            ("edited", Unsaved("1 file not committed".into())),
-            ("alone", Unsaved("1 commit on no branch".into())),
-            (
-                "merge",
-                Unsaved("in the middle of a merge or rebase".into()),
-            ),
-            ("broken", Unsaved("git could not check it".into())),
+            ("clean", None),
+            ("commit", None),
+            ("new", Some("50 files not committed")),
+            ("edited", Some("1 file not committed")),
+            ("alone", Some("1 file not committed, 1 commit on no branch")),
+            ("merge", Some("in the middle of a merge or rebase")),
+            ("broken", Some("git could not check it")),
         ] {
-            assert_eq!(work(&t.p(dir)), want, "{dir}");
+            assert_eq!(unsaved(&o, &t.p(dir)).as_deref(), want, "{dir}");
         }
+    }
+
+    #[test]
+    fn looking_at_a_worktree_runs_no_command_from_its_repository() {
+        let t = Tmp::new("wt-filter");
+        let o = repo_with(&t, &["w"]);
+        let (main, w, ran) = (t.p("main"), t.p("w"), t.p("ran"));
+        fs::write(w.join(".gitattributes"), "* filter=x\n").unwrap();
+        fs::write(w.join("a"), "x").unwrap();
+        git(&w, &["add", "."]);
+        git(&w, &["commit", "-q", "-m", "b"]);
+        assert_eq!(unsaved(&o, &w), None);
+        let command = format!("touch '{}'; cat", ran.display());
+        // a name with `=` cannot be overridden with `git -c`
+        for (key, attributes) in [
+            ("filter.x.clean", "* filter=x\n"),
+            ("filter.a=b.process", "* filter=a=b\n"),
+        ] {
+            git(&main, &["config", key, &command]);
+            fs::write(w.join(".gitattributes"), attributes).unwrap();
+            fs::write(w.join("a"), "y").unwrap(); // or git would not have to run it
+            let why = unsaved(&o, &w).unwrap();
+            assert!(why.contains("filter commands of its own"), "{key}: {why}");
+            assert!(!ran.exists(), "{key}");
+            git(&main, &["config", "--unset", key]);
+        }
+        // the trap works: this is what git does by itself
+        git(&main, &["config", "filter.x.clean", &command]);
+        fs::write(w.join(".gitattributes"), "* filter=x\n").unwrap();
+        git(&w, &["status"]);
+        assert!(ran.exists());
     }
 
     #[test]
@@ -8038,9 +8690,8 @@ mod tests {
             &t.p("main"),
             &["worktree", "add", "-q", inner.to_str().unwrap()],
         );
-        assert_eq!(worktree::work(&t.p("outer")), worktree::Work::Saved);
         let (tx, rx) = channel();
-        start_scan(o, tx);
+        start_scan(o.clone(), tx);
         let (mut paths, mut works) = (HashMap::new(), HashMap::new());
         for ev in rx {
             match ev {
@@ -8054,25 +8705,212 @@ mod tests {
         assert_eq!(paths.len(), 3);
         assert_eq!(work(&t.p("plain")), worktree::Work::Saved);
         assert_eq!(work(&inner), worktree::Work::Saved);
-        let inside = worktree::Work::Unsaved("another git repository inside".into());
-        assert_eq!(work(&t.p("outer")), inside);
+        let inside = "1 other git repository inside";
+        assert_eq!(
+            work(&t.p("outer")),
+            worktree::Work::Unsaved(inside.to_string())
+        );
+
+        // A repository may also be where a scan was told not to look, or never looks. It is
+        // found by the last check too, when it came after the scan.
+        let mut o = repo_opts(&t);
+        o.exclude_hidden = true;
+        o.excludes = vec![b"skip".to_vec()];
+        o.ignored = vec![b".cache".to_vec()];
+        o.targets = vec![Target::plain("node_modules"), Target::plain("build")];
+        let hide = [
+            "ignored/.hidden/a",
+            "ignored/skip/a",
+            "ignored/.cache/a",
+            "ignored/build",
+        ];
+        for place in hide {
+            assert!(worktree::check(&o, &t.p("plain"), None).is_ok());
+            let dir = t.p("plain").join(place);
+            fs::create_dir_all(&dir).unwrap();
+            git(&dir, &["init", "-q"]);
+            let why = worktree::check(&o, &t.p("plain"), None).unwrap_err();
+            assert!(why.contains(inside), "{place}: {why}");
+            fs::remove_dir_all(t.p("plain/ignored")).unwrap();
+        }
+        // what a package manager checked out can be fetched again
+        let package = t.p("plain/ignored/node_modules/x");
+        fs::create_dir_all(&package).unwrap();
+        git(&package, &["init", "-q"]);
+        assert!(worktree::check(&o, &t.p("plain"), None).is_ok());
+        // but a worktree of the same repository is known wherever it is
+        let hidden = t.p("plain/ignored/node_modules/tree");
+        let add = ["worktree", "add", "-q", hidden.to_str().unwrap()];
+        git(&t.p("main"), &add);
+        assert!(worktree::check(&o, &t.p("plain"), None).is_err());
+        assert!(worktree::check(&o, &t.p("plain"), Some(inside)).is_ok());
+        // and a locked one keeps everything around it, also after a yes
+        git(
+            &t.p("main"),
+            &["worktree", "lock", hidden.to_str().unwrap()],
+        );
+        assert_eq!(worktree::at(&t.p("plain")), None);
+        assert!(worktree::check(&o, &t.p("plain"), Some(inside)).is_err());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_may_hold_work() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tmp::new("wt-closed");
+        let o = repo_with(&t, &["w"]);
+        let closed = t.p("w/ignored/closed");
+        fs::create_dir_all(&closed).unwrap();
+        let mode = |m| fs::set_permissions(&closed, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let root = fs::read_dir(&closed).is_ok(); // root may read everything
+        let why = unsaved(&o, &t.p("w"));
+        mode(0o755);
+        let want = (!root).then_some("a folder in it cannot be read");
+        assert_eq!(why.as_deref(), want);
     }
 
     #[test]
     fn worktrees_are_checked_again_right_before_they_go() {
         let t = Tmp::new("wt-last");
         let o = repo_with(&t, &["ok", "edited", "agreed", "locked"]);
+        let o = Arc::new(o);
         let paths = ["ok", "edited", "agreed", "locked", "main"].map(|p| t.p(p));
         // all of this after the user has seen the list
         fs::write(paths[1].join("file"), "x").unwrap();
         fs::write(paths[2].join("file"), "x").unwrap();
         git(&paths[4], &["worktree", "lock", paths[3].to_str().unwrap()]);
+        let check = |p: &Path, agreed: Option<&str>| {
+            let request = Request {
+                path: p.to_path_buf(),
+                grounds: Grounds::Worktree {
+                    agreed: agreed.map(str::to_string),
+                },
+            };
+            check_deletable(&o, &request).is_ok()
+        };
+        let one = Some("1 file not committed");
         for (i, p) in paths.iter().enumerate() {
-            assert_eq!(worktree::check_deletable(p, false).is_ok(), i == 0, "{p:?}");
-            let agreed = worktree::check_deletable(p, true).is_ok();
-            assert_eq!(agreed, i < 3, "{p:?}");
+            assert_eq!(check(p, None), i == 0, "{p:?}");
+            assert_eq!(check(p, one), i < 3, "{p:?}");
         }
-        drop(o);
+        // more than the user was told about
+        fs::write(paths[2].join("another"), "x").unwrap();
+        assert!(!check(&paths[2], one));
+        assert!(check(&paths[2], Some("2 files not committed")));
+    }
+
+    #[test]
+    fn a_checkout_is_never_a_build_folder() {
+        let t = Tmp::new("wt-target");
+        let mut o = repo_with(&t, &["main/build", "main/plain"]);
+        o.targets = vec![Target::plain("build")];
+        o.ignored = vec![b".git".to_vec()];
+        fs::create_dir_all(t.p("own/build")).unwrap();
+        git(&t.p("own/build"), &["init", "-q"]);
+        t.file("real/build/x", 1);
+        let o = Arc::new(o);
+        let found: Vec<PathBuf> = full(&o).into_keys().collect();
+        assert_eq!(found, [t.p("real/build")]);
+        for (dir, ok) in [
+            ("main/build", false),
+            ("own/build", false),
+            ("real/build", true),
+        ] {
+            assert_eq!(allowed(&o, &t.p(dir), false).is_ok(), ok, "{dir}");
+        }
+    }
+
+    // ── how old a project is ──
+
+    /// Make everything in the tree look as if it was last touched in 2020.
+    fn make_old(t: &Tmp) {
+        let ok = Command::new("find")
+            .arg(&t.0)
+            .args(["-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])
+            .status();
+        assert!(ok.unwrap().success());
+    }
+
+    /// The projects that count as changed lately, after a scan with `start`.
+    fn young(t: &Tmp, o: &Arc<Opts>, start: Start) -> Vec<String> {
+        let (tx, rx) = channel();
+        start_search(o.clone(), tx, start);
+        let (mut projects, mut changed) = (Vec::new(), BTreeMap::new());
+        for ev in rx {
+            match ev {
+                Event::Found(_, p, _) => projects.push(p.parent().unwrap().to_path_buf()),
+                Event::Changed(dir, newest) => drop(changed.insert(dir, newest)),
+                Event::ScanDone(_) => break,
+                _ => {}
+            }
+        }
+        let mut ages = Ages::new(changed);
+        let since = now_secs() - RECENT_SECS;
+        projects.retain(|p| ages.of(p, project_mtime(&p.join("x"))) >= Some(since));
+        projects.sort();
+        projects.iter().map(|p| display_path(&t.0, p)).collect()
+    }
+
+    #[test]
+    fn an_edited_source_file_makes_a_project_young() {
+        let t = Tmp::new("ages");
+        for p in [
+            "edited", "ds", "hit", "still", "repo/a", "repo/b", "commit/a",
+        ] {
+            t.project(p, 1);
+            t.file(&format!("{p}/src/deep/main.rs"), 1);
+        }
+        for r in ["repo", "commit"] {
+            git(&t.p(r), &["init", "-q"]);
+            t.file(&format!("{r}/.git/logs/HEAD"), 1);
+        }
+        let mut o = Arc::into_inner(opts(&t, "node")).unwrap();
+        o.recent = Some(RECENT_SECS);
+        let o = Arc::new(o);
+        let scan = || Start::Scan(t.0.clone());
+        make_old(&t);
+        assert!(young(&t, &o, scan()).is_empty());
+        // Writing to a file leaves the time of its folder alone.
+        let edits = [
+            "edited/src/deep/main.rs",
+            "repo/a/src/deep/main.rs",
+            "commit/.git/logs/HEAD",
+        ];
+        edits.iter().for_each(|f| drop(t.file(f, 2)));
+        t.file("hit/node_modules/pkg0/index.js", 2); // not the project itself
+        t.file("ds/src/.DS_Store", 1);
+        make_dir_old(&t.p("ds/src"));
+        let want = ["commit/a", "edited", "repo/a", "repo/b"];
+        assert_eq!(young(&t, &o, scan()), want);
+
+        // Only these folders have to be looked at again when the journal names them.
+        let dirs = ["edited/src/deep", "repo/a/src/deep", "ds/src", "gone"];
+        let plan = Plan {
+            known: index_of(&o).into_iter().collect(),
+            look: dirs.iter().map(|d| t.p(d)).collect(),
+            ..Plan::default()
+        };
+        assert_eq!(young(&t, &o, Start::Incremental(plan)), want);
+    }
+
+    fn make_dir_old(dir: &Path) {
+        let mut touch = Command::new("touch");
+        touch.args(["-t", "202001010000"]).arg(dir);
+        assert!(touch.status().unwrap().success());
+    }
+
+    #[test]
+    fn only_folders_a_scan_gets_into_count() {
+        let t = Tmp::new("searched");
+        t.project("a", 1);
+        t.file("a/src/x", 1);
+        t.file("a/.git/x", 1);
+        let o = opts(&t, "node");
+        assert!(searched(&o, &t.0) && searched(&o, &t.p("a/src")));
+        for not in ["a/.git", "a/node_modules/pkg0"] {
+            assert!(!searched(&o, &t.p(not)), "{not}");
+        }
+        assert!(!searched(&o, Path::new("/elsewhere")));
     }
 
     #[test]

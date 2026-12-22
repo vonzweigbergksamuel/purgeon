@@ -349,3 +349,28 @@ fn a_rescan_finds_worktrees_of_old_and_new_repositories() {
     look("✓ rescanned in", &all);
     look("✓ rescanned in", &all); // now from the index
 }
+
+#[test]
+fn a_rescan_notices_edited_files() {
+    let fx = Fx::new("inc-edited");
+    let wait = Duration::from_secs(30);
+    for p in ["a", "b", "c"] {
+        fx.project(p, 1, 1);
+        fx.file(&format!("{p}/src/deep/x.js"), 10);
+    }
+    fx.age();
+    let safe = |scanned: &str, screen: &str| {
+        let mut t = Term::start(&fx, &["-t", "node_modules"]);
+        t.wait_for(scanned, wait);
+        t.press("\r");
+        t.wait_for(screen, wait);
+        t.press("q");
+        assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    };
+    fx.file("a/src/deep/x.js", 11);
+    safe("✓ scanned in", "in 2 of 2 folders will be deleted");
+    fx.file("b/src/deep/x.js", 11);
+    safe("✓ rescanned in", "in 1 of 1 folder will be deleted");
+    // both are in the index now
+    safe("✓ rescanned in", "in 1 of 1 folder will be deleted");
+}

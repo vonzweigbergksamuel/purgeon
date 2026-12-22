@@ -793,38 +793,38 @@ fn the_demo_looks_at_no_file_and_deletes_none() {
     fs::remove_dir_all(&trash).unwrap(); // or the fixture waits for it
 }
 
-/// Make it look as if nobody has touched these for years.
-fn age(paths: &[std::path::PathBuf]) {
-    let ok = std::process::Command::new("touch")
-        .args(["-t", "202001010000"])
-        .args(paths)
-        .status();
-    assert!(ok.unwrap().success());
-}
-
 #[test]
-fn safe_keeps_recent_projects_and_unsaved_work() {
+fn safe_keeps_projects_in_use_and_unsaved_work() {
     let fx = Fx::new("tui-safe");
     let old = fx.project("old", 2, 3);
-    let [recent, wanted] = ["recent", "zz-old"].map(|p| fx.project(p, 2, 3));
+    let [edited, wanted] = ["edited", "zz-old"].map(|p| fx.project(p, 2, 3));
+    fx.file("edited/src/index.js", 10);
     let main = fx.dir("main");
+    fx.file("main/pubspec.yaml", 10); // `build` next to it is a build folder
     fx.git(&main, &["init", "-q", "-b", "trunk"]);
     fx.git(&main, &["commit", "-q", "--allow-empty", "-m", "a"]);
-    let [saved, unsaved] = ["saved", "unsaved"].map(|w| {
-        let dir = main.join(".claude/worktrees").join(w);
+    let tree = |path: &str| {
+        let dir = main.join(path);
         fx.git(&main, &["worktree", "add", "-q", dir.to_str().unwrap()]);
         dir
-    });
-    fs::write(unsaved.join("idea.txt"), "only here").unwrap();
-    for p in [&old, &wanted] {
-        let project = p.parent().unwrap();
-        age(&[project.into(), project.join("package.json")]);
+    };
+    let saved = tree(".claude/worktrees/saved");
+    fx.file("main/.claude/worktrees/saved/package.json", 10);
+    fx.file("main/.claude/worktrees/saved/node_modules/a.js", 5000);
+    fs::write(main.join(".git/info/exclude"), "node_modules\n.cache\n").unwrap();
+    fx.git(&saved, &["add", "."]);
+    fx.git(&saved, &["commit", "-q", "-m", "b"]);
+    let unsaved = tree(".claude/worktrees/unsaved");
+    let build = tree("build");
+    let outer = tree(".claude/worktrees/outer");
+    let inner = outer.join(".cache/clone"); // neither the scan nor git looks in there
+    fs::create_dir_all(&inner).unwrap();
+    fx.git(&inner, &["init", "-q"]);
+    for d in [&unsaved, &build, &inner] {
+        fs::write(d.join("idea.txt"), "only here").unwrap();
     }
-    for w in [&saved, &unsaved] {
-        let admin = main.join(".git/worktrees").join(w.file_name().unwrap());
-        let files = ["HEAD", "index", "logs/HEAD"].map(|f| admin.join(f));
-        age(&[&files[..], std::slice::from_ref(w)].concat());
-    }
+    fx.age();
+    fx.file("edited/src/index.js", 11); // the time of its folder stays as it was
 
     let mut t = Term::start(&fx, &[]);
     t.wait_for("scanned in", WAIT);
@@ -844,13 +844,75 @@ fn safe_keeps_recent_projects_and_unsaved_work() {
     t.wait_for("✓ ", WAIT);
     t.press("q");
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
+    // the node_modules in the worktree went along: it is not one more
     t.wait_for("deleted 2 folder(s)", WAIT);
-    assert!(exists(&recent), "changed today");
+    assert!(exists(&edited), "changed today");
     assert!(exists(&wanted), "unchosen");
-    assert!(exists(&unsaved.join("idea.txt")), "unsaved work");
+    for d in [&unsaved, &build, &inner] {
+        assert!(exists(&d.join("idea.txt")), "unsaved work in {d:?}");
+    }
     // git knows it is gone, and its branch is still there: it can be checked out again.
     assert!(!exists(&main.join(".git/worktrees/saved")));
     fx.git(&main, &["checkout", "-q", "saved"]);
+}
+
+#[test]
+fn a_repository_that_appears_after_the_scan_keeps_its_worktree() {
+    let fx = Fx::new("tui-late");
+    let main = fx.dir("main");
+    fx.git(&main, &["init", "-q", "-b", "trunk"]);
+    fs::write(main.join(".gitignore"), ".cache\n").unwrap();
+    fx.git(&main, &["add", "."]);
+    fx.git(&main, &["commit", "-q", "-m", "a"]);
+    let tree = fx.p("tree");
+    fx.git(&main, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    fx.age();
+    let mut t = Term::start(&fx, &[]);
+    t.wait_for("scanned in", WAIT);
+    t.press("a\r\r");
+    t.wait_for("in 1 of 1 folder will be deleted", WAIT);
+    let clone = fx.dir("tree/.cache/clone");
+    fx.git(&clone, &["init", "-q"]);
+    t.press("\r");
+    t.wait_for("There is no undo", WAIT);
+    t.press("y");
+    t.wait_for("1 failed: kept, it has unsaved work now", WAIT);
+    t.press("q");
+    t.child.wait().unwrap();
+    assert!(exists(&clone));
+}
+
+#[test]
+fn a_checkout_named_like_a_target_is_not_a_target() {
+    let fx = Fx::new("checkout-target");
+    let real = fx.project("a", 1, 1);
+    let checkout = fx.project("b", 1, 1);
+    fx.git(&checkout, &["init", "-q"]);
+    let (j, _) = fx.json(&["scan"]);
+    assert_eq!(j.get("results").paths(), [s(&real)]);
+    let (j, code) = fx.json(&["delete", &s(&checkout)]);
+    assert_eq!(code, 1);
+    let why = j.get("refused").arr()[0].get("reason").str();
+    assert!(why.contains("is a git checkout"), "{why}");
+    assert!(exists(&checkout));
+    let (_, code) = fx.json(&["delete", "--force", &s(&checkout)]);
+    assert_eq!(code, 0);
+    assert!(!exists(&checkout));
+}
+
+#[test]
+fn the_tui_respects_filters_and_refuses_a_limit() {
+    let fx = Fx::new("tui-filters");
+    fx.project("small", 1, 1);
+    fx.file("big/node_modules/blob", 3_000_000);
+    let mut t = Term::start(&fx, &["-t", "node_modules", "--min-size", "2MB"]);
+    to_the_list(&mut t);
+    t.wait_for("can be freed in 1 folder", WAIT);
+    t.press("q");
+    t.child.wait().unwrap();
+    let mut t = Term::start(&fx, &["--limit", "1"]);
+    t.wait_for("--limit works with scan and delete-all", WAIT);
+    assert_eq!(t.child.wait().unwrap().code(), Some(2));
 }
 
 #[test]

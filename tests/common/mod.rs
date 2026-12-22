@@ -100,7 +100,15 @@ impl Fx {
         c.output().expect("run purgeon")
     }
 
-    /// `program`, sandboxed: started in the work folder, with HOME and the cache in the fixture.
+    /// Make it look as if nobody has touched anything here for years.
+    pub fn age(&self) {
+        let ok = Command::new("find")
+            .arg(self.work())
+            .args(["-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])
+            .status();
+        assert!(ok.unwrap().success());
+    }
+
     /// Run git in `dir`, without the settings of whoever runs the tests.
     pub fn git(&self, dir: &Path, args: &[&str]) {
         assert!(dir.starts_with(&self.root));
@@ -117,6 +125,7 @@ impl Fx {
         assert!(out.status.success(), "git {args:?}: {err}");
     }
 
+    /// `program`, sandboxed: started in the work folder, with HOME and the cache in the fixture.
     pub fn command(&self, program: &str) -> Command {
         let mut c = Command::new(program);
         c.current_dir(self.work())
