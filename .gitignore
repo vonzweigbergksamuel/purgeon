@@ -2,5 +2,7 @@ target/
 node_modules/
 legacy/
 analysis/
-docs/wiki/
+docs/
+AGENTS.md
+CLAUDE.md
 RELEASING.md
