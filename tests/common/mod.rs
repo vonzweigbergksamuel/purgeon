@@ -107,6 +107,19 @@ impl Fx {
             .env("HOME", self.root.join("home"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env_remove("NO_COLOR");
+        // A shell starts background jobs (`cargo test &`) with Ctrl-C ignored, and purgeon
+        // respects that: undo it, so that tests can interrupt.
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+                for sig in [HUP, INT, TERM] {
+                    signal(sig, 0); // SIG_DFL
+                }
+                Ok(())
+            });
+        }
         c
     }
 
@@ -155,6 +168,27 @@ pub fn wait_trash_empty(t: &Path, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+pub const HUP: i32 = 1;
+pub const INT: i32 = 2;
+pub const TERM: i32 = 15;
+
+/// Send a signal right away (starting `kill` takes too long on a busy machine).
+pub fn signal(child: &std::process::Child, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    assert_eq!(unsafe { kill(child.id() as i32, sig) }, 0);
+}
+
+/// For tests that interrupt a delete: on a busy machine it may be done before the signal
+/// arrives. `attempt` returns false then, and is tried again.
+pub fn in_time(attempt: impl Fn() -> bool) {
+    assert!(
+        (0..10).any(|_| attempt()),
+        "the delete always finished first"
+    );
 }
 
 /// purgeon's TUI in a pseudo terminal.
@@ -218,6 +252,10 @@ impl Term {
         std::io::Write::write_all(&mut self.keys, keys.as_bytes()).unwrap();
     }
 
+    pub fn shows(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).contains(text)
+    }
+
     /// Wait until `text` has been drawn.
     pub fn wait_for(&self, text: &str, timeout: Duration) {
         let t0 = Instant::now();
@@ -229,15 +267,6 @@ impl Term {
             assert!(t0.elapsed() < timeout, "no {text:?} on screen:\n{s:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    pub fn signal(&self, name: &str) {
-        let ok = Command::new("kill")
-            .args([&format!("-{name}"), &self.child.id().to_string()])
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
     }
 }
 

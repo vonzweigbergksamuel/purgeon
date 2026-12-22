@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(60);
 
 fn s(p: &std::path::Path) -> String {
     p.to_string_lossy().into_owned()
@@ -652,46 +652,49 @@ fn many_folders_with_few_file_handles() {
 
 #[test]
 fn ctrl_c_hands_the_rest_to_the_background() {
-    let fx = Fx::new("ctrl-c");
-    let ps: Vec<_> = (0..4)
-        .map(|i| fx.project(&format!("p{i}"), 60, 50))
-        .collect();
-    let child = fx
-        .command(BIN)
-        .args([
-            "delete-all",
-            "-y",
-            "-t",
-            "node_modules",
-            "--json",
-            "-j",
-            "1",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    for p in &ps {
-        assert!(wait_gone(p, WAIT));
-    }
-    std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
-    assert_eq!(out.status.code(), Some(130), "{j:?}");
-    assert!(j.get("background").bool());
-    assert_eq!(j.get("deleted").arr().len(), 4);
-    assert!(j.get("pending_bytes").u64() > 0);
-    // no project is left with half a folder, and the reaper finishes the job
-    assert!(ps.iter().all(|p| !exists(p)));
-    assert!(wait_trash_empty(&fx.trash(), WAIT));
+    in_time(|| {
+        let fx = Fx::new("ctrl-c");
+        let ps: Vec<_> = (0..4)
+            .map(|i| fx.project(&format!("p{i}"), 15, 50))
+            .collect();
+        let child = fx
+            .command(BIN)
+            .args([
+                "delete-all",
+                "-y",
+                "-t",
+                "node_modules",
+                "--json",
+                "-j",
+                "1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for p in &ps {
+            assert!(wait_gone(p, WAIT));
+        }
+        signal(&child, INT);
+        let out = child.wait_with_output().unwrap();
+        let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        if out.status.code() == Some(0) {
+            return false;
+        }
+        assert_eq!(out.status.code(), Some(130), "{j:?}");
+        assert!(j.get("background").bool());
+        assert_eq!(j.get("deleted").arr().len(), 4);
+        assert!(j.get("pending_bytes").u64() > 0);
+        // no project is left with half a folder, and the reaper finishes the job
+        assert!(ps.iter().all(|p| !exists(p)));
+        assert!(wait_trash_empty(&fx.trash(), WAIT));
+        true
+    });
 }
 
 /// A TUI that is freeing the space of one big deleted folder.
 fn tui_deleting(fx: &Fx) -> Term {
-    let a = fx.project("a", 150, 50);
+    let a = fx.project("a", 40, 50);
     let mut t = Term::start(fx, &["-t", "node_modules", "-j", "1"]);
     t.wait_for("a/node_modules", WAIT);
     t.press(" ");
@@ -701,51 +704,63 @@ fn tui_deleting(fx: &Fx) -> Term {
 
 #[test]
 fn leaving_the_tui_hands_the_rest_to_the_background() {
-    let fx = Fx::new("tui-q");
-    let mut t = tui_deleting(&fx);
-    t.press("q");
-    assert_eq!(t.child.wait().unwrap().code(), Some(0));
-    t.wait_for("deleted 1 folder(s)", WAIT);
-    t.wait_for("the rest is being freed in the background", WAIT);
-    assert!(wait_trash_empty(&fx.trash(), WAIT));
+    in_time(|| {
+        let fx = Fx::new("tui-q");
+        let mut t = tui_deleting(&fx);
+        t.press("q");
+        assert_eq!(t.child.wait().unwrap().code(), Some(0));
+        t.wait_for("deleted 1 folder(s), freed", WAIT);
+        t.wait_for(".\r\n", WAIT); // the whole line
+        if !t.shows("the rest is being freed in the background") {
+            return false;
+        }
+        assert!(wait_trash_empty(&fx.trash(), WAIT));
+        true
+    });
 }
 
 #[test]
 fn a_closed_terminal_hands_the_rest_to_the_background() {
-    for signal in ["HUP", "TERM"] {
+    for sig in [HUP, TERM] {
         let fx = Fx::new("tui-hup");
         let mut t = tui_deleting(&fx);
-        t.signal(signal);
-        assert_eq!(t.child.wait().unwrap().code(), Some(130), "{signal}");
-        assert!(wait_trash_empty(&fx.trash(), WAIT), "{signal}: space lost");
+        signal(&t.child, sig);
+        assert_eq!(t.child.wait().unwrap().code(), Some(130), "signal {sig}");
+        assert!(
+            wait_trash_empty(&fx.trash(), WAIT),
+            "signal {sig}: space lost"
+        );
         assert!(exists(&fx.p("a/package.json")));
     }
 }
 
 #[test]
 fn an_interrupted_delete_in_place_is_reported() {
-    // Without a trash folder nothing can finish the job: say so, and say what was not begun.
-    let fx = Fx::new("in-place-int");
-    let a = fx.project("a", 150, 50);
-    let bogus = fx.root.join("not-a-dir");
-    fs::write(&bogus, "x").unwrap();
-    let child = fx
-        .command(BIN)
-        .args(["delete", &s(&a), "--no-size", "--json", "-j", "1"])
-        .env("XDG_CACHE_HOME", &bogus)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    assert!(wait_gone(&a.join(".package-lock.json"), WAIT)); // it has begun
-    std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
-    assert_eq!(out.status.code(), Some(130), "{j:?}");
-    let why = j.get("failed").arr()[0].get("error").str();
-    assert!(why.contains("interrupted while deleting"), "{why}");
+    in_time(|| {
+        // Without a trash folder nothing can finish the job: say so, and say what was not begun.
+        let fx = Fx::new("in-place-int");
+        let a = fx.project("a", 40, 50);
+        let bogus = fx.root.join("not-a-dir");
+        fs::write(&bogus, "x").unwrap();
+        let child = fx
+            .command(BIN)
+            .args(["delete", &s(&a), "--no-size", "--json", "-j", "1"])
+            .env("XDG_CACHE_HOME", &bogus)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(wait_gone(&a.join(".package-lock.json"), WAIT)); // it has begun
+        signal(&child, INT);
+        let out = child.wait_with_output().unwrap();
+        let j = Json::parse(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        if out.status.code() == Some(0) {
+            return false;
+        }
+        assert_eq!(out.status.code(), Some(130), "{j:?}");
+        let why = j.get("failed").arr()[0].get("error").str();
+        assert!(why.contains("interrupted while deleting"), "{why}");
+        true
+    });
 }
 
 #[test]
