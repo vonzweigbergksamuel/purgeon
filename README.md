@@ -120,7 +120,7 @@ bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --backgroun
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
-- **Every test builds its own fixture trees** in `$TMPDIR/purgeon-tests`. `HOME` and `XDG_CACHE_HOME` point inside the fixture, so no test ever reads your real files or cache. The benchmark only works in a fresh `mktemp` directory that has a sentinel file.
+- **Every test builds its own fixture trees** in `$TMPDIR/purgeon-tests`. `HOME` and `XDG_CACHE_HOME` point inside the fixture, so no test ever reads your real files or cache. (One Linux test puts its cache in a folder of its own in `/dev/shm`, because it needs a second disk.) The benchmark only works in a fresh `mktemp` directory that has a sentinel file.
 - **The parity tests** cover npkill 1.0.0's rules (48 rules extracted from its source). Each test runs npkill and purgeon on the same fixture and compares: the folders found, the sensitivity flags, sizes (npkill's formula is checked separately), the JSON schema, and the remaining tree after `delete-all`.
 - **Safety tests:**
   - deletion never follows symlinks (content behind a symlink survives);

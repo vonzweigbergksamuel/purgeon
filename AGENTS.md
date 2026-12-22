@@ -27,3 +27,21 @@ The deletion rules are the product's core promise. Keep them intact:
 ## Done means
 
 `./ci.sh` is green. It runs the dependency gate, `cargo fmt --check`, clippy with `-D warnings`, and `cargo test --locked` with parity required. A behaviour change comes with a test in `tests/cli.rs`, or in `tests/parity.rs` when npkill has the same behaviour. macOS-only code paths need tests gated with `#[cfg(target_os = "macos")]`; GitHub CI runs them on macOS and Linux.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `vonzweigbergksamuel/purgeon`, managed with `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The default five: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+### Wiki
+
+`docs/wiki/` is a local, untracked wiki of dated decisions and lessons, kept by the chief-of-staff skill. When it exists, read `docs/wiki/index.md` before a decision.
