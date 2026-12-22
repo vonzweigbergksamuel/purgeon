@@ -3,3 +3,4 @@ node_modules/
 legacy/
 analysis/
 docs/wiki/
+RELEASING.md
