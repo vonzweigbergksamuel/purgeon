@@ -2,8 +2,16 @@
 
 A very fast alternative to npkill, written in Rust with no dependencies. It finds `node_modules` folders and other build and cache folders, shows how big they are, and deletes the ones you choose. You can use the TUI yourself, or an agent can drive it through JSON.
 
+Runs on macOS and Linux (arm64 and x64). With Node.js:
+
 ```bash
-cargo build --release              # → target/release/purgeon
+npx purgeon                          # run it without installing
+npm install --global purgeon         # or install it
+```
+
+Or download a program from [Releases](https://github.com/vonzweigbergksamuel/purgeon/releases), or build it with `cargo build --release` (→ `target/release/purgeon`).
+
+```bash
 purgeon                              # TUI, node profile
 purgeon -t node_modules              # only node_modules
 purgeon -t .turbo,.next              # only those folders
