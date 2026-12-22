@@ -31,12 +31,14 @@ Each metric is reported on its own. Some are limited by the file system, and tho
 
 | metric | npkill 1.0.0 | purgeon | `rm -rf` | speedup |
 |---|---|---|---|---|
-| cold scan (search + sizes) | 0.91 s | **0.21 s** | – | 4x |
-| warm rescan (after one scan; size cache, no journal on Linux) | 1.05 s | **0.016 s** | – | 65x |
-| `delete-all`: until the command returns | 29.3 s | **0.21 s** | 28.3 s | **140x** |
-| `delete-all` after a scan: until the command returns | 29.3 s | **0.018 s** | – | **1600x** |
-| `delete-all --wait` | – | 29.4 s | – | – |
-| until the disk space is actually free | 28.0 s | 27.5 s | 26.0 s | 1x (file system bound) |
+| cold scan (search + sizes) | 1.41 s | **0.21 s** | – | 7x |
+| warm rescan (after one scan; size cache, no journal on Linux) | 1.45 s | **0.022 s** | – | 66x |
+| `delete-all`: until the disk space is free | 6.8 s | 6.4 s | 16.5 s | about 1x (file system bound) |
+| the same, after a scan | 6.8 s | 5.2 s | – | 1.3x |
+| `delete-all --background`: folders gone, space **not** free yet | 6.8 s | **0.22 s** | – | 31x |
+| the same, after a scan | 6.8 s | **0.024 s** | – | 283x |
+
+Delete times depend heavily on the disk: on a slower day the same VM type took 28 s for npkill and 27.5 s for purgeon. Compare within a table, not between tables.
 
 ### Synthetic fixture, macOS (GitHub runner, arm64)
 
@@ -79,7 +81,7 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 - **Folders gone from your projects: yes, after a scan** (see the `--background` rows). That is useful when you want to carry on working, but the space is not free yet at that point.
 - **Half of the disk space back: 43x** with real packages. Trees without big files gain nothing here.
 - **Cold first scan: no.** Every directory has to be read.
-- **Warm rescans: ~50-70x on Linux, 173x on the macOS runner.**
+- **Warm rescans: 66x on Linux, 173x on the macOS runner.**
 
 ## Safety
 
