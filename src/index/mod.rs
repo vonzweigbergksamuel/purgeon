@@ -4,9 +4,8 @@
 //! One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the
 //! volume's journal UUID, the journal event id captured *before* the walk, the time of
 //! the last full walk and the root; then one `mount \t path` line per mount point below
-//! the root and one `bytes \t mtime \t signature \t path` line per folder. Scans that look
-//! for git worktrees also remember where the repositories are, and scans for the TUI where
-//! files were changed lately.
+//! the root and one `bytes \t mtime \t signature \t path` line per folder. For the ages of
+//! projects it also remembers where the repositories are, and the newest file of each folder.
 //! It is used only when the UUID and the mount points match, the last full walk is less
 //! than 3 days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything
 //! the replay cannot account for (dropped events, ids wrapped, root moved, mounts) means a
@@ -23,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cache;
 use crate::delete::trash;
-use crate::index::planner::{changed_repos, plan_from, touched};
+use crate::index::planner::{changed_repos, plan_from, still_known, touched};
 use crate::options::Opts;
 use crate::project::now_secs;
 use crate::walk::searched;
@@ -45,7 +44,7 @@ pub const IS_DIR: u32 = 0x20000;
 const FULL_SCAN: u32 = USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 
 const MAX_AGE_SECS: u64 = 3 * 86400;
-const MAGIC: &str = "purgeon-index\t3";
+const MAGIC: &str = "purgeon-index\t4";
 
 /// Journal position: which journal (volume UUID) and where in it. And the mount points
 /// below the root, which that journal does not cover.
@@ -70,8 +69,8 @@ pub struct Index {
     pub root: PathBuf,
     pub hits: HashMap<PathBuf, Entry>,
     pub repos: BTreeSet<PathBuf>,
-    /// folders with a file that was changed lately
-    pub changed: BTreeSet<PathBuf>,
+    /// folder -> its newest file
+    pub changed: BTreeMap<PathBuf, u64>,
 }
 
 /// What an incremental scan reports and walks.
@@ -87,7 +86,9 @@ pub struct Plan {
     pub deep: Vec<PathBuf>,
     /// folders that have, or had, a `.git` in them
     pub repos: BTreeSet<PathBuf>,
-    /// folders that may hold a file that was changed lately
+    /// folder -> its newest file, where nothing has changed
+    pub changed: BTreeMap<PathBuf, u64>,
+    /// folders to ask again for their newest file
     pub look: BTreeSet<PathBuf>,
 }
 
@@ -118,7 +119,7 @@ fn fingerprint(o: &Opts) -> u64 {
     for t in &o.targets {
         h = mix(h, &t.name);
         for r in &t.rules {
-            h = mix(h, format!("{:?}{:?}", r.next_to, r.contains).as_bytes());
+            h = mix(h, format!("{r:?}").as_bytes());
         }
     }
     for e in &o.excludes {
@@ -136,8 +137,8 @@ fn fingerprint(o: &Opts) -> u64 {
     if o.worktrees {
         h = mix(h, b"worktrees");
     }
-    if let Some(secs) = o.recent {
-        h = mix(h, format!("recent {secs}").as_bytes());
+    if o.ages {
+        h = mix(h, b"ages");
     }
     h
 }
@@ -155,7 +156,7 @@ pub fn load(o: &Opts) -> Option<Index> {
     let mut hits = HashMap::new();
     let mut mounts = Vec::new();
     let mut repos = BTreeSet::new();
-    let mut changed = BTreeSet::new();
+    let mut changed = BTreeMap::new();
     for line in lines {
         if let Some(m) = line.strip_prefix("mount\t") {
             mounts.push(PathBuf::from(m));
@@ -165,8 +166,9 @@ pub fn load(o: &Opts) -> Option<Index> {
             repos.insert(PathBuf::from(r));
             continue;
         }
-        if let Some(d) = line.strip_prefix("changed\t") {
-            changed.insert(PathBuf::from(d));
+        if let Some(c) = line.strip_prefix("changed\t") {
+            let (newest, dir) = c.split_once('\t')?;
+            changed.insert(PathBuf::from(dir), newest.parse().ok()?);
             continue;
         }
         let mut it = line.splitn(4, '\t');
@@ -220,7 +222,7 @@ pub fn save(
     }
     // a path we cannot write back exactly: no index, full walk next time
     let exact = |p: &Path| p.to_str().is_some_and(ok);
-    let mut paths = hits.iter().map(|h| &h.0).chain(repos).chain(changed.keys());
+    let mut paths = hits.iter().map(|h| &h.0).chain(repos);
     if !paths.all(|p| exact(p)) {
         let _ = fs::remove_file(&f);
         return;
@@ -228,8 +230,18 @@ pub fn save(
     for r in repos {
         out.push_str(&format!("repo\t{}\n", r.display()));
     }
-    for d in changed.keys() {
-        out.push_str(&format!("changed\t{}\n", d.display()));
+    // Any folder can be in here, so one odd name must not cost the whole index: what is in
+    // it counts for the folder above. That is still in the same project, as all of those
+    // can be written.
+    let mut newest: BTreeMap<&Path, u64> = BTreeMap::new();
+    for (d, &t) in changed {
+        if let Some(d) = d.ancestors().find(|a| exact(a)) {
+            let known = newest.entry(d).or_default();
+            *known = t.max(*known);
+        }
+    }
+    for (d, t) in newest {
+        out.push_str(&format!("changed\t{t}\t{}\n", d.display()));
     }
     for (p, sig, bytes, m) in hits {
         let ps = p.display();
@@ -252,7 +264,7 @@ pub fn stamp(root: &Path) -> Option<Stamp> {
 /// Load the index, replay the journal since it was written, and plan the scan. Also
 /// returns when the last full walk was. None = do a full walk.
 pub fn plan(o: &Opts, now: &Stamp) -> Option<(Plan, u64)> {
-    let idx = load(o)?;
+    let mut idx = load(o)?;
     let age = now_secs().checked_sub(idx.walked); // None: from the future
     if idx.stamp.uuid != now.uuid
         || idx.stamp.mounts != now.mounts
@@ -277,19 +289,26 @@ pub fn plan(o: &Opts, now: &Stamp) -> Option<(Plan, u64)> {
     }
     let events = fsevents::replay(&o.root, idx.stamp.event_id, &exclude)?;
     let mut repos = idx.repos;
-    if o.worktrees {
+    if o.worktrees || o.ages {
         repos.extend(changed_repos(&idx.hits, &events));
     }
     let mut look = BTreeSet::new();
-    if o.recent.is_some() {
-        look = idx.changed;
-        look.extend(touched(&idx.hits, &events));
+    if o.ages {
+        look = touched(&idx.hits, &events);
         look.retain(|d| searched(o, d));
     }
+    // The journal was not asked about ~/Library. What a scan reports there (see
+    // `library_store`) is measured every time.
+    let lib = o.home_library.as_ref().filter(|_| !o.include_sensitive);
+    if let Some(lib) = lib.filter(|l| l.starts_with(&o.root) && **l != o.root) {
+        idx.hits.retain(|h, _| !h.starts_with(lib));
+    }
     let plan = plan_from(o, idx.hits, &events, &now.mounts)?;
+    let changed = still_known(idx.changed, &plan, &look, &events);
     Some((
         Plan {
             repos,
+            changed,
             look,
             ..plan
         },

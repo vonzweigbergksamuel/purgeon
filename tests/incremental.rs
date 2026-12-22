@@ -374,3 +374,33 @@ fn a_rescan_notices_edited_files() {
     // both are in the index now
     safe("✓ rescanned in", "in 1 of 1 folder will be deleted");
 }
+
+#[test]
+fn ages_come_from_the_index_and_from_edited_files() {
+    let fx = Fx::new("inc-ages");
+    for p in ["a", "b", "c", "moved"] {
+        fx.project(p, 1, 1);
+        fx.file(&format!("{p}/src/deep/x.js"), 10);
+    }
+    fx.age();
+    fx.file("a/src/deep/x.js", 11);
+    fx.file("moved/src/deep/x.js", 11);
+    let young = |index: &str| -> Vec<String> {
+        let (j, _) = fx.json(&["scan", "-s", "path"]);
+        assert_eq!(j.get("index").str(), index);
+        let young = |r: &&Json| r.get("age_days").u64() == 0;
+        let name = |r: &Json| {
+            let p = std::path::PathBuf::from(r.get("path").str());
+            let project = p.parent().unwrap().file_name().unwrap();
+            project.to_string_lossy().into_owned()
+        };
+        let all = j.get("results").arr().iter();
+        all.filter(young).map(name).collect()
+    };
+    assert_eq!(young("full"), ["a", "moved"]);
+    assert_eq!(young("incremental"), ["a", "moved"]); // from the index
+    fx.file("b/src/deep/x.js", 11);
+    fs::rename(fx.p("moved"), fx.p("new-name")).unwrap();
+    assert_eq!(young("incremental"), ["a", "b", "new-name"]);
+    assert_eq!(young("incremental"), ["a", "b", "new-name"]);
+}

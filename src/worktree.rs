@@ -17,6 +17,7 @@ use std::{fs, thread};
 use crate::event::Event;
 use crate::options::{base_opts, Opts};
 use crate::project::Ages;
+use crate::targets::profile_targets;
 use crate::walk::{start_search, Start};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,11 +202,12 @@ fn brings_commands(dir: &Path) -> Option<bool> {
 /// folders, where agents like to put worktrees, so this looks everywhere, whatever the
 /// scan was told to leave out. Only build folders are skipped: some package managers keep
 /// checkouts in them. None = a folder cannot be read.
-fn repos_inside(opts: &Opts, w: &Worktree) -> Option<usize> {
+fn repos_inside(w: &Worktree) -> Option<usize> {
     let dir = fs::canonicalize(&w.path).ok()?;
     let mut o = base_opts(false);
     o.root = dir.clone();
-    o.targets = opts.targets.clone();
+    // whatever is searched for now, so that every command gives the same answer
+    o.targets = profile_targets("all").unwrap();
     o.include_sensitive = true;
     o.no_size = true;
     o.worktrees = true;
@@ -231,7 +233,7 @@ fn repos_inside(opts: &Opts, w: &Worktree) -> Option<usize> {
 
 /// What deleting `w` would lose. Anything unclear counts. None = nothing. The scan and
 /// the last check both ask this, so they cannot disagree.
-pub fn unsaved(opts: &Opts, w: &Worktree) -> Option<String> {
+pub fn unsaved(w: &Worktree) -> Option<String> {
     let dir = &w.path;
     let mut lost: Vec<String> = Vec::new();
     let mut count = |n: usize, one: &str, many: &str| match n {
@@ -239,7 +241,7 @@ pub fn unsaved(opts: &Opts, w: &Worktree) -> Option<String> {
         1 => lost.push(format!("1 {one}")),
         _ => lost.push(format!("{n} {many}")),
     };
-    match repos_inside(opts, w) {
+    match repos_inside(w) {
         Some(n) => count(
             n,
             "other git repository inside",
@@ -296,9 +298,9 @@ pub fn unsaved(opts: &Opts, w: &Worktree) -> Option<String> {
 }
 
 /// The last check, right before `dir` is deleted. `agreed`: see `Grounds::Worktree`.
-pub fn check(opts: &Opts, dir: &Path, agreed: Option<&str>) -> Result<Worktree, String> {
+pub fn check(dir: &Path, agreed: Option<&str>) -> Result<Worktree, String> {
     let w = at(dir).ok_or("no longer a worktree that can be deleted")?;
-    match unsaved(opts, &w) {
+    match unsaved(&w) {
         None => Ok(w),
         Some(now) if agreed == Some(now.as_str()) => Ok(w),
         Some(now) => Err(format!("kept, it has unsaved work now: {now}")),
@@ -327,6 +329,7 @@ pub fn report(
 ) {
     let mut found = find(opts, repos);
     for w in &mut found {
+        ages.add_repo(&w.path); // it may be in a folder that is not searched
         w.mtime = ages.of(&w.path, w.mtime);
     }
     for (i, w) in found.iter().enumerate() {
@@ -351,7 +354,7 @@ pub fn report(
                     let i = next.fetch_add(1, SeqCst);
                     found.get(i).map(|w| (i, w))
                 } {
-                    let work = unsaved(opts, w).map_or(Work::Saved, Work::Unsaved);
+                    let work = unsaved(w).map_or(Work::Saved, Work::Unsaved);
                     let _ = tx.send(Event::Checked(first_id + i, work));
                 }
             });

@@ -307,6 +307,27 @@ fn p_all_profiles_rules() {
 // ───────────── R24-R27: ignore list and excludes ─────────────
 
 #[test]
+fn p_older_than_spares_projects_with_edited_files() {
+    let fx = Fx::new("p-age");
+    for p in ["active", "old"] {
+        fx.project(p, 1, 1);
+        fx.file(&format!("{p}/src/deep/main.ts"), 10);
+    }
+    fx.age();
+    fx.file("active/src/deep/main.ts", 11);
+    let t = ["-t", "node_modules"];
+    let all = compare(&fx, &fx.work(), &t, &t, "without an age filter");
+    if npkill().is_some() {
+        assert_eq!(all.len(), 2);
+    }
+    let t = ["-t", "node_modules", "--older-than", "90"];
+    let old = compare(&fx, &fx.work(), &t, &t, "--older-than");
+    if npkill().is_some() {
+        assert_eq!(old.len(), 1);
+    }
+}
+
+#[test]
 fn p_default_ignored_and_excludes() {
     let fx = Fx::new("p-ignore");
     fx.project("a", 1, 1);

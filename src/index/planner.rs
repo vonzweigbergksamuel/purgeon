@@ -1,6 +1,6 @@
 //! From what the journal says has changed to what has to be walked or measured again.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -27,6 +27,31 @@ pub(super) fn touched(
     }
     dirs.retain(|d| !d.ancestors().any(|a| hits.contains_key(a)));
     dirs
+}
+
+/// What the index knows about the newest file of each folder, without what may no longer
+/// hold: `look` and what `plan` walks is looked at again, and the rest is gone.
+pub fn still_known(
+    mut changed: BTreeMap<PathBuf, u64>,
+    plan: &Plan,
+    look: &BTreeSet<PathBuf>,
+    events: &[(PathBuf, u32)],
+) -> BTreeMap<PathBuf, u64> {
+    let replaced = MUST_SCAN_SUB_DIRS | REMOVED | RENAMED;
+    let replaced = events.iter().filter(|e| e.1 & replaced != 0).map(|e| &e.0);
+    for top in replaced.chain(&plan.deep).chain(&plan.new_hits) {
+        let from = (
+            std::ops::Bound::Included(top.as_path()),
+            std::ops::Bound::Unbounded,
+        );
+        let below = changed.range::<Path, _>(from).map(|c| c.0);
+        let below: Vec<PathBuf> = below.take_while(|d| d.starts_with(top)).cloned().collect();
+        for d in &below {
+            changed.remove(d);
+        }
+    }
+    changed.retain(|d, _| !look.contains(d));
+    changed
 }
 
 /// Folders whose `.git` has changed: they may be repositories the index does not know.
@@ -186,13 +211,25 @@ struct Changes {
 
 /// None = full walk.
 fn classify_events(
-    root: &Path,
+    o: &Opts,
     hits: &HashMap<PathBuf, Entry>,
     sorted: &BTreeSet<PathBuf>,
     events: &[(PathBuf, u32)],
     mounts: &[PathBuf],
 ) -> Option<Changes> {
+    let root = o.root.as_path();
     let mut c = Changes::default();
+    // Rules may also look one folder further up: `vendor/bundle` belongs to a Gemfile.
+    let rules = || o.targets.iter().flat_map(|t| &t.rules);
+    let further = |p: &Path| -> Vec<PathBuf> {
+        let named = |n: &String| {
+            let up = n.strip_prefix("../").map(OsStr::new);
+            up.is_some() && up == p.file_name()
+        };
+        let of = rules().filter(|r| r.next_to.iter().any(named));
+        of.filter_map(|r| Some(p.parent()?.join(r.inside.as_ref()?)))
+            .collect()
+    };
     let mut gone: HashSet<&Path> = HashSet::new();
     let mut last: Option<&Path> = None;
     for (p, f) in events {
@@ -221,6 +258,7 @@ fn classify_events(
         if f & (MUST_SCAN_SUB_DIRS | REMOVED | RENAMED) != 0 {
             gone.insert(p);
         }
+        c.shallow.extend(further(p));
         // A folder's rules look at its siblings (next_to) and its children
         // (contains): look at the parent and grandparent of every change again.
         if let Some(par) = p.parent().filter(|d| d.starts_with(root)) {
@@ -297,7 +335,7 @@ pub fn plan_from(
         mut checks,
         mut deep,
         shallow,
-    } = classify_events(&o.root, &hits, &sorted, events, mounts)?;
+    } = classify_events(o, &hits, &sorted, events, mounts)?;
     for m in mounts {
         if let Some(h) = hit_of(&hits, &o.root, m, &mut None) {
             checks.need(h, Check::IdentityAndSize);

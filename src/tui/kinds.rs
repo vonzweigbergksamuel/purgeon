@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::options::{Opts, TargetsFrom};
-use crate::targets::{parse_entry, profile_targets, Target, PROFILES};
+use crate::targets::{parse_entry, profile_targets, profiles, Target};
 use crate::term::{bar, trunc_right, width, BarColor, Key};
 use crate::text::human;
 use crate::tui::screen::{folders, window};
@@ -29,11 +29,8 @@ pub(super) enum KindRow {
 
 /// The groups of step 1. The first one is chosen from the start.
 pub(super) fn groups(o: &Opts) -> Vec<Group> {
-    let kinds = |ts: &[Target]| -> Vec<Kind> {
-        ts.iter()
-            .map(|t| Kind::Folder(String::from_utf8_lossy(&t.name).into_owned()))
-            .collect()
-    };
+    let kinds =
+        |ts: &[Target]| -> Vec<Kind> { ts.iter().map(|t| Kind::Folder(t.label())).collect() };
     let group = |name, about, kinds| Group {
         name,
         about,
@@ -51,24 +48,27 @@ pub(super) fn groups(o: &Opts) -> Vec<Group> {
         let more = all.into_iter().filter(|k| !default.contains(k)).collect();
         let about = "JavaScript and TypeScript folders that an install or a build brings back";
         let default = group("Default", about, default);
-        let about = "Build and cache folders of Python, Rust, Java, Swift and others";
+        let about =
+            "Build and cache folders of Python, Rust, Java, Swift and others, and the pnpm store";
         vec![default, group("Other languages", about, more)]
     };
     groups[0].always = true;
+    if groups[0].kinds.is_empty() {
+        groups.clear(); // `-p worktrees`
+    }
     if o.worktrees {
         let about = "Whole git worktrees, not only their build folders. Branches are kept";
         let mut trees = group("Worktrees", about, vec![Kind::Worktree]);
         (trees.solo, trees.always) = (true, true);
-        groups.insert(1, trees);
+        groups.insert(groups.len().min(1), trees);
     }
     groups
 }
 
 /// Which languages a type belongs to.
 pub(super) fn about_kind(kind: &str) -> String {
-    let of: Vec<&str> = PROFILES
-        .iter()
-        .filter(|p| p.2.iter().any(|e| parse_entry(e).name == kind.as_bytes()))
+    let of: Vec<&str> = profiles()
+        .filter(|p| p.2.iter().any(|e| parse_entry(e).label() == kind))
         .map(|p| p.1.trim_end_matches(" (default)"))
         .collect();
     of.join(", ")

@@ -19,8 +19,7 @@ use crate::dirfd::{open_dir, Loc};
 use crate::event::Event;
 use crate::lister::Want;
 use crate::options::Opts;
-use crate::project::now_secs;
-use crate::risk::sensitive_dir;
+use crate::risk::{library_store, sensitive_dir};
 use crate::{cache, index, lister};
 
 pub struct Found {
@@ -31,7 +30,7 @@ pub struct Found {
 
 pub enum Job {
     Scan(PathBuf, Loc),
-    /// Only see whether a file in this directory was changed lately.
+    /// Only see how new the newest file in this directory is.
     Look(PathBuf, Loc),
     Size(Arc<Found>, Loc),
     Remove(Arc<RmNode>),
@@ -51,8 +50,6 @@ pub struct Shared {
     known: HashSet<PathBuf>,
     /// per folder that is being deleted (by id): the turns of its disk
     turns: Vec<Arc<Turns>>,
-    /// report files changed since then
-    changed_since: Option<u64>,
 }
 
 impl Shared {
@@ -144,7 +141,7 @@ fn file_time(name: &[u8], is_dir: bool, mtime: u64) -> u64 {
 }
 
 fn report_change(sh: &Shared, dir: &Path, newest: u64) {
-    if sh.changed_since.is_some_and(|since| newest >= since) {
+    if sh.opts.ages && newest > 0 {
         let _ = sh.tx.send(Event::Changed(dir.to_path_buf(), newest));
     }
 }
@@ -164,9 +161,9 @@ pub fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mu
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut repo = false;
     let mut newest = 0;
-    let want = match sh.changed_since {
-        Some(_) => Want::Times,
-        None => Want::Names,
+    let want = match o.ages {
+        true => Want::Times,
+        false => Want::Names,
     };
     let _ = lister::list_fd(&fd, buf, want, |name, is_dir, _, t| {
         repo |= name == b".git";
@@ -176,7 +173,7 @@ pub fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mu
         }
     });
     report_change(sh, dir, newest);
-    if repo && o.worktrees {
+    if repo && (o.worktrees || o.ages) {
         let _ = sh.tx.send(Event::Repo(dir.to_path_buf()));
     }
     // Classified after the listing: rules may have to look at the disk.
@@ -331,6 +328,7 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
         .flatten()
         .filter(|(s, _)| *s == sig && sig != 0)
         .map(|c| c.1);
+    let cached = if sh.opts.no_size { Some(0) } else { cached };
     let loc = Loc::root(&path);
     let _ = sh.tx.send(Event::Found(id, path, sig));
     match cached {
@@ -377,8 +375,12 @@ pub fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
         opts: opts.clone(),
         known,
         turns,
-        changed_since: opts.recent.map(|secs| now_secs().saturating_sub(secs)),
     });
+    if matches!(start, Start::Scan(_) | Start::Incremental(_)) {
+        if let Some(store) = library_store(&opts) {
+            report_hit(&sh, store, true);
+        }
+    }
     match start {
         Start::Incremental(plan) => {
             for (path, e) in plan.known {

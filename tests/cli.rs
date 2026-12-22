@@ -281,6 +281,34 @@ fn older_than_and_age_sort() {
 }
 
 #[test]
+fn an_edited_source_file_makes_a_project_young() {
+    let fx = Fx::new("age-edited");
+    let nm = fx.project("active", 1, 1);
+    let old = fx.project("old", 1, 1);
+    fx.file("active/src/deep/main.ts", 10);
+    fx.age();
+    let all = fx.json(&["scan", "-s", "path"]).0;
+    for r in all.get("results").arr() {
+        assert!(r.get("age_days").u64() > 2000);
+    }
+    fx.file("active/src/deep/main.ts", 11); // the times of its folders stay as they were
+    let all = fx.json(&["scan", "-s", "path"]).0;
+    assert_eq!(all.get("results").paths(), [s(&nm), s(&old)]);
+    let ages = all.get("results").arr().iter();
+    let ages: Vec<u64> = ages.map(|r| r.get("age_days").u64()).collect();
+    assert!(ages[0] == 0 && ages[1] > 2000, "{ages:?}");
+    let filter = ["--older-than", "90"];
+    let (j, _) = fx.json(&["scan", filter[0], filter[1]]);
+    assert_eq!(j.get("results").paths(), [s(&old)]);
+    let out = fx.run(&["scan", "--ndjson", filter[0], filter[1]]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(&s(&old)) && !text.contains(&s(&nm)), "{text}");
+    let (j, _) = fx.json(&["delete-all", "-y", filter[0], filter[1]]);
+    assert_eq!(j.get("deleted").paths(), [s(&old)]);
+    assert!(exists(&nm));
+}
+
+#[test]
 fn json_schema_scan() {
     let fx = Fx::new("schema");
     fx.project("a", 1, 1);
@@ -362,6 +390,259 @@ fn bad_usage_exits_2() {
 }
 
 // ───────────── deleting ─────────────
+
+#[test]
+fn every_profile_in_the_help_exists() {
+    let fx = Fx::new("help");
+    let help = String::from_utf8(fx.run(&["--help"]).stdout).unwrap();
+    let list = help.split_once("Presets: ").unwrap().1;
+    let list = list.split_once(" (default").unwrap().0;
+    let names: Vec<&str> = list.split(',').map(str::trim).collect();
+    assert!(names.contains(&"ruby") && names.contains(&"all"));
+    for p in names.into_iter().chain(["worktrees"]) {
+        let out = fx.run(&["scan", "-p", p]);
+        assert_eq!(out.status.code(), Some(0), "-p {p}");
+    }
+}
+
+#[test]
+fn a_refusal_in_the_npkill_format_is_a_failure() {
+    let fx = Fx::new("npkill-refused");
+    let nm = fx.project("a", 1, 1);
+    let src = fx.dir("a/src");
+    for dry_run in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["delete", "--npkill-format"];
+        args.extend(dry_run);
+        let (nm, src) = (s(&nm), s(&src));
+        args.extend([nm.as_str(), src.as_str()]);
+        let (j, code) = fx.json(&args);
+        assert_eq!(code, 1);
+        let rs = j.get("results").arr();
+        assert_eq!(j.get("results").paths(), [nm, src]);
+        assert!(matches!(
+            rs[0].get("deletion").get("success"),
+            Json::Bool(true)
+        ));
+        let refused = rs[1].get("deletion");
+        assert!(matches!(refused.get("success"), Json::Bool(false)));
+        let why = refused.get("error").str();
+        assert!(why.contains("not one of the targets"), "{why}");
+    }
+    assert!(exists(&src) && !exists(&nm));
+}
+
+#[test]
+fn types_that_npkill_does_not_know() {
+    let fx = Fx::new("more-types");
+    for f in [
+        "gem/Gemfile",
+        "gem/vendor/bundle/ruby/3.4.0/x.rb",
+        "ios/Podfile",
+        "ios/Pods/Manifest.lock",
+        "ios/DerivedData/ModuleCache.noindex/x",
+        "expo/package.json",
+        "expo/.expo/x",
+        "astro/package.json",
+        "astro/.astro/x",
+        // not these
+        "a/vendor/bundle/ruby/x",
+        "gem/lib/bundle/ruby/x.rb",
+        "b/Pods/x",
+        "c/DerivedData/x",
+        "d/.expo/x",
+        "e/.astro/x",
+    ] {
+        fx.file(f, 10);
+    }
+    let found = |p: &str| {
+        let (j, _) = fx.json(&["scan", "-p", p]);
+        j.get("results").paths()
+    };
+    let at = |p: &str| s(&fx.p(p));
+    assert_eq!(found("ruby"), [at("gem/vendor/bundle")]);
+    assert_eq!(found("xcode"), [at("ios/DerivedData"), at("ios/Pods")]);
+    assert_eq!(found("expo"), [at("expo/.expo")]);
+    assert_eq!(found("astro"), [at("astro/.astro")]);
+    assert_eq!(found("all").len(), 5);
+    assert!(found("node").is_empty(), "the default is what npkill has");
+    let (_, code) = fx.json(&["delete", "-p", "ruby", &at("gem/lib/bundle")]);
+    assert_eq!(code, 1);
+}
+
+/// A pnpm store in `dir` (below the home folder of the fixture).
+fn pnpm_store(fx: &Fx, dir: &str) -> std::path::PathBuf {
+    let store = fx.root.join("home").join(dir);
+    fs::create_dir_all(store.join("v10/files/ab")).unwrap();
+    fs::write(store.join("v10/files/ab/cdef"), vec![b'x'; 9000]).unwrap();
+    store
+}
+
+#[test]
+fn the_pnpm_store_is_found_unless_something_links_into_it() {
+    let fx = Fx::new("pnpm-store");
+    let home = s(&fx.root.join("home"));
+    let mut stores = vec![
+        pnpm_store(&fx, ".local/share/pnpm/store"),
+        pnpm_store(&fx, ".pnpm-store"),
+    ];
+    if cfg!(target_os = "macos") {
+        stores.push(pnpm_store(&fx, "Library/pnpm/store"));
+    }
+    stores.sort();
+    let names: Vec<String> = stores.iter().map(|p| s(p)).collect();
+    pnpm_store(&fx, ".config/pnpm/store"); // not a place where pnpm puts it
+    pnpm_store(&fx, "Library/other/store");
+    let found = || {
+        let (j, _) = fx.json(&["scan", &home, "-p", "pnpm"]);
+        for r in j.get("results").arr() {
+            assert_eq!(r.get("age_days").u64(), 0, "used just now");
+            assert!(r.get("bytes").u64() >= 9000);
+        }
+        j.get("results").paths()
+    };
+    if cfg!(target_os = "macos") {
+        assert_eq!(found(), names);
+        // measured again, although the journal is not asked about ~/Library
+        fs::write(
+            fx.root.join("home/Library/pnpm/store/v10/files/ab/more"),
+            [b'x'; 90_000],
+        )
+        .unwrap();
+        let (j, _) = fx.json(&["scan", &home, "-p", "pnpm"]);
+        assert!(j.get("total_bytes").u64() > 90_000);
+    }
+    assert_eq!(found().iter().filter(|p| !p.contains("Library")).count(), 2);
+    let (j, _) = fx.json(&["scan", &home]);
+    assert_eq!(j.get("count").u64(), 0, "not in the default");
+    // global tools of pnpm 11 are links into `links`
+    let used = &names[0];
+    fs::create_dir_all(stores[0].join("v11/links/@/tool")).unwrap();
+    assert!(!found().contains(used));
+    let (j, code) = fx.json(&["delete", "-p", "pnpm", used, &names[1]]);
+    assert_eq!(code, 1);
+    assert_eq!(j.get("deleted").paths(), [names[1].clone()]);
+    assert_eq!(j.get("refused").paths(), std::slice::from_ref(used));
+    assert!(exists(&stores[0]) && !exists(&stores[1]));
+}
+
+/// A repository in `main`, and a function that adds worktrees to it.
+fn repository(fx: &Fx) -> impl Fn(&str) -> std::path::PathBuf + '_ {
+    let main = fx.dir("main");
+    fx.git(&main, &["init", "-q", "-b", "trunk"]);
+    fs::write(main.join(".gitignore"), "node_modules\n").unwrap();
+    fx.git(&main, &["add", "."]);
+    fx.git(&main, &["commit", "-q", "-m", "a"]);
+    move |name| {
+        let dir = fx.p(name);
+        fx.git(&main, &["worktree", "add", "-q", dir.to_str().unwrap()]);
+        dir
+    }
+}
+
+#[test]
+fn scan_lists_worktrees_and_what_they_would_lose() {
+    let fx = Fx::new("wt-scan");
+    let add = repository(&fx);
+    let (saved, unsaved) = (add("saved"), add("unsaved"));
+    fs::write(unsaved.join("idea.txt"), "only here").unwrap();
+    let nm = fx.project("saved", 1, 1);
+    fs::remove_file(saved.join("package.json")).unwrap();
+    let (j, code) = fx.json(&["scan", "-p", "worktrees", "-s", "path"]);
+    assert_eq!(code, 0);
+    assert_eq!(j.get("results").paths(), [s(&saved), s(&unsaved)]);
+    let [a, b] = &j.get("results").arr()[..] else {
+        panic!()
+    };
+    assert_eq!(a.get("target").str(), "worktree");
+    assert_eq!(a.get("branch").str(), "saved");
+    assert!(matches!(a.get("unsaved"), Json::Null));
+    assert_eq!(b.get("unsaved").str(), "1 file not committed");
+    assert_eq!(a.get("age_days").u64(), 0);
+    // a build folder in a worktree is part of it: counted once
+    let bytes = |j: &Json| -> Vec<u64> {
+        let all = j.get("results").arr().iter();
+        all.map(|r| r.get("bytes").u64()).collect()
+    };
+    let trees: u64 = bytes(&j).iter().sum();
+    let (j, _) = fx.json(&["scan", "-p", "node,worktrees"]);
+    assert!(j.get("results").paths().contains(&s(&nm)));
+    assert_eq!(bytes(&j).len(), 3);
+    assert_eq!(j.get("total_bytes").u64(), trees);
+    // only when asked for
+    for p in ["node", "all"] {
+        let (j, _) = fx.json(&["scan", "-p", p]);
+        assert_eq!(j.get("results").paths(), [s(&nm)], "-p {p}");
+    }
+}
+
+#[test]
+fn delete_takes_worktrees_without_unsaved_work() {
+    let fx = Fx::new("wt-delete");
+    let add = repository(&fx);
+    let (saved, unsaved) = (add("saved"), add("unsaved"));
+    fs::write(unsaved.join("idea.txt"), "only here").unwrap();
+    let (saved, unsaved) = (s(&saved), s(&unsaved));
+    let main = s(&fx.p("main"));
+    let reason = |j: &Json, i: usize| {
+        let refused = j.get("refused").arr();
+        refused[i].get("reason").str().to_string()
+    };
+    // without -p worktrees it says how, not "use --force"
+    let (j, code) = fx.json(&["delete", &saved]);
+    assert_eq!(code, 1);
+    let why = reason(&j, 0);
+    assert!(why.contains("-p worktrees") && !why.contains("--force"));
+    let (j, code) = fx.json(&["delete", "-p", "worktrees", &saved, &unsaved, &main]);
+    assert_eq!(code, 1);
+    assert_eq!(j.get("deleted").paths(), std::slice::from_ref(&saved));
+    assert!(reason(&j, 0).contains("unsaved work: 1 file not committed"));
+    assert!(reason(&j, 1).contains("main one"), "{}", reason(&j, 1));
+    assert!(exists(&fx.p("unsaved/idea.txt")) && exists(&fx.p("main/.git")));
+    // git knows it is gone, and its branch is still there
+    fx.git(&fx.p("main"), &["checkout", "-q", "saved"]);
+    let (j, code) = fx.json(&["delete", "-p", "worktrees", "--force", &unsaved]);
+    assert_eq!(code, 0);
+    assert_eq!(j.get("deleted").paths(), [unsaved]);
+    assert!(!exists(&fx.p("main/.git/worktrees/unsaved")));
+}
+
+#[test]
+fn delete_all_never_takes_unsaved_work() {
+    let fx = Fx::new("wt-delete-all");
+    let add = repository(&fx);
+    let (saved, unsaved) = (add("saved"), add("unsaved"));
+    let a = fx.project("a", 1, 1);
+    let inside = add("a/node_modules/pkg0/tree"); // would go along with node_modules
+    for d in [&unsaved, &inside] {
+        fs::write(d.join("idea.txt"), "only here").unwrap();
+    }
+    let nested = |p: &str| fx.file(&format!("{p}/node_modules/x.js"), 50_000);
+    let in_saved = nested("saved");
+    let in_unsaved = nested("unsaved");
+    let args = ["delete-all", "-p", "node,worktrees", "--force"];
+    let (dry, _) = fx.json(&[&args[..], &["--dry-run"]].concat());
+    assert!(exists(&in_saved));
+    let (j, code) = fx.json(&[&args[..], &["-y"]].concat());
+    assert_eq!(code, 1, "something was kept");
+    let mut gone = vec![
+        s(&saved),
+        s(in_saved.parent().unwrap()),
+        s(in_unsaved.parent().unwrap()),
+    ];
+    gone.sort();
+    assert_eq!(j.get("deleted").paths(), gone);
+    assert_eq!(dry.get("would_delete").paths(), gone);
+    // nothing is counted twice
+    assert_eq!(
+        dry.get("would_free_bytes").u64(),
+        j.get("freed_bytes").u64()
+    );
+    assert_eq!(j.get("refused").arr().len(), 3);
+    assert!(exists(&a) && !exists(&saved));
+    for d in [&unsaved, &inside] {
+        assert!(exists(&d.join("idea.txt")), "{d:?}");
+    }
+}
 
 #[test]
 fn delete_removes_exactly_the_given_folder() {
@@ -1345,6 +1626,29 @@ fn cache_is_reused_and_invalidated_by_installs() {
     fs::write(a.join(".package-lock.json"), "{\"changed\":true}").unwrap();
     let (j4, _) = fx.json(&["scan", "-t", "node_modules"]);
     assert_eq!(j4.get("total_bytes").u64(), du_files(&a));
+}
+
+#[test]
+fn a_folder_that_grows_without_an_install_is_measured_again() {
+    let fx = Fx::new("cache-grows");
+    let nm = fx.project("a", 1, 1);
+    fx.file("a/node_modules/.cache/babel/deep/1", 10);
+    fx.file("a/package-lock.json", 10);
+    let next = fx.file("a/.next/server/page.js", 10);
+    let next = next.ancestors().nth(2).unwrap().to_path_buf();
+    let scan = || {
+        let (j, _) = fx.json(&["scan", "--no-index", "--min-size", "10MB"]);
+        assert_eq!(j.get("count").u64(), j.get("results").arr().len() as u64);
+        j.get("results").paths()
+    };
+    assert!(scan().is_empty());
+    fx.file("a/.next/server/big.js", 11 << 20);
+    assert_eq!(scan(), [s(&next)]);
+    // the times of .cache and .cache/babel do not change
+    fx.file("a/node_modules/.cache/babel/deep/2", 11 << 20);
+    assert_eq!(scan(), [s(&next), s(&nm)]);
+    let (j, _) = fx.json(&["delete", &s(&next), "--dry-run"]);
+    assert!(j.get("would_free_bytes").u64() > 11 << 20);
 }
 
 #[test]

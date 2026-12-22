@@ -2,10 +2,10 @@
 
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # 65 tests of our own (~10 s)
-cargo test --bin purgeon       # 57 unit tests (the incremental planner, the TUI and safety, on every OS)
-cargo test --test incremental  # 18 macOS tests against the real FSEvents journal
-cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
+cargo test --test cli          # 73 tests of our own (~10 s)
+cargo test --bin purgeon       # 60 unit tests (the incremental planner, the TUI and safety, on every OS)
+cargo test --test incremental  # 19 macOS tests against the real FSEvents journal
+cargo test --test parity       # 10 parity tests against npkill 1.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
 bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project

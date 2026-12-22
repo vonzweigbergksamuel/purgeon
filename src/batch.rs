@@ -1,5 +1,6 @@
 //! The modes without a TUI: `scan`, `delete` and `delete-all`.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
@@ -15,16 +16,19 @@ use crate::delete::{
 use crate::event::Event;
 use crate::options::{die, target_names, Format, Opts, World};
 use crate::os::is_tty;
-use crate::project::{now_secs, project_mtime};
+use crate::project::now_secs;
 use crate::risk::{is_risky, risk_reason, Subject};
-use crate::scan::{collect_all, Collected, Hit};
+use crate::scan::{collect_all, total, Collected, Hit, Tree};
 use crate::text::{human, json_str};
-use crate::walk::{start_search, Start};
+use crate::walk::{is_checkout, start_search, Start};
+use crate::worktree;
 
 /// One result in npkill 1.0's JSON shape (cli/services/json-output.service.js).
 pub fn npkill_result(h: &Hit, deletion: Option<&Result<(), String>>) -> String {
-    let risk = match risk_reason(&h.path, Subject::Folder) {
-        Some(r) => format!("{{\"isSensitive\":true,\"reason\":{}}}", json_str(r)),
+    let unsaved = h.tree.as_ref().and_then(|t| t.unsaved.as_ref());
+    let risk = h.risk.map(str::to_string);
+    let risk = match risk.or(unsaved.map(|u| format!("Unsaved work: {u}"))) {
+        Some(r) => format!("{{\"isSensitive\":true,\"reason\":{}}}", json_str(&r)),
         None => "{\"isSensitive\":false}".to_string(),
     };
     let del = match deletion {
@@ -60,6 +64,7 @@ pub fn run_scan(opts: &Arc<Opts>) -> i32 {
         took,
         seen,
         index,
+        ..
     } = collect_all(opts);
     if opts.npkill_format && opts.format != Format::Text {
         let rs: Vec<String> = hits.iter().map(|h| npkill_result(h, None)).collect();
@@ -68,7 +73,7 @@ pub fn run_scan(opts: &Arc<Opts>) -> i32 {
         }
         return 0;
     }
-    let total: u64 = hits.iter().map(|h| h.bytes).sum();
+    let total = total(&hits);
     let mut out = io::BufWriter::new(io::stdout().lock());
     match opts.format {
         Format::Json => {
@@ -98,11 +103,12 @@ pub fn run_scan(opts: &Arc<Opts>) -> i32 {
                     .unwrap_or("     ?".into());
                 let _ = writeln!(
                     out,
-                    "{:>10}  {}  {}{}",
+                    "{:>10}  {}  {}{}{}",
                     human(h.bytes),
                     age,
                     h.path.display(),
-                    if h.risky { "  ⚠" } else { "" }
+                    if h.risky() { "  ⚠" } else { "" },
+                    h.tree.as_ref().map(about_tree).unwrap_or_default()
                 );
             }
             let _ = out.flush();
@@ -122,6 +128,35 @@ pub fn run_scan(opts: &Arc<Opts>) -> i32 {
     0
 }
 
+fn about_tree(t: &Tree) -> String {
+    let branch = t.branch.as_deref().unwrap_or("no branch");
+    match &t.unsaved {
+        None => format!("  (worktree, {branch})"),
+        Some(what) => format!("  (worktree, {branch}, unsaved work: {what})"),
+    }
+}
+
+/// `delete -p worktrees`: the worktree at `p`, or why it stays. None = it is not one.
+fn worktree_at(opts: &Opts, p: &Path) -> Option<Result<Tree, String>> {
+    let w = worktree::at(p)?;
+    if !opts.worktrees {
+        // Without the check for unsaved work, only --force will do.
+        let why = "is a git worktree (use -p worktrees, which checks it for unsaved work)";
+        return (!opts.force).then(|| Err(why.into()));
+    }
+    if !opts.force && risk_reason(p, Subject::Worktree).is_some() {
+        return Some(Err("risky location (use --force)".into()));
+    }
+    let unsaved = worktree::unsaved(&w);
+    Some(match unsaved {
+        Some(what) if !opts.force => Err(format!("unsaved work: {what} (use --force to lose it)")),
+        unsaved => Ok(Tree {
+            branch: w.branch,
+            unsaved,
+        }),
+    })
+}
+
 /// Why a path must not be deleted (None = fine).
 fn refuse_reason(opts: &Arc<Opts>, p: &Path) -> Option<String> {
     let request = Request {
@@ -129,6 +164,9 @@ fn refuse_reason(opts: &Arc<Opts>, p: &Path) -> Option<String> {
         grounds: grounds(opts.force),
     };
     match check_deletable(opts, &request) {
+        Err(NotDeletable::NotTarget) if opts.worktrees && is_checkout(p) => {
+            Some("is a git checkout, but not a worktree that can be deleted: it is the main one, or locked".into())
+        }
         Err(NotDeletable::NotTarget) => Some(format!(
             "not one of the targets {} (use --force or -t)",
             target_names(opts)
@@ -164,6 +202,27 @@ fn measure(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<u64> {
     sizes
 }
 
+/// Folders in a worktree go before it, and each counts only what is left when its turn comes.
+fn inner_first(mut hits: Vec<Hit>) -> Vec<Hit> {
+    if hits.iter().all(|h| h.tree.is_none()) {
+        return hits; // build folders are never inside each other
+    }
+    let sizes: HashMap<PathBuf, u64> = hits.iter().map(|h| (h.path.clone(), h.bytes)).collect();
+    let mut inside: HashMap<&Path, u64> = HashMap::new();
+    for (p, bytes) in &sizes {
+        let mut up = p.ancestors().skip(1);
+        if let Some(outer) = up.find(|a| sizes.contains_key(*a)) {
+            *inside.entry(outer).or_default() += bytes;
+        }
+    }
+    for h in &mut hits {
+        let less = inside.get(h.path.as_path()).copied().unwrap_or(0);
+        h.bytes = h.bytes.saturating_sub(less);
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.path.components().count()));
+    hits
+}
+
 /// Delete `candidates` (already filtered/validated) and report. Returns exit code.
 fn delete_and_report(
     opts: &Arc<Opts>,
@@ -176,6 +235,7 @@ fn delete_and_report(
     let mut pending: u64 = 0; // bytes the background process still has to free
     let mut background = false;
     let mut freed: u64 = 0;
+    let candidates = inner_first(candidates);
     let would: u64 = candidates.iter().map(|h| h.bytes).sum();
     let t0 = Instant::now();
     let dry_run = opts.world != World::Disk;
@@ -183,7 +243,12 @@ fn delete_and_report(
         leave_on_signals();
         let request = |h: &Hit| Request {
             path: h.path.clone(),
-            grounds: grounds(any_dir),
+            grounds: match &h.tree {
+                Some(t) => Grounds::Worktree {
+                    agreed: t.unsaved.clone(),
+                },
+                None => grounds(any_dir),
+            },
         };
         let requests: Vec<Request> = candidates.iter().map(request).collect();
         let mut each: Vec<u64> = vec![0; candidates.len()];
@@ -237,13 +302,19 @@ fn delete_and_report(
                 };
                 npkill_result(h, Some(&r))
             })
+            .chain(refused.iter().map(|(p, why)| {
+                let h = Hit {
+                    risk: risk_reason(p, Subject::Folder),
+                    path: p.clone(),
+                    bytes: 0,
+                    mtime: None,
+                    tree: None,
+                };
+                npkill_result(&h, Some(&Err(why.clone())))
+            }))
             .collect();
         println!("{}", npkill_document(&rs, t0.elapsed()));
-        return if code == 130 || !failed.is_empty() {
-            code
-        } else {
-            0
-        };
+        return code;
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     if opts.format == Format::Text {
@@ -310,6 +381,7 @@ fn delete_and_report(
 
 pub fn run_delete(opts: &Arc<Opts>) -> i32 {
     let mut ok: Vec<PathBuf> = Vec::new();
+    let mut trees: HashMap<PathBuf, Tree> = HashMap::new();
     let mut refused: Vec<(PathBuf, String)> = Vec::new();
     for p in &opts.paths {
         let abs = if p.is_absolute() {
@@ -327,7 +399,15 @@ pub fn run_delete(opts: &Arc<Opts>) -> i32 {
             (Some(d), Some(n)) => d.join(n),
             _ => abs,
         };
-        match refuse_reason(opts, &abs) {
+        let refuse = match worktree_at(opts, &abs) {
+            Some(Err(why)) => Some(why),
+            Some(Ok(tree)) => {
+                trees.insert(abs.clone(), tree);
+                None
+            }
+            None => refuse_reason(opts, &abs),
+        };
+        match refuse {
             None if !ok.contains(&abs) => ok.push(abs),
             None => {}
             Some(r) => refused.push((abs, r)),
@@ -354,11 +434,19 @@ pub fn run_delete(opts: &Arc<Opts>) -> i32 {
     let hits = ok
         .into_iter()
         .zip(sizes)
-        .map(|(path, bytes)| Hit {
-            mtime: project_mtime(&path),
-            risky: is_risky(&path),
-            path,
-            bytes,
+        .map(|(path, bytes)| {
+            let tree = trees.remove(&path);
+            let what = match tree {
+                Some(_) => Subject::Worktree,
+                None => Subject::Folder,
+            };
+            Hit {
+                mtime: None, // the project is not searched for that
+                risk: risk_reason(&path, what),
+                path,
+                bytes,
+                tree,
+            }
         })
         .collect();
     delete_and_report(opts, hits, refused, opts.force)
@@ -368,12 +456,23 @@ pub fn run_delete_all(opts: &Arc<Opts>) -> i32 {
     if !opts.yes && opts.world == World::Disk {
         die("delete-all needs -y (or --dry-run to preview)");
     }
-    let hits = collect_all(opts).hits;
-    let (risky, safe): (Vec<Hit>, Vec<Hit>) =
-        hits.into_iter().partition(|h| h.risky && !opts.force);
-    let refused = risky
-        .into_iter()
-        .map(|h| (h.path, "risky location (use --force)".to_string()))
-        .collect();
+    let Collected { hits, unsaved, .. } = collect_all(opts);
+    let mut refused: Vec<(PathBuf, String)> = Vec::new();
+    let mut safe: Vec<Hit> = Vec::new();
+    for h in hits {
+        let lost = h.tree.as_ref().and_then(|t| t.unsaved.as_ref());
+        let why = if h.risky() && !opts.force {
+            "risky location (use --force)".to_string()
+        } else if let Some(lost) = lost {
+            // One --force for everything is no agreement to lose the work in each.
+            format!("unsaved work: {lost} (only `delete` with --force and its path deletes it)")
+        } else if let Some(w) = unsaved.iter().find(|w| w.starts_with(&h.path)) {
+            format!("holds a worktree with unsaved work: {}", w.display())
+        } else {
+            safe.push(h);
+            continue;
+        };
+        refused.push((h.path, why));
+    }
     delete_and_report(opts, safe, refused, false)
 }

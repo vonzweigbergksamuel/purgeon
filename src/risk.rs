@@ -1,8 +1,11 @@
 //! Folders that apps may need.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::options::Opts;
+use crate::targets::is_pnpm_store;
+use crate::walk::{classify, Class};
 
 /// Folders whose node_modules would be hidden as sensitive anyway: don't even walk them.
 pub fn sensitive_dir(o: &Opts, parent: &Path, name: &[u8]) -> bool {
@@ -12,6 +15,39 @@ pub fn sensitive_dir(o: &Opts, parent: &Path, name: &[u8]) -> bool {
 
 pub fn is_risky(p: &Path) -> bool {
     risk_reason(p, Subject::Folder).is_some()
+}
+
+/// Where pnpm keeps its store below the home folder. Those places are off limits for all
+/// else, but a store that nothing links into is only downloads.
+const PNPM_STORES: [&str; 3] = [LIBRARY_STORE, ".local/share/pnpm/store", ".pnpm-store"];
+const LIBRARY_STORE: &str = "Library/pnpm/store";
+
+fn is_home_store(p: &Path) -> bool {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let rel = home.as_ref().and_then(|h| p.strip_prefix(h).ok());
+    rel.is_some_and(|r| PNPM_STORES.iter().any(|s| r == Path::new(s))) && is_pnpm_store(p)
+}
+
+/// The pnpm store in ~/Library, when a scan should report it. ~/Library itself is not walked.
+pub fn library_store(o: &Opts) -> Option<PathBuf> {
+    let lib = o.home_library.as_ref()?;
+    let store = lib.parent()?.join(LIBRARY_STORE);
+    let wanted = !o.include_sensitive // then the walk gets there itself
+        && lib.starts_with(&o.root)
+        && *lib != o.root
+        && !["Library", "pnpm"]
+            .iter()
+            .any(|n| o.excludes.iter().any(|e| e == n.as_bytes()));
+    let found = |s: &PathBuf| classify(o, s.parent().unwrap_or(s), b"store") == Class::Found;
+    let real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    Some(store).filter(|s| {
+        wanted
+            && real(lib)
+            && s.parent().is_some_and(real)
+            && real(s)
+            && is_pnpm_store(s)
+            && found(s)
+    })
 }
 
 /// What a path is judged as.
@@ -25,8 +61,11 @@ pub enum Subject {
 }
 
 /// npkill 1.0's sensitivity rules (core/services/files/files.service.js:75-178),
-/// plus three extra purgeon rules marked (purgeon).
+/// plus three extra purgeon rules marked (purgeon) and one exception (`PNPM_STORES`).
 pub fn risk_reason(p: &Path, what: Subject) -> Option<&'static str> {
+    if what == Subject::Folder && is_home_store(p) {
+        return None;
+    }
     let s = p.to_string_lossy().to_lowercase().replace('\\', "/");
     let home = std::env::var("HOME")
         .ok()

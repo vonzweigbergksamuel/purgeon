@@ -325,7 +325,7 @@ pub fn check_deletable<'a>(
     }
     match &r.grounds {
         Grounds::AnyDir => Ok(None),
-        Grounds::Worktree { agreed } => worktree::check(opts, p, agreed.as_deref())
+        Grounds::Worktree { agreed } => worktree::check(p, agreed.as_deref())
             .map(Some)
             .map_err(NotDeletable::Kept),
         Grounds::Target => {

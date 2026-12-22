@@ -2,9 +2,11 @@
 //!
 //! The signature is the mtime of the folder plus the mtime of the lockfile the
 //! package manager writes *inside* node_modules on every install (npm, pnpm, yarn).
-//! Folders without such a lockfile are never cached.
+//! Folders without such a lockfile are never cached, and neither is anything but
+//! node_modules: a build changes `.next` or `target` without touching any lockfile.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +38,12 @@ fn mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x100_0000_01b3)
 }
 
-const INNER_DIRS: [&str; 5] = [".bin", ".vite", ".vite-temp", ".cache", ".vitest-cache"];
+/// Where tools keep caches inside node_modules. They grow without an install, so
+/// everything in them counts.
+const TOOL_DIRS: [&str; 4] = [".vite", ".vite-temp", ".cache", ".vitest-cache"];
+
+/// With more entries than this in the tool folders, measuring again is as cheap.
+const MAX_TOOL_ENTRIES: usize = 5000;
 
 const PROJECT_LOCKS: [&str; 6] = [
     "bun.lock",
@@ -54,17 +61,47 @@ fn stamp(h: u64, m: &fs::Metadata) -> u64 {
     )
 }
 
-/// 0 = "don't cache". Only node_modules-style folders with a lockfile somewhere get a signature.
+/// Everything below `dir`, whatever order it is listed in. None = too much, or unreadable.
+fn stamp_tree(dir: &Path, left: &mut usize) -> Option<u64> {
+    let mut sum = 0u64;
+    for e in fs::read_dir(dir).ok()? {
+        *left = left.checked_sub(1)?;
+        let e = e.ok()?;
+        let m = e.metadata().ok()?;
+        let mut h = stamp(mix(0xcbf2_9ce4_8422_2325, m.ino()), &m);
+        if m.is_dir() {
+            h = mix(h, stamp_tree(&e.path(), left)?);
+        }
+        sum = sum.wrapping_add(h);
+    }
+    Some(sum)
+}
+
+/// 0 = "don't cache". Only node_modules with a lockfile somewhere get a signature.
 pub fn signature(dir: &Path) -> u64 {
+    if dir.file_name() != Some(OsStr::new("node_modules")) {
+        return 0;
+    }
     let Ok(m) = fs::symlink_metadata(dir) else {
         return 0;
     };
     let mut h = stamp(0xcbf2_9ce4_8422_2325, &m);
     let mut any_lock = false;
-    for (i, name) in LOCKS.iter().chain(INNER_DIRS.iter()).enumerate() {
+    for (i, name) in LOCKS.iter().chain([&".bin"]).enumerate() {
         if let Ok(lm) = fs::symlink_metadata(dir.join(name)) {
             any_lock |= i < LOCKS.len();
             h = stamp(mix(h, i as u64 + 1), &lm);
+        }
+    }
+    let mut left = MAX_TOOL_ENTRIES;
+    for (i, name) in TOOL_DIRS.iter().enumerate() {
+        let tool = dir.join(name);
+        if !fs::symlink_metadata(&tool).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        match stamp_tree(&tool, &mut left) {
+            Some(tree) => h = mix(mix(h, 50 + i as u64), tree),
+            None => return 0,
         }
     }
     // Workspace packages / bun projects: use the nearest project lockfile up the tree.
