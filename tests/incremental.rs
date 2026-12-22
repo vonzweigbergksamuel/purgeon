@@ -1,7 +1,7 @@
 //! Incremental rescans through the real macOS change journal (FSEvents): after each
 //! kind of change, a rescan that uses the index must give exactly what a fresh
 //! `--no-cache` walk gives. macOS only (Linux has no journal; the index is off there).
-//! The planner itself is unit-tested on every OS (src/main.rs, `mod tests`).
+//! The planner itself is unit-tested on every OS (src/tests/planner.rs).
 #![cfg(target_os = "macos")]
 
 mod common;
