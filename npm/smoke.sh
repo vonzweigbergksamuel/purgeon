@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the packages made by build.mjs from local files and check that purgeon runs:
+# Install the packages made by build.ts from local files and check that purgeon runs:
 #   npm/smoke.sh PACKAGES_DIR
 set -euo pipefail
 pkgs=$(cd "$1" && pwd)

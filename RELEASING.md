@@ -7,7 +7,7 @@
 
 ## npm
 
-There are five packages: `purgeon` (a small launcher) and one per platform, `@vonzweigbergksamuel/purgeon-<os>-<cpu>`, with the program. They have no install scripts.
+There are five packages: `purgeon` (a small launcher) and one per platform, `@vonzweigbergksamuel/purgeon-<os>-<cpu>`, with the program. They have no install scripts. The scripts in `npm/` are TypeScript that Node 24 or later runs as it is; the launcher is shipped as JavaScript. Check the types with `npm --prefix npm ci && npm --prefix npm run check`.
 
 **The first time** they are published by hand, because npm can only trust a workflow for a package that exists. With the release made, `npm login` done and the tag checked out:
 

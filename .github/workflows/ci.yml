@@ -37,6 +37,10 @@ jobs:
           [ "$n" = 1 ] || { echo "purgeon must not have dependencies (found $((n-1)))"; exit 1; }
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - name: Types of the npm scripts
+        run: npm --prefix npm ci --ignore-scripts --no-audit --no-fund && npm --prefix npm run check
 
   test:
     name: test (${{ matrix.os }})

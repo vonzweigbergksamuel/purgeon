@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 gh release download "$tag" --repo vonzweigbergksamuel/purgeon --dir "$tmp/dist"
 (cd "$tmp/dist" && shasum -a 256 -c SHA256SUMS)
-node npm/build.mjs "$tmp/dist" "$tmp/npm"
+node npm/build.ts "$tmp/dist" "$tmp/npm"
 npm/smoke.sh "$tmp/npm"
 # `purgeon` last: it needs the others.
 for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64 purgeon; do

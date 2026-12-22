@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Starts the purgeon program from the package for this platform.
-"use strict";
-const { spawn } = require("node:child_process");
+// build.ts ships this as JavaScript: Node does not run TypeScript inside node_modules.
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 
 const platform = `${process.platform}-${process.arch}`;
-let program;
+let program: string;
 try {
-  program = require.resolve(`@vonzweigbergksamuel/purgeon-${platform}/bin/purgeon`);
+  program = createRequire(import.meta.url).resolve(`@vonzweigbergksamuel/purgeon-${platform}/bin/purgeon`);
 } catch {
   console.error(
     `purgeon: no program for ${platform}. It runs on macOS and Linux (arm64 and x64); ` +
@@ -32,6 +33,6 @@ child.on("exit", (code, signal) => {
     process.removeAllListeners(signal);
     process.kill(process.pid, signal);
   } else {
-    process.exit(code);
+    process.exit(code ?? 1);
   }
 });

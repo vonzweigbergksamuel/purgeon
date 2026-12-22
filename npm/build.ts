@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Makes the npm packages from the release archives:
-//   node npm/build.mjs ARCHIVE_DIR OUT_DIR
-// One small package per platform holds the program. `purgeon` holds launch.js and lists them
+//   node npm/build.ts ARCHIVE_DIR OUT_DIR
+// One small package per platform holds the program. `purgeon` holds launch.ts (as JavaScript) and lists them
 // as optional dependencies, so npm installs only the one that fits. No install scripts.
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { stripTypeScriptTypes } from "node:module";
+import { join } from "node:path";
 
 const TARGETS = {
   "darwin-arm64": "aarch64-apple-darwin",
@@ -16,10 +16,11 @@ const TARGETS = {
 };
 
 const [archives, out] = process.argv.slice(2);
-if (!archives || !out) throw new Error("usage: build.mjs ARCHIVE_DIR OUT_DIR");
+if (!archives || !out) throw new Error("usage: build.ts ARCHIVE_DIR OUT_DIR");
 if (existsSync(out)) throw new Error(`${out} already exists`);
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const version = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)[1];
+const root = join(import.meta.dirname, "..");
+const version = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)?.[1];
+if (!version) throw new Error("no version in Cargo.toml");
 
 const common = {
   version,
@@ -29,13 +30,21 @@ const common = {
   publishConfig: { access: "public" },
 };
 
-function write(dir, pkg, readme) {
+interface Package {
+  name: string;
+  description: string;
+  version: string;
+  files: string[];
+  [field: string]: unknown;
+}
+
+function write(dir: string, pkg: Package, readme: string) {
   writeFileSync(join(dir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
   writeFileSync(join(dir, "README.md"), readme);
   copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
 }
 
-const optionalDependencies = {};
+const optionalDependencies: Record<string, string> = {};
 for (const [platform, target] of Object.entries(TARGETS)) {
   const name = `@vonzweigbergksamuel/purgeon-${platform}`;
   const dir = join(out, platform);
@@ -62,8 +71,9 @@ for (const [platform, target] of Object.entries(TARGETS)) {
 
 const dir = join(out, "purgeon");
 mkdirSync(join(dir, "bin"), { recursive: true });
-copyFileSync(join(root, "npm/launch.js"), join(dir, "bin/purgeon.js"));
-chmodSync(join(dir, "bin/purgeon.js"), 0o755);
+const launcher = join(dir, "bin/purgeon.mjs");
+writeFileSync(launcher, stripTypeScriptTypes(readFileSync(join(root, "npm/launch.ts"), "utf8")));
+chmodSync(launcher, 0o755);
 write(
   dir,
   {
@@ -71,8 +81,8 @@ write(
     description: "Find and delete node_modules and other build folders, fast (npkill alternative)",
     keywords: ["npkill", "node_modules", "cleanup", "disk-space", "cli"],
     ...common,
-    bin: { purgeon: "bin/purgeon.js" },
-    files: ["bin/purgeon.js"],
+    bin: { purgeon: "bin/purgeon.mjs" },
+    files: ["bin/purgeon.mjs"],
     engines: { node: ">=18" },
     optionalDependencies,
   },

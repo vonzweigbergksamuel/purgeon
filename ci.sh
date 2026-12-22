@@ -8,4 +8,6 @@ n=$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys; pr
 cargo fmt --check
 cargo clippy --locked --all-targets
 cargo test --locked
+npm --prefix npm ci --ignore-scripts --no-audit --no-fund --silent
+npm --prefix npm run --silent check
 echo "all green"
