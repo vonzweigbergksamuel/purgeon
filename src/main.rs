@@ -2309,13 +2309,15 @@ mod trash {
         }
         let fd = Arc::new(OwnedFd::from(d));
         let mut dirs: Vec<CString> = Vec::new();
-        let mut buf = lister::Buf::new();
-        let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
-            if is_dir {
-                dirs.extend(CString::new(name));
-            }
-        });
-        drop(buf);
+        {
+            // freed before going deeper: it is big on macOS
+            let mut buf = lister::Buf::new();
+            let _ = lister::list_fd(&fd, &mut buf, false, |name, is_dir, _| {
+                if is_dir {
+                    dirs.extend(CString::new(name));
+                }
+            });
+        }
         dirs.iter().for_each(|n| unlock(&fd, n));
     }
 
