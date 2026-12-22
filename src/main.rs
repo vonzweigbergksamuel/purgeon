@@ -5,7 +5,8 @@
 //!   whole directory per syscall instead of one `lstat` per file.
 //! * Sizes of every found folder are computed in parallel *while* the search
 //!   keeps going, and results stream into the UI as they arrive.
-//! * Deletion runs in the background, spread over several threads.
+//! * Deletion moves folders away first (instant, all or nothing), then frees the
+//!   space on several threads, big files first, with real progress.
 //!
 //! No dependencies beyond `std` (+ a few libc symbols declared by hand).
 
@@ -18,7 +19,7 @@ use std::os::raw::{c_int, c_ulong};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -376,8 +377,10 @@ struct Opts {
     older_than_days: Option<u64>,
     limit: Option<usize>,
     paths: Vec<PathBuf>,
-    /// delete in place and wait, instead of move-to-trash + background reaper
-    wait: bool,
+    /// return once the folders are moved away; the space is freed in the background
+    background: bool,
+    /// this program, started again as the background reaper
+    exe: Option<PathBuf>,
     /// always walk the whole tree, ignore the change journal
     no_index: bool,
 }
@@ -405,8 +408,7 @@ WHAT TO FIND
       --no-ignore-default   Also look inside .git, .Trash, Library/Caches etc.
       --include-sensitive   Also show folders apps need (inside ~/Library,
                             .app bundles, editor extensions, global npm); ⚠
-      --no-size             Don't compute sizes (fastest; also for delete-all,
-                            which then reports 0 bytes freed)
+      --no-size             Don't compute sizes first (fastest)
       --no-index            Walk the whole tree. Default on macOS: after a first
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
@@ -431,17 +433,17 @@ DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
       --force               delete: allow paths not named TARGET or flagged risky
-      --wait                Delete in place and wait until the space is free.
-                            Default: each folder is moved into a trash folder on
-                            the same disk (instant: it is gone from the project
-                            at once) and a background process frees the space.
+      --background          Return as soon as the folders are out of the projects
+                            and free the space in the background. Default: wait
+                            and show progress until the space is free (Ctrl-C
+                            hands the rest over to the background)
 
 AGENT USAGE
   purgeon scan ~/code --json --min-size 50MB
   purgeon delete ~/code/a/node_modules ~/code/b/node_modules --json
   Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
-  Deletes return before the disk space is free (JSON \"background\": true);
-  add --wait when the space must be free when the command returns.
+  Deletes return when the disk space is free; \"freed_bytes\" is what was really
+  deleted. With --background, \"pending_bytes\" is still being freed.
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
@@ -453,7 +455,8 @@ TUI OPTIONS
 TUI KEYS
   ↑/↓ k/j move · PgUp/PgDn · g/G top/bottom
   t / v     select/unselect row        a  select / unselect all (visible)
-  space / d delete selected rows (or the current row if none) — asks first if >1
+  space / d delete selected rows (or the current row if none) — asks first if >1;
+            q while deleting frees the rest of the space in the background
   /         filter by path text        s  cycle sort (size/path/age/found)
   o         open the project in Finder q/Esc quit
 ";
@@ -510,7 +513,8 @@ fn base_opts(interactive: bool) -> Opts {
         older_than_days: None,
         limit: None,
         paths: Vec::new(),
-        wait: false,
+        background: false,
+        exe: std::env::current_exe().ok(),
         no_index: false,
     }
 }
@@ -594,7 +598,8 @@ fn parse_args() -> Opts {
             "-a" | "--select-all" => o.select_all = true,
             "--no-size" | "--no-stats" => o.no_size = true,
             "--no-cache" => o.no_cache = true,
-            "--wait" => o.wait = true,
+            "--background" => o.background = true,
+            "--wait" => o.background = false, // the default
             "--no-index" => o.no_index = true,
             "--npkill-format" => o.npkill_format = true,
             "-e" | "--hide-errors" => {}
@@ -749,10 +754,53 @@ fn term_size() -> (usize, usize) {
 // `list_dir` calls `f(name, is_dir, allocated_bytes)` for every entry.
 // Symlinks are never reported as directories, so they are never followed.
 
+extern "C" {
+    fn openat(fd: c_int, path: *const std::os::raw::c_char, oflag: c_int, ...) -> c_int;
+}
+#[cfg(target_os = "macos")]
+mod flags {
+    pub const AT_FDCWD: i32 = -2;
+    pub const O_DIRECTORY: i32 = 0x0010_0000;
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    pub const O_CLOEXEC: i32 = 0x0100_0000;
+}
+#[cfg(not(target_os = "macos"))]
+mod flags {
+    pub const AT_FDCWD: i32 = -100;
+    // Linux numbers these two differently per architecture.
+    const ARM_LIKE: bool = cfg!(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ));
+    pub const O_DIRECTORY: i32 = if ARM_LIKE { 0x4000 } else { 0x1_0000 };
+    pub const O_NOFOLLOW: i32 = if ARM_LIKE { 0x8000 } else { 0x2_0000 };
+    pub const O_CLOEXEC: i32 = 0x8_0000;
+}
+
+/// Open a directory relative to its parent's fd (no full-path lookup in the kernel).
+/// "Is it a real directory, not a symlink?" and the open are one system call, so nothing
+/// can be swapped in between.
+fn open_dir(loc: &Loc) -> io::Result<OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let pfd = loc
+        .parent
+        .as_ref()
+        .map(|p| p.as_raw_fd())
+        .unwrap_or(flags::AT_FDCWD);
+    let how = flags::O_DIRECTORY | flags::O_NOFOLLOW | flags::O_CLOEXEC;
+    let fd = unsafe { openat(pfd, loc.name.as_ptr(), how) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 #[cfg(target_os = "macos")]
 mod lister {
     use super::*;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::raw::c_void;
 
     #[repr(C)]
@@ -801,26 +849,6 @@ mod lister {
     #[inline]
     fn rd_u64(b: &[u8], at: usize) -> u64 {
         u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
-    }
-
-    extern "C" {
-        fn openat(fd: c_int, path: *const std::os::raw::c_char, oflag: c_int, ...) -> c_int;
-    }
-    const AT_FDCWD: c_int = -2;
-    const O_FLAGS: c_int = 0x0010_0000 /*O_DIRECTORY*/ | 0x0100 /*O_NOFOLLOW*/ | 0x0100_0000 /*O_CLOEXEC*/;
-
-    /// Open a directory relative to its parent's fd (no full-path lookup in the kernel).
-    pub fn open_dir(loc: &Loc) -> io::Result<OwnedFd> {
-        let pfd = loc
-            .parent
-            .as_ref()
-            .map(|p| p.as_raw_fd())
-            .unwrap_or(AT_FDCWD);
-        let fd = unsafe { openat(pfd, loc.name.as_ptr(), O_FLAGS) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     pub fn list_fd(
@@ -906,19 +934,6 @@ mod lister {
         }
     }
 
-    pub fn open_dir(loc: &Loc) -> io::Result<OwnedFd> {
-        let p = match &loc.parent {
-            Some(pfd) => PathBuf::from(format!("/proc/self/fd/{}", pfd.as_raw_fd()))
-                .join(OsStr::from_bytes(loc.name.as_bytes())),
-            None => PathBuf::from(OsStr::from_bytes(loc.name.as_bytes())),
-        };
-        let m = fs::symlink_metadata(&p)?;
-        if !m.is_dir() {
-            return Err(io::Error::other("not a directory"));
-        }
-        Ok(fs::File::open(p)?.into())
-    }
-
     pub fn list_fd(
         dir: &OwnedFd,
         _buf: &mut Buf,
@@ -974,7 +989,7 @@ enum Job {
     Size(Arc<Found>, Loc),
     Remove(Arc<RmNode>),
     /// First pass of the reaper: unlink only the big files below this directory.
-    Big(Loc),
+    Big(usize, Loc),
 }
 
 /// One directory being deleted. It is removed (rmdir) once all of its children are gone.
@@ -991,10 +1006,22 @@ struct RmNode {
 struct RmTree {
     id: usize,
     error: Mutex<Option<String>>,
+    how: RmMode,
+}
+
+#[derive(Clone, Copy)]
+struct RmMode {
+    /// Something already being gone is fine (trash: another purgeon may be helping).
+    gone_ok: bool,
+    /// Report the bytes of the files that were deleted (`Event::Freed`).
+    count: bool,
 }
 
 impl RmTree {
     fn fail(&self, what: &[u8], e: io::Error) {
+        if self.how.gone_ok && e.kind() == io::ErrorKind::NotFound {
+            return;
+        }
         self.error
             .lock()
             .unwrap()
@@ -1030,7 +1057,12 @@ enum Event {
     Index(&'static str),
     ScanDone(Duration),
     Key(Vec<u8>),
+    /// Files of this size were just deleted from folder id.
+    Freed(usize, u64),
+    /// The folder is gone and its space is free, or why not.
     Deleted(usize, Result<(), String>),
+    /// The folder is gone; its space is being freed in the background.
+    Pending(usize),
 }
 
 struct Shared {
@@ -1103,7 +1135,7 @@ fn worker(sh: Arc<Shared>) {
             Job::Scan(dir, loc) => scan(&sh, &dir, loc, &mut buf, &mut local),
             Job::Size(found, loc) => size(&sh, found, loc, &mut buf, &mut local),
             Job::Remove(node) => remove(&sh, node, &mut buf, &mut local),
-            Job::Big(loc) => remove_big(&sh, loc, &mut buf, &mut local),
+            Job::Big(id, loc) => remove_big(&sh, id, loc, &mut buf, &mut local),
         }
         sh.finish_one();
         sh.share(&mut local);
@@ -1112,7 +1144,7 @@ fn worker(sh: Arc<Shared>) {
 
 fn scan(sh: &Shared, dir: &Path, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
     let o = &sh.opts;
-    let Ok(fd) = lister::open_dir(&loc) else {
+    let Ok(fd) = open_dir(&loc) else {
         return;
     };
     drop(loc);
@@ -1190,7 +1222,7 @@ fn enterable(o: &Opts, parent: &Path, name: &[u8]) -> bool {
 fn size(sh: &Shared, found: Arc<Found>, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
     let mut sum = 0u64;
     let mut subdirs: Vec<Vec<u8>> = Vec::new();
-    if let Ok(fd) = lister::open_dir(&loc) {
+    if let Ok(fd) = open_dir(&loc) {
         drop(loc);
         let _ = lister::list_fd(&fd, buf, true, |name, is_dir, alloc| {
             if is_dir {
@@ -1220,27 +1252,29 @@ const BIG_FILE: u64 = 256 * 1024;
 /// half of the bytes sit in well under 1 % of the files, so this gives most of the space
 /// back long before every small file is unlinked. Errors are left to the full pass.
 /// Same safety as `remove`: opened with O_NOFOLLOW relative to the parent, links not followed.
-fn remove_big(sh: &Shared, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
-    let Ok(fd) = lister::open_dir(&loc) else {
+fn remove_big(sh: &Shared, id: usize, loc: Loc, buf: &mut lister::Buf, local: &mut Vec<Job>) {
+    let Ok(fd) = open_dir(&loc) else {
         return;
     };
     drop(loc);
-    let mut big: Vec<CString> = Vec::new();
+    let mut big: Vec<(CString, u64)> = Vec::new();
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let _ = lister::list_fd(&fd, buf, true, |name, is_dir, alloc| {
         if is_dir {
             dirs.push(name.to_vec());
         } else if alloc >= BIG_FILE {
-            big.extend(CString::new(name));
+            big.extend(CString::new(name).map(|c| (c, alloc)));
         }
     });
-    for f in &big {
-        let _ = unlink_at(&fd, f, 0);
+    for (f, bytes) in &big {
+        if unlink_at(&fd, f, 0).is_ok() {
+            let _ = sh.tx.send(Event::Freed(id, *bytes));
+        }
     }
     if !dirs.is_empty() {
         let fd = Arc::new(fd);
         for d in dirs {
-            sh.spawn(Job::Big(Loc::child(&fd, &d)), local);
+            sh.spawn(Job::Big(id, Loc::child(&fd, &d)), local);
         }
     }
 }
@@ -1252,26 +1286,32 @@ fn remove(sh: &Shared, node: Arc<RmNode>, buf: &mut lister::Buf, local: &mut Vec
         parent: Some(node.parent_fd.clone()),
         name: node.name.clone(),
     };
-    match lister::open_dir(&loc) {
+    match open_dir(&loc) {
         Err(e) => node.tree.fail(node.name.as_bytes(), e),
         Ok(fd) => {
-            let mut files: Vec<CString> = Vec::new();
+            let count = node.tree.how.count;
+            let mut files: Vec<(CString, u64)> = Vec::new();
             let mut dirs: Vec<CString> = Vec::new();
-            if let Err(e) = lister::list_fd(&fd, buf, false, |name, is_dir, _| {
+            if let Err(e) = lister::list_fd(&fd, buf, count, |name, is_dir, alloc| {
                 if let Ok(c) = CString::new(name) {
                     if is_dir {
                         dirs.push(c)
                     } else {
-                        files.push(c)
+                        files.push((c, alloc))
                     }
                 }
             }) {
                 node.tree.fail(node.name.as_bytes(), e);
             }
-            for f in &files {
-                if let Err(e) = unlink_at(&fd, f, 0) {
-                    node.tree.fail(f.as_bytes(), e);
+            let mut freed = 0;
+            for (f, bytes) in &files {
+                match unlink_at(&fd, f, 0) {
+                    Ok(()) => freed += bytes,
+                    Err(e) => node.tree.fail(f.as_bytes(), e),
                 }
+            }
+            if count && freed > 0 {
+                let _ = sh.tx.send(Event::Freed(node.tree.id, freed));
             }
             if !dirs.is_empty() {
                 let fd = Arc::new(fd);
@@ -1323,7 +1363,7 @@ enum Start {
     /// Just measure these folders (ids = their index).
     Measure(Vec<PathBuf>),
     /// Delete these folders, all at once (ids = their index).
-    Remove(Vec<PathBuf>),
+    Remove(Vec<PathBuf>, RmMode),
     /// Unlink only the big files below these folders (the reaper's first pass).
     RemoveBig(Vec<PathBuf>),
     /// Report what the change journal says is unchanged, and walk only what changed.
@@ -1360,7 +1400,7 @@ fn report_hit(sh: &Shared, path: PathBuf, use_cache: bool) {
 const DELETE_THREADS: usize = 16;
 
 fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
-    let is_remove = matches!(start, Start::Remove(_) | Start::RemoveBig(_));
+    let is_remove = matches!(start, Start::Remove(..) | Start::RemoveBig(_));
     let known: HashSet<PathBuf> = match &start {
         Start::Incremental(p) => p
             .known
@@ -1404,12 +1444,15 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             let loc = Loc::root(&root);
             sh.push(Job::Scan(root, loc))
         }
-        Start::Remove(paths) => {
+        Start::Remove(paths, how) => {
             sh.next_id.store(paths.len(), SeqCst);
+            // Folders in the trash share one parent: open it once, not once per folder.
+            let mut last: Option<(PathBuf, Arc<OwnedFd>)> = None;
             for (id, path) in paths.into_iter().enumerate() {
                 let tree = Arc::new(RmTree {
                     id,
                     error: Mutex::new(None),
+                    how,
                 });
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                     let _ = tx.send(Event::Deleted(
@@ -1418,8 +1461,15 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
                     ));
                     continue;
                 };
-                let parent_fd = match lister::open_dir(&Loc::root(parent)) {
-                    Ok(fd) => Arc::new(fd),
+                let opened = match &last {
+                    Some((p, fd)) if p == parent => Ok(fd.clone()),
+                    _ => open_dir(&Loc::root(parent)).map(Arc::new),
+                };
+                let parent_fd = match opened {
+                    Ok(fd) => {
+                        last = Some((parent.to_path_buf(), fd.clone()));
+                        fd
+                    }
                     Err(e) => {
                         let _ = tx.send(Event::Deleted(
                             id,
@@ -1439,8 +1489,8 @@ fn start_search(opts: Arc<Opts>, tx: Sender<Event>, start: Start) {
             }
         }
         Start::RemoveBig(paths) => {
-            for path in paths {
-                sh.push(Job::Big(Loc::root(&path)));
+            for (id, path) in paths.into_iter().enumerate() {
+                sh.push(Job::Big(id, Loc::root(&path)));
             }
         }
         Start::Measure(paths) => {
@@ -1536,73 +1586,140 @@ fn start_scan(opts: Arc<Opts>, tx: Sender<Event>) {
 
 // ───────────────────────────── deletion ─────────────────────────────
 
-/// Delete all `paths` in parallel; one result per path, in order.
-fn remove_many(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
-    let mut res: Vec<Result<(), String>> = vec![Err("not processed".into()); paths.len()];
-    if paths.is_empty() {
-        return res;
+/// Set when the user wants to leave (Ctrl-C, closed terminal, `q` in the TUI): stop
+/// waiting and hand what is in the trash over to the background reaper.
+static LEAVE: AtomicBool = AtomicBool::new(false);
+
+/// Ctrl-C / SIGTERM / SIGHUP set `LEAVE`; a second one ends the program right away.
+fn leave_on_signals() {
+    extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
     }
-    let (tx, rx) = channel();
-    start_search(opts.clone(), tx, Start::Remove(paths.to_vec()));
-    for ev in rx {
-        match ev {
-            Event::Deleted(id, r) => {
-                res[id] = r.map_err(|e| format!("{}: {e}", paths[id].display()))
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    extern "C" fn on_signal(sig: c_int) {
+        LEAVE.store(true, SeqCst);
+        unsafe { signal(sig, SIG_DFL) };
+    }
+    for sig in [1, 2, 15] {
+        let h: extern "C" fn(c_int) = on_signal;
+        unsafe {
+            if signal(sig, h as usize) == SIG_IGN {
+                signal(sig, SIG_IGN); // e.g. started with nohup
             }
-            Event::ScanDone(_) => break,
-            _ => {}
         }
     }
-    res
 }
 
-/// Delete `paths`. Unless `--wait`, each folder is renamed into a trash folder on the
-/// same filesystem (one syscall, instant) and a detached background process frees the
-/// space. Folders that cannot be moved are deleted in place, as with `--wait`.
-fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
+/// Run a removal to its end, passing on every event. False if the user left first.
+fn run_removal(opts: &Arc<Opts>, start: Start, can_leave: bool, mut on: impl FnMut(Event)) -> bool {
+    let (tx, rx) = channel();
+    start_search(opts.clone(), tx, start);
+    loop {
+        if can_leave && LEAVE.load(SeqCst) {
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::ScanDone(_)) | Err(RecvTimeoutError::Disconnected) => return true,
+            Ok(ev) => on(ev),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Delete `paths`. Each folder is first renamed into a trash folder on the same
+/// filesystem: all or nothing, so a project never ends up with half a folder. Then its
+/// space is freed, here (reporting progress) or by a detached background process
+/// (`--background`, or when the user leaves). Folders that cannot be moved are deleted
+/// in place. `on` gets any number of `Freed`, then one `Deleted` or `Pending` per path.
+fn delete_paths(opts: &Arc<Opts>, paths: &[PathBuf], on: &mut dyn FnMut(Event)) {
     // Results may come from an index or a scan that ran a while ago (TUI): check each
     // folder again right before it goes. `delete --force` may name non-targets.
     let check_target = !(opts.mode == Mode::Delete && opts.force);
-    let mut res: Vec<Result<(), String>> = paths
-        .iter()
-        .map(|p| match changed_reason(opts, p, check_target) {
-            Some(why) => Err(format!("{}: {why}", p.display())),
-            None => Ok(()),
-        })
-        .collect();
-    if opts.wait {
-        let ok: Vec<usize> = (0..paths.len()).filter(|&i| res[i].is_ok()).collect();
-        let slow: Vec<PathBuf> = ok.iter().map(|&i| paths[i].clone()).collect();
-        for (i, r) in ok.into_iter().zip(remove_many(opts, &slow)) {
-            res[i] = r;
-        }
-        return res;
-    }
     let mut in_place: Vec<usize> = Vec::new();
-    let mut trash_dirs: Vec<PathBuf> = Vec::new();
+    let mut moved: Vec<(usize, PathBuf)> = Vec::new();
+    let mut batches: Vec<trash::Batch> = Vec::new();
     for (i, p) in paths.iter().enumerate() {
-        if res[i].is_err() {
+        let fail = if LEAVE.load(SeqCst) {
+            Some("interrupted, not deleted".to_string())
+        } else {
+            changed_reason(opts, p, check_target)
+        };
+        if let Some(why) = fail {
+            on(Event::Deleted(i, Err(format!("{}: {why}", p.display()))));
             continue;
         }
-        match trash::move_in(p) {
-            Ok(t) => {
-                if !trash_dirs.contains(&t) {
-                    trash_dirs.push(t);
-                }
-            }
+        match trash::move_in(p, &mut batches) {
+            Ok(entry) => moved.push((i, entry)),
             Err(_) => in_place.push(i),
         }
     }
-    if !trash_dirs.is_empty() {
-        trash::spawn_reaper(&trash_dirs);
+    let trash_dirs: Vec<PathBuf> = batches.iter().map(|b| b.trash.clone()).collect();
+    let ids: Vec<usize> = moved.iter().map(|(i, _)| *i).collect();
+    let entries: Vec<PathBuf> = moved.into_iter().map(|(_, e)| e).collect();
+    let mut open: BTreeSet<usize> = ids.iter().copied().collect();
+    let mut hand_over = opts.background;
+    if !hand_over {
+        let left = trash::free(opts, &entries, true, |ev| match ev {
+            Event::Freed(k, b) => on(Event::Freed(ids[k], b)),
+            Event::Deleted(k, r) => {
+                open.remove(&ids[k]);
+                let r = r.map_err(|e| {
+                    format!(
+                        "{}: moved to {}, but its space could not be freed: {e}",
+                        paths[ids[k]].display(),
+                        entries[k].display()
+                    )
+                });
+                on(Event::Deleted(ids[k], r));
+            }
+            _ => {}
+        });
+        hand_over = !left;
     }
-    if !in_place.is_empty() {
-        let slow: Vec<PathBuf> = in_place.iter().map(|&i| paths[i].clone()).collect();
-        for (i, r) in in_place.into_iter().zip(remove_many(opts, &slow)) {
-            res[i] = r;
+    drop(batches); // releases the locks, so a background reaper may take the entries
+    if hand_over && !open.is_empty() {
+        match trash::spawn_reaper(opts, &trash_dirs) {
+            Ok(()) => open.iter().for_each(|&i| on(Event::Pending(i))),
+            Err(e) => open.iter().for_each(|&i| {
+                let why = format!(
+                    "{}: moved to the trash, but the background process that frees its space \
+                     could not start ({e}); the next purgeon run tries again",
+                    paths[i].display()
+                );
+                on(Event::Deleted(i, Err(why)));
+            }),
         }
+    } else {
+        trash_dirs.iter().for_each(|d| trash::tidy(d));
     }
-    res
+    if in_place.is_empty() {
+        return;
+    }
+    let slow: Vec<PathBuf> = in_place.iter().map(|&i| paths[i].clone()).collect();
+    let mut open: BTreeSet<usize> = in_place.iter().copied().collect();
+    let how = RmMode {
+        gone_ok: false,
+        count: true,
+    };
+    // Nothing can take this over: `q` in the TUI waits for it, Ctrl-C stops it.
+    let can_leave = opts.mode != Mode::Tui;
+    run_removal(opts, Start::Remove(slow, how), can_leave, |ev| match ev {
+        Event::Freed(k, b) => on(Event::Freed(in_place[k], b)),
+        Event::Deleted(k, r) => {
+            let i = in_place[k];
+            open.remove(&i);
+            on(Event::Deleted(
+                i,
+                r.map_err(|e| format!("{}: {e}", paths[i].display())),
+            ));
+        }
+        _ => {}
+    });
+    for i in open {
+        let why = format!("{}: interrupted while deleting", paths[i].display());
+        on(Event::Deleted(i, Err(why)));
+    }
 }
 
 /// Is `p` no longer something we may delete? A real directory (never a symlink), and,
@@ -1650,20 +1767,126 @@ mod trash {
         cache::dir().map(|d| d.join(MARK))
     }
 
+    const NOTE: &str = "purgeon: everything else in this folder is being deleted\n";
+    /// Second line of the marker file when the reaper had to give up.
+    const STUCK: &str = "stuck: ";
+
+    /// Only a real directory (not a symlink) named MARK that holds a regular marker file
+    /// (not a symlink) is a trash folder; anything else is never touched.
+    fn is_trash(d: &Path) -> bool {
+        d.file_name() == Some(OsStr::new(MARK))
+            && fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(d.join(MARK)).is_ok_and(|m| m.is_file())
+    }
+
     fn ensure(dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
-        let m = dir.join(MARK);
-        if !m.is_file() {
-            fs::write(
-                &m,
-                "purgeon: everything else in this folder is being deleted in the background\n",
-            )?;
+        // create_new never follows or overwrites anything that is already there
+        match fs::File::create_new(dir.join(MARK)) {
+            Ok(mut f) => f.write_all(NOTE.as_bytes())?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !is_trash(dir) {
+            return Err(io::Error::other("not a trash folder"));
         }
         Ok(())
     }
 
+    /// Trash folders outside the cache folder are remembered, one small file each, so a
+    /// later run can finish them.
+    fn registered(t: &Path) -> io::Result<PathBuf> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in t.as_os_str().as_bytes() {
+            h = (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let dir = cache::dir().ok_or_else(|| io::Error::other("no cache folder"))?;
+        Ok(dir.join("trashes").join(format!("{h:016x}")))
+    }
+
+    fn register(t: &Path) -> io::Result<()> {
+        let f = registered(t)?;
+        if fs::read(&f).is_ok_and(|b| b == t.as_os_str().as_bytes()) {
+            return Ok(());
+        }
+        if let Some(d) = f.parent() {
+            fs::create_dir_all(d)?;
+        }
+        fs::write(f, t.as_os_str().as_bytes())
+    }
+
+    fn unregister(t: &Path) {
+        if let Ok(f) = registered(t) {
+            let _ = fs::remove_file(f);
+        }
+    }
+
+    fn entries(d: &Path) -> Vec<PathBuf> {
+        fs::read_dir(d)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name() != MARK)
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whoever empties an entry holds a lock on it; the system releases it if they die.
+    /// `Err` = someone else has it.
+    fn claim(p: &Path) -> Result<Option<fs::File>, ()> {
+        let Ok(f) = open_dir(&Loc::root(p)).map(fs::File::from) else {
+            return Ok(None); // cannot be opened, so nobody else holds it either
+        };
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(());
+        }
+        Ok(Some(f))
+    }
+
+    /// The folder in a trash folder that holds everything one delete moved there. It is
+    /// locked as a whole until this is dropped: one open file, however many folders.
+    pub struct Batch {
+        pub trash: PathBuf,
+        dir: PathBuf,
+        _lock: fs::File,
+    }
+
+    impl Batch {
+        fn new(trash: PathBuf) -> io::Result<Batch> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = trash.join(format!(
+                "{}-{nanos}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, SeqCst)
+            ));
+            fs::create_dir(&dir)?;
+            match claim(&dir) {
+                Ok(Some(lock)) => Ok(Batch {
+                    trash,
+                    dir,
+                    _lock: lock,
+                }),
+                _ => {
+                    let _ = fs::remove_dir(&dir);
+                    Err(io::Error::other("cannot lock the trash folder"))
+                }
+            }
+        }
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.dir); // only works once it is empty
+        }
+    }
+
     /// A trash folder on the same filesystem as `p` (rename cannot cross filesystems):
-    /// the one in purgeon's cache folder, or else one next to `p`.
+    /// the one in purgeon's cache folder, or else one next to `p` (only if it can be
+    /// remembered: a trash folder that nobody finishes would hide the space).
     fn dir_for(p: &Path) -> io::Result<PathBuf> {
         let parent = p.parent().ok_or_else(|| io::Error::other("no parent"))?;
         let dev = fs::symlink_metadata(parent)?.dev();
@@ -1673,33 +1896,102 @@ mod trash {
             }
         }
         let t = parent.join(MARK);
-        ensure(&t)?;
+        register(&t)?;
+        if let Err(e) = ensure(&t) {
+            unregister(&t);
+            return Err(e);
+        }
         Ok(t)
     }
 
-    /// Rename `p` into a trash folder; returns that trash folder.
-    pub fn move_in(p: &Path) -> io::Result<PathBuf> {
+    /// Rename `p` into a trash folder, in this delete's batch there. Returns its new path.
+    pub fn move_in(p: &Path, batches: &mut Vec<Batch>) -> io::Result<PathBuf> {
         let t = dir_for(p)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dest = t.join(format!(
-            "{}-{}-{}",
-            std::process::id(),
-            nanos,
-            SEQ.fetch_add(1, SeqCst)
-        ));
+        let b = match batches.iter().position(|b| b.trash == t) {
+            Some(i) => i,
+            None => match Batch::new(t.clone()) {
+                Ok(b) => {
+                    batches.push(b);
+                    batches.len() - 1
+                }
+                Err(e) => {
+                    tidy(&t);
+                    return Err(e);
+                }
+            },
+        };
+        let dest = batches[b].dir.join(SEQ.fetch_add(1, SeqCst).to_string());
         // rename(2) moves a symlink itself, never what it points to.
         fs::rename(p, &dest)?;
-        Ok(t)
+        Ok(dest)
+    }
+
+    /// Remove a trash folder next to a project once it is empty.
+    pub fn tidy(d: &Path) {
+        if Some(d) == home_trash().as_deref() || !is_trash(d) || !entries(d).is_empty() {
+            return;
+        }
+        unregister(d);
+        let _ = fs::remove_file(d.join(MARK));
+        if fs::remove_dir(d).is_err() && fs::symlink_metadata(d).is_ok() {
+            // something was moved in just now: keep it a trash folder
+            let _ = register(d);
+            let _ = ensure(d);
+        }
+    }
+
+    /// Delete `list` (entries of trash folders), big files first, unlocking read-only
+    /// folders when needed. `on` gets `Freed` (with `count`) and one `Deleted` per entry.
+    /// False if the user left before the end.
+    pub fn free(
+        opts: &Arc<Opts>,
+        list: &[PathBuf],
+        count: bool,
+        mut on: impl FnMut(Event),
+    ) -> bool {
+        let how = RmMode {
+            gone_ok: true,
+            count,
+        };
+        let mut open: Vec<(usize, String)> = (0..list.len()).map(|i| (i, String::new())).collect();
+        for attempt in 0..3 {
+            if open.is_empty() {
+                return true;
+            }
+            let ids: Vec<usize> = open.iter().map(|o| o.0).collect();
+            let paths: Vec<PathBuf> = ids.iter().map(|&i| list[i].clone()).collect();
+            if attempt > 0 {
+                paths.iter().for_each(|p| unlock(p));
+            }
+            let mut failed: Vec<(usize, String)> = Vec::new();
+            let mut pass = |start| {
+                run_removal(opts, start, true, |ev| match ev {
+                    Event::Freed(k, b) if count => on(Event::Freed(ids[k], b)),
+                    Event::Deleted(k, Ok(())) => on(Event::Deleted(ids[k], Ok(()))),
+                    Event::Deleted(k, Err(e)) => failed.push((ids[k], e)),
+                    _ => {}
+                })
+            };
+            if attempt == 0 && !pass(Start::RemoveBig(paths.clone())) {
+                return false;
+            }
+            if !pass(Start::Remove(paths, how)) {
+                return false;
+            }
+            open = failed;
+        }
+        for (i, e) in open {
+            on(Event::Deleted(i, Err(e)));
+        }
+        true
     }
 
     /// Start a detached `purgeon __reap DIR...` that outlives this process.
-    pub fn spawn_reaper(dirs: &[PathBuf]) {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
+    pub fn spawn_reaper(opts: &Opts, dirs: &[PathBuf]) -> io::Result<()> {
+        let exe = opts
+            .exe
+            .as_ref()
+            .ok_or_else(|| io::Error::other("cannot find the purgeon program"))?;
         let mut c = Command::new(exe);
         c.arg("__reap")
             .args(dirs)
@@ -1712,18 +2004,48 @@ mod trash {
                 Ok(())
             });
         }
-        if let Ok(mut child) = c.spawn() {
-            // Reap the zombie if we are still around when it finishes (TUI).
-            thread::spawn(move || child.wait());
-        }
+        let mut child = c.spawn()?;
+        // Reap the zombie if we are still around when it finishes (TUI).
+        thread::spawn(move || child.wait());
+        Ok(())
     }
 
-    /// Finish what an earlier run left (e.g. after a reboot).
-    pub fn resume_leftovers() {
-        let Some(t) = home_trash() else { return };
-        let Ok(rd) = fs::read_dir(&t) else { return };
-        if rd.flatten().any(|e| e.file_name() != MARK) {
-            spawn_reaper(&[t]);
+    /// Finish what an earlier run left (e.g. after a reboot), in every trash folder we
+    /// know of, and say so when an earlier attempt could not free some of it.
+    pub fn resume_leftovers(opts: &Opts) {
+        let mut dirs: Vec<PathBuf> = home_trash().into_iter().collect();
+        if let Some(rd) = cache::dir().and_then(|d| fs::read_dir(d.join("trashes")).ok()) {
+            for f in rd.flatten() {
+                let Ok(b) = fs::read(f.path()) else { continue };
+                let d = PathBuf::from(OsStr::from_bytes(&b));
+                // Forget it when it is gone, but not when its whole disk is not mounted.
+                if !d.exists() && d.parent().is_some_and(Path::exists) {
+                    let _ = fs::remove_file(f.path());
+                    continue;
+                }
+                dirs.push(d);
+            }
+        }
+        dirs.retain(|d| is_trash(d) && !entries(d).is_empty());
+        for d in &dirs {
+            let note = fs::read_to_string(d.join(MARK)).unwrap_or_default();
+            if let Some(why) = note.lines().find_map(|l| l.strip_prefix(STUCK)) {
+                eprintln!(
+                    "purgeon: some deleted folders in {} still take up space ({why}); trying again",
+                    d.display()
+                );
+            }
+        }
+        // One reaper per trash folder is enough.
+        dirs.retain(|d| {
+            fs::File::open(d.join(MARK))
+                .is_ok_and(|f| unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0)
+        });
+        if dirs.is_empty() {
+            return;
+        }
+        if let Err(e) = spawn_reaper(opts, &dirs) {
+            eprintln!("purgeon: could not start freeing the space of deleted folders: {e}");
         }
     }
 
@@ -1745,68 +2067,52 @@ mod trash {
     }
 
     pub fn reap(opts: &Arc<Opts>) -> i32 {
+        let mut code = 0;
         for d in &opts.paths {
-            // Only a real directory (not a symlink) named MARK that holds a regular
-            // marker file (not a symlink) is a trash folder; anything else is never touched.
-            let real_dir = fs::symlink_metadata(d).is_ok_and(|m| m.is_dir());
-            let marked = fs::symlink_metadata(d.join(MARK)).is_ok_and(|m| m.is_file());
-            if d.file_name() != Some(OsStr::new(MARK)) || !real_dir || !marked {
+            if !is_trash(d) {
                 continue;
             }
             let Ok(lock) = fs::File::open(d.join(MARK)) else {
                 continue;
             };
-            if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-                continue; // another reaper is on it
-            }
-            let mut stuck = 0;
-            loop {
-                let Ok(rd) = fs::read_dir(d) else { break };
-                let entries: Vec<PathBuf> = rd
-                    .flatten()
-                    .filter(|e| e.file_name() != MARK)
-                    .map(|e| e.path())
-                    .collect();
-                if entries.is_empty() {
-                    break;
-                }
-                let (dirs, other): (Vec<PathBuf>, Vec<PathBuf>) = entries
-                    .into_iter()
-                    .partition(|p| fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false));
-                for o in other {
-                    let _ = fs::remove_file(o);
-                }
-                if stuck == 0 {
-                    let (tx, rx) = channel();
-                    start_search(opts.clone(), tx, Start::RemoveBig(dirs.clone()));
-                    while !matches!(rx.recv(), Ok(Event::ScanDone(_)) | Err(_)) {}
-                }
-                let res = remove_many(opts, &dirs);
-                let failed: Vec<&PathBuf> = dirs
-                    .iter()
-                    .zip(&res)
-                    .filter(|(_, r)| r.is_err())
-                    .map(|(p, _)| p)
-                    .collect();
-                if failed.is_empty() {
-                    stuck = 0;
-                } else {
-                    failed.into_iter().for_each(|p| unlock(p));
-                    stuck += 1;
-                    if stuck > 2 {
-                        break;
+            // One reaper at a time; it may be about to finish, so wait for our turn.
+            unsafe { flock(lock.as_raw_fd(), LOCK_EX) };
+            let mut stuck: Option<String> = None;
+            while stuck.is_none() && is_trash(d) {
+                let mut mine: Vec<(PathBuf, Option<fs::File>)> = Vec::new();
+                for p in entries(d) {
+                    if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                        if let Err(e) = fs::remove_file(&p) {
+                            stuck.get_or_insert(format!("{}: {e}", p.display()));
+                        }
+                    } else if let Ok(l) = claim(&p) {
+                        mine.push((p, l)); // otherwise another purgeon is emptying it
                     }
                 }
-            }
-            // A trash folder next to a project is removed when it is empty.
-            if Some(d) != home_trash().as_ref() {
-                let _ = fs::remove_file(d.join(MARK));
-                if fs::remove_dir(d).is_err() {
-                    let _ = ensure(d);
+                if mine.is_empty() {
+                    break;
                 }
+                let list: Vec<PathBuf> = mine.iter().map(|m| m.0.clone()).collect();
+                free(opts, &list, false, |ev| {
+                    if let Event::Deleted(k, Err(e)) = ev {
+                        stuck.get_or_insert(format!("{}: {e}", list[k].display()));
+                    }
+                });
             }
+            // The next run tells the user when space could not be freed.
+            if is_trash(d) {
+                let note = match &stuck {
+                    Some(why) => format!("{NOTE}{STUCK}{}\n", why.replace('\n', " ")),
+                    None => NOTE.to_string(),
+                };
+                let _ = fs::write(d.join(MARK), note);
+            }
+            if stuck.is_some() {
+                code = 1;
+            }
+            tidy(d);
         }
-        0
+        code
     }
 }
 
@@ -3110,18 +3416,57 @@ fn delete_and_report(
     candidates: Vec<Hit>,
     refused: Vec<(PathBuf, String)>,
 ) -> i32 {
-    let mut deleted: Vec<&Hit> = Vec::new();
+    let mut deleted: Vec<&Hit> = Vec::new(); // gone from the project
     let mut failed: Vec<(&Hit, String)> = Vec::new();
+    let mut pending: u64 = 0; // bytes the background process still has to free
+    let mut background = false;
+    let mut freed: u64 = 0;
+    let would: u64 = candidates.iter().map(|h| h.bytes).sum();
     let t0 = Instant::now();
     if !opts.dry_run {
+        leave_on_signals();
         let paths: Vec<PathBuf> = candidates.iter().map(|h| h.path.clone()).collect();
-        for (h, r) in candidates.iter().zip(delete_paths(opts, &paths)) {
-            match r {
-                Ok(()) => deleted.push(h),
-                Err(e) => failed.push((h, e)),
+        let mut each: Vec<u64> = vec![0; candidates.len()];
+        let progress = is_tty(2);
+        let mut drawn = Instant::now();
+        delete_paths(opts, &paths, &mut |ev| match ev {
+            Event::Freed(i, b) => {
+                freed += b;
+                each[i] += b;
+                if progress && drawn.elapsed() >= Duration::from_millis(100) {
+                    drawn = Instant::now();
+                    let of = if would > 0 {
+                        format!(" of {}", human(would.max(freed)))
+                    } else {
+                        String::new()
+                    };
+                    eprint!(
+                        "\r\x1b[2K{}{of} freed · {:.1} s · Ctrl-C: finish in the background",
+                        human(freed),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
             }
+            Event::Deleted(i, Ok(())) => deleted.push(&candidates[i]),
+            Event::Deleted(i, Err(e)) => failed.push((&candidates[i], e)),
+            Event::Pending(i) => {
+                background = true;
+                pending += candidates[i].bytes.saturating_sub(each[i]);
+                deleted.push(&candidates[i]);
+            }
+            _ => {}
+        });
+        if progress {
+            eprint!("\r\x1b[2K");
         }
     }
+    let code = if LEAVE.load(SeqCst) {
+        130
+    } else if refused.is_empty() && failed.is_empty() {
+        0
+    } else {
+        1
+    };
     if opts.npkill_format && opts.format != Format::Text {
         let rs: Vec<String> = candidates
             .iter()
@@ -3134,10 +3479,12 @@ fn delete_and_report(
             })
             .collect();
         println!("{}", npkill_document(&rs, t0.elapsed()));
-        return if failed.is_empty() { 0 } else { 1 };
+        return if code == 130 || !failed.is_empty() {
+            code
+        } else {
+            0
+        };
     }
-    let freed: u64 = deleted.iter().map(|h| h.bytes).sum();
-    let would: u64 = candidates.iter().map(|h| h.bytes).sum();
     let mut out = io::BufWriter::new(io::stdout().lock());
     if opts.format == Format::Text {
         for h in &candidates {
@@ -3165,8 +3512,8 @@ fn delete_and_report(
                 p.display()
             );
         }
-        for (h, e) in &failed {
-            let _ = writeln!(out, "error: {}: {e}", h.path.display());
+        for (_, e) in &failed {
+            let _ = writeln!(out, "error: {e}");
         }
         let _ = out.flush();
         if opts.dry_run {
@@ -3181,28 +3528,24 @@ fn delete_and_report(
                 deleted.len(),
                 human(freed),
                 t0.elapsed(),
-                if opts.wait {
-                    ""
-                } else {
-                    " (disk space is released in the background)"
+                match (background, pending) {
+                    (false, _) => String::new(),
+                    (true, 0) => "; the rest is being freed in the background".into(),
+                    (true, b) => format!("; {} is still being freed in the background", human(b)),
                 }
             );
         }
     } else {
         let list = |v: Vec<String>| v.join(",");
         let _ = writeln!(out,
-            "{{\"dry_run\":{},\"background\":{},\"freed_bytes\":{},\"freed\":{},\"would_free_bytes\":{},\"elapsed_ms\":{},\"deleted\":[{}],\"would_delete\":[{}],\"refused\":[{}],\"failed\":[{}]}}",
-            opts.dry_run, !opts.wait && !opts.dry_run, freed, json_str(&human(freed)), would, t0.elapsed().as_millis(),
+            "{{\"dry_run\":{},\"background\":{},\"freed_bytes\":{},\"freed\":{},\"pending_bytes\":{},\"would_free_bytes\":{},\"elapsed_ms\":{},\"deleted\":[{}],\"would_delete\":[{}],\"refused\":[{}],\"failed\":[{}]}}",
+            opts.dry_run, background, freed, json_str(&human(freed)), pending, would, t0.elapsed().as_millis(),
             list(deleted.iter().map(|h| h.json()).collect()),
             list(if opts.dry_run { candidates.iter().map(|h| h.json()).collect() } else { vec![] }),
             list(refused.iter().map(|(p, r)| format!("{{\"path\":{},\"reason\":{}}}", json_str(&p.to_string_lossy()), json_str(r))).collect()),
             list(failed.iter().map(|(h, e)| format!("{{\"path\":{},\"error\":{}}}", json_str(&h.path.to_string_lossy()), json_str(e))).collect()));
     }
-    if refused.is_empty() && failed.is_empty() {
-        0
-    } else {
-        1
-    }
+    code
 }
 
 fn run_delete(opts: &Arc<Opts>) -> i32 {
@@ -3282,6 +3625,8 @@ enum Status {
     Idle,
     Deleting,
     Deleted,
+    /// gone, its space is being freed in the background
+    Pending,
     Failed(String),
 }
 
@@ -3429,9 +3774,14 @@ impl Tui {
                 return;
             }
             let paths: Vec<PathBuf> = batch.iter().map(|b| b.1.clone()).collect();
-            for ((id, _), r) in batch.into_iter().zip(delete_paths(&opts, &paths)) {
-                let _ = tx.send(Event::Deleted(id, r));
-            }
+            delete_paths(&opts, &paths, &mut |ev| {
+                let _ = tx.send(match ev {
+                    Event::Freed(i, b) => Event::Freed(batch[i].0, b),
+                    Event::Deleted(i, r) => Event::Deleted(batch[i].0, r),
+                    Event::Pending(i) => Event::Pending(batch[i].0),
+                    _ => return,
+                });
+            });
         });
     }
 
@@ -3666,7 +4016,17 @@ impl Tui {
             " {} found · \x1b[1m{}\x1b[0m reclaimable · freed \x1b[1;32m{}\x1b[0m · {}",
             self.order.len(),
             human(total),
-            human(self.freed),
+            if self.deleting > 0 {
+                let of: u64 = self
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.status, Status::Deleting | Status::Deleted))
+                    .filter_map(|i| i.bytes)
+                    .sum();
+                format!("{} of {}", human(self.freed), human(of.max(self.freed)))
+            } else {
+                human(self.freed)
+            },
             state
         );
         if !sel.is_empty() {
@@ -3706,6 +4066,7 @@ impl Tui {
                     Status::Idle if it.risky => " ⚠".to_string(),
                     Status::Idle => String::new(),
                     Status::Deleting => " [deleting…]".into(),
+                    Status::Pending => " [deleted, freeing in the background]".into(),
                     Status::Deleted => {
                         if self.opts.dry_run {
                             " [deleted (dry run)]".into()
@@ -3722,12 +4083,12 @@ impl Tui {
                 if cur {
                     s.push_str("\x1b[7m");
                 }
-                if matches!(it.status, Status::Deleted) {
+                if matches!(it.status, Status::Deleted | Status::Pending) {
                     s.push_str("\x1b[2m");
                 }
                 let mark = if it.selected {
                     "\x1b[36m●\x1b[39m"
-                } else if matches!(it.status, Status::Deleted) {
+                } else if matches!(it.status, Status::Deleted | Status::Pending) {
                     "\x1b[32m✓\x1b[39m"
                 } else {
                     " "
@@ -3771,7 +4132,7 @@ impl Tui {
                 )
             }
             Prompt::None if self.quitting && self.deleting > 0 => format!(
-                "\x1b[2m waiting for {} deletion(s) to finish…\x1b[0m",
+                "\x1b[2m leaving: handing {} deletion(s) over to the background…\x1b[0m",
                 self.deleting
             ),
             Prompt::None if !self.message.is_empty() => format!("\x1b[31m {}\x1b[0m", self.message),
@@ -3902,12 +4263,19 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
                     ui.handle_keys(&k);
                     urgent = true;
                 }
+                Event::Freed(_, b) => ui.freed += b,
+                Event::Pending(id) => {
+                    ui.deleting -= 1;
+                    ui.items[id].status = Status::Pending;
+                    urgent = true;
+                }
                 Event::Deleted(id, r) => {
                     ui.deleting -= 1;
-                    let b = ui.items[id].bytes.unwrap_or(0);
                     match r {
                         Ok(()) => {
-                            ui.freed += b;
+                            if ui.opts.dry_run {
+                                ui.freed += ui.items[id].bytes.unwrap_or(0);
+                            }
                             ui.items[id].status = Status::Deleted;
                         }
                         Err(e) => {
@@ -3920,8 +4288,11 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
             }
             dirty = true;
         }
-        if ui.quitting && ui.deleting == 0 {
-            break;
+        if ui.quitting {
+            LEAVE.store(true, SeqCst); // what is still being freed goes on in the background
+            if ui.deleting == 0 {
+                break;
+            }
         }
         if need_sort {
             ui.resort();
@@ -3953,12 +4324,19 @@ fn run_tui(opts: Arc<Opts>) -> i32 {
     let n_deleted = ui
         .items
         .iter()
-        .filter(|i| i.status == Status::Deleted)
+        .filter(|i| matches!(i.status, Status::Deleted | Status::Pending))
         .count();
+    let pending = ui.items.iter().any(|i| i.status == Status::Pending);
     println!(
         "purgeon: deleted {n_deleted} folder(s), freed {}{}.",
         human(ui.freed),
-        if ui.opts.dry_run { " (dry run)" } else { "" }
+        if ui.opts.dry_run {
+            " (dry run)"
+        } else if pending {
+            "; the rest is being freed in the background"
+        } else {
+            ""
+        }
     );
     0
 }
@@ -3967,7 +4345,7 @@ fn main() {
     raise_fd_limit();
     let opts = Arc::new(parse_args());
     if opts.mode != Mode::Reap && !opts.dry_run {
-        trash::resume_leftovers();
+        trash::resume_leftovers(&opts);
     }
     let code = match opts.mode {
         Mode::Tui => run_tui(opts),
@@ -4512,5 +4890,61 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("index-")));
+    }
+
+    #[test]
+    fn opening_a_folder_never_follows_a_symlink() {
+        // One system call decides, so there is no moment to swap in a symlink.
+        let t = Tree::new("nofollow");
+        t.file("real/x.js", 10);
+        symlink(t.p("real"), t.p("link")).unwrap();
+        assert!(open_dir(&Loc::root(&t.p("real"))).is_ok());
+        assert!(open_dir(&Loc::root(&t.p("link"))).is_err());
+        assert!(open_dir(&Loc::root(&t.p("real/x.js"))).is_err());
+        let parent = Arc::new(open_dir(&Loc::root(&t.0)).unwrap());
+        let child = |n: &str| Loc::child(&parent, n.as_bytes());
+        assert!(open_dir(&child("real")).is_ok());
+        assert!(open_dir(&child("link")).is_err());
+    }
+
+    #[test]
+    fn a_background_process_that_cannot_start_is_reported() {
+        // Needs its own XDG_CACHE_HOME, so the check runs in a process of its own.
+        let t = Tree::new("no-reaper");
+        t.project("a", 2);
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::no_reaper_child", "--ignored"])
+            .env("XDG_CACHE_HOME", t.p("cache"))
+            .env("PURGEON_TEST_TREE", &t.0)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by a_background_process_that_cannot_start_is_reported"]
+    fn no_reaper_child() {
+        let Some(root) = std::env::var_os("PURGEON_TEST_TREE").map(PathBuf::from) else {
+            return;
+        };
+        assert!(root.join(".purgeon-fixture").is_file());
+        let nm = root.join("a/node_modules");
+        let mut o = base_opts(false);
+        o.mode = Mode::Delete;
+        o.force = true;
+        o.background = true;
+        o.exe = Some(root.join("no-such-program"));
+        let mut got = Vec::new();
+        delete_paths(&Arc::new(o), std::slice::from_ref(&nm), &mut |ev| {
+            got.push(match ev {
+                Event::Deleted(0, Err(e)) => e,
+                _ => "unexpected event".into(),
+            })
+        });
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("could not start"), "{got:?}");
+        assert!(!nm.exists());
     }
 }

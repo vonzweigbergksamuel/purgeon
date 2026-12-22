@@ -4,10 +4,9 @@
 #   cold scan      search + sizes, nothing cached
 #   warm rescan    search + sizes again, after a scan of the same tree
 #                  (size cache; on macOS also the change-journal index)
-#   delete-all     until the command returns (purgeon: folders moved to its trash,
-#                  space still being freed in the background)
-#   space freed    until the disk space is actually released (purgeon: until the
-#                  background reaper has emptied the trash; others: same as above)
+#   delete-all     until the command returns, which is when the disk space is free
+#   --background   purgeon only: until the command returns (the folders are out of the
+#                  projects, the space is still being freed), and until it is all free
 #
 # Everything happens in a fresh mktemp directory with a sentinel file. Nothing
 # outside it is touched; every delete command is pointed at that directory only,
@@ -78,14 +77,12 @@ KIND=$("${S[@]}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.s
 time_it "purgeon scan (index: $KIND)"                  warm find "${S[@]}"
 time_it "purgeon scan --no-index (size cache only)"    warm find "${S[@]}" --no-index
 [ -n "$NPKILL" ] && time_it "npkill --json (keeps no state)" warm find "$NPKILL" -d "$R" -t node_modules --json
-echo "== delete-all: until the command returns"
-time_it "purgeon delete-all (background free)"         cold delete "${D[@]}"
+echo "== delete-all: until the command returns and the disk space is free"
+time_it "purgeon delete-all"                           cold delete "${D[@]}"
 time_it "purgeon delete-all, after a scan"             warm delete "${D[@]}"
-time_it "purgeon delete-all --wait"                    cold delete "${D[@]}" --wait
 [ -n "$NPKILL" ] && time_it "npkill --delete-all"      cold delete "$NPKILL" -d "$R" -t node_modules --delete-all -y --json
 time_it "rm -rf (no search)"                           cold delete sh -c "rm -rf '$R'/team*/project*/node_modules"
-echo "== delete-all: until the disk space is actually free"
-time_it "purgeon delete-all (until trash is empty)"    cold freed "${D[@]}"
-time_it "purgeon delete-all --wait"                    cold freed "${D[@]}" --wait
-[ -n "$NPKILL" ] && time_it "npkill --delete-all"      cold freed "$NPKILL" -d "$R" -t node_modules --delete-all -y --json
-time_it "rm -rf (no search)"                           cold freed sh -c "rm -rf '$R'/team*/project*/node_modules"
+echo "== delete-all --background: folders gone from the projects, space NOT free yet"
+time_it "purgeon delete-all --background"              cold delete "${D[@]}" --background
+time_it "purgeon delete-all --background, after a scan" warm delete "${D[@]}" --background
+time_it "  ... until the disk space is free"           cold freed "${D[@]}" --background

@@ -29,13 +29,15 @@ purgeon delete /abs/path/a/node_modules /abs/path/b/node_modules --json
 purgeon delete ... --dry-run --json                 # preview
 ```
 
-Output: `{"dry_run","background","freed_bytes","freed","deleted":[...],"refused":[{"path","reason"}],"failed":[{"path","error"}]}`.
+Output: `{"dry_run","background","freed_bytes","freed","pending_bytes","deleted":[...],"refused":[{"path","reason"}],"failed":[{"path","error"}]}`.
 
-**Deletes finish in the background by default.** Each folder is renamed into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks), so it is gone from the project as soon as the command returns, and a detached `purgeon __reap` process frees the space afterwards (`"background": true`). `freed_bytes` is what *will* be freed; big files go first, and `df` catches up over the next seconds to minutes. Tell the user that. If the space must be free when the command returns (they are about to fill the disk, or you report `df` numbers), add `--wait`: the folders are deleted in place and `"background": false`. An interrupted reaper is resumed by the next purgeon command. Never delete or edit the `.purgeon-trash` folders yourself.
+**The command returns when the disk space is free**, and `freed_bytes` is what was really deleted. A big delete can take minutes (every file has to be unlinked), so give the command a long timeout. If the user only wants the folders gone and does not want to wait, add `--background`: it returns once the folders are out of the projects, with `"background": true` and `pending_bytes` still being freed. Tell the user that this space is not free yet.
+
+Each folder is first moved into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). An interrupted delete is finished by the next purgeon command. Never delete or edit the `.purgeon-trash` folders yourself. An error that says "could not be freed" means that the folder is gone from the project but still takes up space.
 
 - `delete` refuses symlinks, non-directories, folders not named the target (`node_modules`), and `risky: true` paths (inside `~/Library`, `.app` bundles, global npm, editor extensions). Do not add `--force` unless the user explicitly asks to delete that specific path.
 - `delete-all DIR -y` deletes everything a scan would list (filters apply, risky paths skipped). Prefer `scan` + `delete` with explicit paths.
-- Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage.
+- Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage, 130 interrupted (what was already moved is freed in the background).
 - What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`purgeon -p` lists them). Pass the same `-t`/`-p` to `delete`.
 - Sizes of unchanged folders come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers (this also walks the whole tree instead of using the change journal).
 - Deletion is permanent: `.purgeon-trash` is not a recycle bin, it is emptied right away. Reinstalling restores node_modules with `npm install` / `pnpm install`.

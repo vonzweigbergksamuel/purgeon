@@ -15,7 +15,8 @@ purgeon delete <path>... --json      # agent-safe delete
 
 ## How it is fast
 
-- **Deleting is a rename.** `delete`, `delete-all` and the TUI move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)` per folder, so the folder is gone from the project at once. A detached `purgeon __reap` process then frees the space in parallel, big files first. `--wait` deletes in place instead and returns once the space is free. The reaper only ever empties folders named `.purgeon-trash` that hold the marker file, never follows symlinks, and an interrupted reaper is resumed by the next purgeon command.
+- **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project never ends up with half a folder. Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
+- **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
 - **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the index is more than 3 days old, or you pass `--no-index`, `--no-cache` or `--no-size`. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
@@ -39,22 +40,22 @@ Each metric is reported on its own. Some are limited by the file system, and tho
 
 ### Synthetic fixture, macOS (GitHub runner, arm64)
 
-`bench/bench.sh large 1`: the same tree, **one run** on a shared runner with a slow and noisy disk. Measured before the reaper got 16 threads and its big-files-first pass.
+`bench/bench.sh large 1`: the same tree, **one run** on a shared runner with a slow and noisy disk. Measured with an earlier version of this change: deletes ran in the background by default, with 6 threads and without the big-files-first pass.
 
 | metric | npkill 1.0.0 | purgeon | `rm -rf` | speedup |
 |---|---|---|---|---|
 | cold scan | 10.1 s | **6.2 s** | – | 1.6x |
 | warm rescan, change journal | 16.6 s | **0.096 s** | – | 173x |
 | warm rescan, `--no-index` (size cache only) | 16.6 s | **0.053 s** | – | 314x |
-| `delete-all`: until the command returns | 11.7 s | **3.2 s** | 15.3 s | 3.7x |
-| `delete-all` after a scan: until the command returns | 11.7 s | **0.12 s** | – | 95x |
-| until the disk space is actually free | **17.0 s** | 18.6 s | 23.5 s | 0.9x |
+| `delete-all --background`: folders gone, space not free yet | 11.7 s | **3.2 s** | 15.3 s | 3.7x |
+| the same, after a scan | 11.7 s | **0.12 s** | – | 95x |
+| `delete-all`: until the disk space is free | **17.0 s** | 18.6 s | 23.5 s | 0.9x |
 
 The journal has a fixed cost (~0.1 s here), so on a small tree like this one the plain walk is faster. The journal is meant for big trees such as a home folder, where the walk itself takes seconds.
 
 ### How soon the space comes back, real packages, Linux
 
-In a real install (Next, MUI, TypeScript, webpack, Prisma, …: 55k files, 1.09 GB) half of the bytes sit in 0.3 % of the files. The reaper unlinks files of 256 KB and up first. `bench/space_curve.py`, medians of 3-4 runs:
+In a real install (Next, MUI, TypeScript, webpack, Prisma, …: 55k files, 1.09 GB) half of the bytes sit in 0.3 % of the files. purgeon unlinks files of 256 KB and up first. `bench/space_curve.py`, medians of 3-4 runs:
 
 | | npkill 1.0.0 | purgeon | `rm -rf` | speedup |
 |---|---|---|---|---|
@@ -74,12 +75,21 @@ The cached sizes match a fresh `--no-cache` measurement exactly (0 differences a
 
 ### What is and is not 100x
 
-- **Folders gone and command back, after a scan: yes.** ~1600x on Linux, 95x on the macOS runner. Deleting from the TUI is the same rename.
-- **The same with nothing cached: 140x on Linux, but 3.7x on macOS,** because every folder is measured first. `delete-all --no-size` skips that (3 ms instead of 55 ms on a 42k-file tree on Linux); sizes are then reported as 0.
+- **A finished delete, with all the space free: no.** Every file has to be unlinked, whichever tool does it. This is the default, and what the progress shows.
+- **Folders gone from your projects: yes, after a scan** (see the `--background` rows). That is useful when you want to carry on working, but the space is not free yet at that point.
 - **Half of the disk space back: 43x** with real packages. Trees without big files gain nothing here.
-- **All of the disk space back: no, about 1x.** Every file has to be unlinked, whichever tool does it.
-- **Cold first scan: no, 1.6-4x.** Every directory has to be read.
-- **Warm rescans: 65x on Linux, 173x on the macOS runner.**
+- **Cold first scan: no.** Every directory has to be read.
+- **Warm rescans: ~50-70x on Linux, 173x on the macOS runner.**
+
+## Safety
+
+- **Symlinks are never followed.** "Is this a real folder?" and opening it are one system call (`O_NOFOLLOW`), on macOS and Linux, so nothing can be swapped in between.
+- **Every folder is checked again right before it is deleted.**
+- **An interrupted delete is finished by the next purgeon command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If one cannot be remembered, the folder is deleted in place instead.
+- **Space that cannot be freed is reported**, with exit code 1. When that happens in the background, the next purgeon command says so and tries again.
+- Only folders named `.purgeon-trash` that hold a real marker file are ever emptied.
+- **There is no undo.** The trash is emptied right away.
+- Sizes count hard links like npkill does. Files that are also linked from a pnpm store count as freed, but take up space until the store is pruned.
 
 ## Parity with npkill 1.0
 
@@ -102,11 +112,11 @@ Agent skill: `skills/purgeon/SKILL.md` (copy it to `~/.claude/skills/purgeon/`).
 
 ```bash
 ./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # 46 tests of our own (~0.5 s)
-cargo test --bin purgeon       # 20 unit tests (the incremental planner, on every OS)
+cargo test --test cli          # 50-51 tests of our own (~0.5 s)
+cargo test --bin purgeon       # 22 unit tests (the incremental planner and safety, on every OS)
 cargo test --test incremental  # 10 macOS tests against the real FSEvents journal
 cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
-bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, space freed: purgeon vs npkill vs rm -rf
+bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
@@ -117,7 +127,8 @@ bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a r
   - hardlinks survive;
   - deletion refuses non-targets, symlinks, files, sensitive paths and folders without their marker file;
   - dry-run changes nothing;
-  - the background reaper keeps symlink targets and hard links too, never touches a folder without a real marker file (or a symlinked one), unlocks read-only folders it owns, and resumes leftovers;
+  - the background reaper keeps symlink targets and hard links too, never touches a folder without a real marker file (or a symlinked one), unlocks read-only folders it owns, and resumes leftovers, also next to projects on other disks;
+  - Ctrl-C hands over to the background, and a background process that cannot start is reported;
   - every folder is checked again right before it is deleted (results may come from an index or an old TUI scan).
 - **The incremental planner** is unit-tested on every OS: after each kind of change (new project, install, delete, grow, rename, a rule's marker file added or removed, symlinks, ignored folders) it must give exactly what a full walk gives. On macOS the same is checked end to end against the real journal.
 - **Mutation-checked:** each safety property was broken on purpose, and the right test went red.

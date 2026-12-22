@@ -144,7 +144,11 @@ fn background_delete_then_rescan() {
     let fx = Fx::new("inc-bg");
     base(&fx);
     prime(&fx);
-    let (_, code) = fx.json(&["delete", &fx.p("a/node_modules").to_string_lossy()]);
+    let (_, code) = fx.json(&[
+        "delete",
+        "--background",
+        &fx.p("a/node_modules").to_string_lossy(),
+    ]);
     assert_eq!(code, 0);
     assert_eq!(check(&fx).get("count").u64(), 2);
     assert!(wait_trash_empty(&fx.trash(), Duration::from_secs(20)));
