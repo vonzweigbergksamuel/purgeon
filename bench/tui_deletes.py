@@ -4,7 +4,7 @@ usage: tui_deletes.py [FOLDERS=24] [RUNS=3] [LABEL=PURGEON_BINARY ...]
 Seconds until every folder is gone and all of its space is free. The keys alone take 0.06 s
 per folder. Everything happens in a fresh mktemp folder, on synthetic node_modules, with the
 cache and trash in there too. Stops a run after 120 s."""
-import fcntl, glob, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
+import fcntl, glob, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 
 FILES, LIMIT = 1500, 120
 nums = [int(a) for a in sys.argv[1:] if "=" not in a]
@@ -55,10 +55,12 @@ def one_by_one(exe):
 
     try:
         t0 = time.time()
-        while "✓".encode() not in screen:  # the search is done
+        while not re.search("✓ (scanned in|[0-9])".encode(), screen):  # the latter is v0.1.0
             pump(0.02)
             if time.time() - t0 > LIMIT:
                 sys.exit("the TUI did not finish its search")
+        os.write(fd, b"m")  # Manual, one list of every folder (v0.1.0 starts there)
+        pump(0.1)
         t0 = time.time()
         # Again from the top if a key got lost: space does nothing on a folder that is going.
         while in_projects() and time.time() - t0 < LIMIT:

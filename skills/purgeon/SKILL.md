@@ -35,7 +35,7 @@ Output: `{"dry_run","background","freed_bytes","freed","pending_bytes","deleted"
 
 Each folder is first moved into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). An interrupted delete is finished by the next purgeon command. Never delete or edit the `.purgeon-trash` folders yourself. An error that says "could not be freed" means that the folder is gone from the project but still takes up space.
 
-- `delete` refuses symlinks, non-directories, folders not named the target (`node_modules`), and `risky: true` paths (inside `~/Library`, `.app` bundles, global npm, editor extensions). Do not add `--force` unless the user explicitly asks to delete that specific path.
+- `delete` refuses symlinks, non-directories, folders not named the target (`node_modules`), git checkouts (a folder with its own `.git`, which may hold unsaved work), and `risky: true` paths (inside `~/Library`, `.app` bundles, global npm, editor extensions). Do not add `--force` unless the user explicitly asks to delete that specific path.
 - `delete-all DIR -y` deletes everything a scan would list (filters apply, risky paths skipped). Prefer `scan` + `delete` with explicit paths.
 - Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage, 130 interrupted (what was already moved is freed in the background).
 - What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`purgeon -p` lists them). Pass the same `-t`/`-p` to `delete`.
