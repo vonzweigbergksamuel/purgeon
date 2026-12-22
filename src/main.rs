@@ -2762,12 +2762,18 @@ mod index {
         hits: &HashMap<PathBuf, Entry>,
         sorted: &BTreeSet<PathBuf>,
         events: &[(PathBuf, u32)],
+        mounts: &[PathBuf],
     ) -> Option<Changes> {
         let mut c = Changes::default();
         let mut gone: HashSet<&Path> = HashSet::new();
         let mut last: Option<&Path> = None;
         for (p, f) in events {
             let f = *f;
+            // macOS may report a mount late, after a scan that already knew the disk. It
+            // says nothing new then: the disk is always walked.
+            if f & FULL_SCAN == MOUNT && mounts.contains(p) {
+                continue;
+            }
             if f & FULL_SCAN != 0 {
                 return None;
             }
@@ -2863,7 +2869,7 @@ mod index {
             mut checks,
             mut deep,
             shallow,
-        } = classify_events(&o.root, &hits, &sorted, events)?;
+        } = classify_events(&o.root, &hits, &sorted, events, mounts)?;
         for m in mounts {
             if let Some(h) = hit_of(&hits, &o.root, m, &mut None) {
                 checks.need(h, Check::IdentityAndSize);
@@ -5239,7 +5245,15 @@ mod tests {
         fs::remove_dir_all(t.p("disk/old")).unwrap();
         t.project("disk/new", 2);
         t.file("disk/stays/node_modules/more.js", 90_000);
-        let plan = plan_from(&o, idx, &[], &[t.p("disk")]).unwrap();
+        // a late report of that mount changes nothing …
+        let disk = [t.p("disk")];
+        let late = |f| plan_from(&o, index_of(&o), &[ev(&disk[0], f)], &disk);
+        assert_eq!(late(MOUNT).unwrap().deep, disk);
+        // … but an unmount, lost events or another disk mean a full walk
+        assert!(late(UNMOUNT).is_none());
+        assert!(late(MOUNT | KERNEL_DROPPED).is_none());
+        assert!(plan_from(&o, index_of(&o), &[ev(&t.p("a"), MOUNT)], &disk).is_none());
+        let plan = plan_from(&o, idx, &[], &disk).unwrap();
         assert_eq!(plan.known.len(), 4);
         assert_eq!(plan.deep, vec![t.p("disk")]);
         assert_eq!(run(&o, Start::Incremental(plan)), full(&o));

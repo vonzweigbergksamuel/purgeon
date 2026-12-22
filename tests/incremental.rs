@@ -214,11 +214,8 @@ fn another_disk_below_the_root() {
     prime(&fx);
     let disk = Disk::mount(&fx, "disk", "APFS");
     assert_eq!(scan(&fx, &[]).get("index").str(), "full", "mounted since");
-    // macOS may report the mount itself a little later: that is one more full walk
-    let t0 = std::time::Instant::now();
-    while scan(&fx, &[]).get("index").str() == "full" {
-        assert!(t0.elapsed() < Duration::from_secs(20), "index never used");
-    }
+    // macOS may report the mount itself a little later: no reason for another full walk
+    check(&fx);
     fx.project("disk/one", 1, 1);
     assert_eq!(check(&fx).get("count").u64(), 4);
     fx.project("disk/two", 1, 1);
