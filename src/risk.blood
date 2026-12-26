@@ -1,0 +1,47 @@
+/// Folders that apps may need.
+namespace varney
+
+/// The sensitivity rules of npkill 1.0, and three more that say (purgeon). None: no risk.
+pub fn risk_reason(path: str, home: str) -> Option<str> {
+    let s = std.text.lower(path).replace("\\", "/")
+    let folder = std.text.lower(home)
+    let end = folder.len()
+    while end > 0 && folder.byte(end - 1) == '/' { end -= 1 }
+    let base = folder[0..end]
+    if !base.is_empty() && s.starts_with("$base/") {
+        let rel = s[base.len() + 1..]
+        if under(rel, ".config") { return .Some("Contains user configuration data (~/.config)") }
+        if under(rel, ".local/share") { return .Some("User data folder (~/.local/share)") }
+        if under(rel, "library") { return .Some("macOS user library (~/Library)") }
+        if under(rel, ".cache") { return .Some("System-wide cache directory (~/.cache)") }
+        if under(rel, ".npm") || under(rel, ".pnpm") { return .None }
+        if rel.starts_with(".") { return .Some("Contains unsafe hidden folder") }
+    }
+    if in_applications(s) && s.contains(".app/") { return .Some("Inside macOS .app package") }
+    if s.starts_with("//") && has_hidden_part(s) { return .Some("Hidden path in network share") }
+    if s.contains("/appdata/roaming") { return .Some("Inside Windows AppData Roaming folder") }
+    if s.contains("/appdata/local")
+        && !(s.contains("/.cache") || s.contains("/.npm") || s.contains("/.pnpm")) {
+        return .Some("Inside Windows AppData Local folder")
+    }
+    if s.contains("program files/") || s.contains("program files (x86)/") {
+        return .Some("Inside Program Files folder")
+    }
+    if s.contains(".app/") { return .Some("Inside an .app bundle (purgeon)") }
+    if s.contains("/extensions/") { return .Some("Editor extension folder (purgeon)") }
+    if s.contains("/lib/node_modules") { return .Some("Global npm packages (purgeon)") }
+    .None
+}
+
+priv fn under(rel: str, dir: str) -> bool { rel == dir || rel.starts_with("$dir/") }
+
+/// Is the first part after `/applications/` an app?
+priv fn in_applications(s: str) -> bool {
+    let parts = s.split("/applications/")
+    parts.len() > 1 && parts[1].split("/")[0].ends_with(".app")
+}
+
+priv fn has_hidden_part(s: str) -> bool {
+    for part in s.split("/") { if part.starts_with(".") && part.len() > 1 { return true } }
+    false
+}

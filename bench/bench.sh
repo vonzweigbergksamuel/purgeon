@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Benchmark purgeon vs npkill vs rm -rf, one metric at a time:
+# Benchmark varney vs npkill vs rm -rf, one metric at a time:
 #
 #   cold scan      search + sizes, nothing cached
 #   warm rescan    search + sizes again, after a scan of the same tree
 #                  (size cache; on macOS also the change-journal index)
 #   delete-all     until the command returns, which is when the disk space is free
-#   --background   purgeon only: until the command returns (the folders are out of the
+#   --background   varney only: until the command returns (the folders are out of the
 #                  projects, the space is still being freed), and until it is all free
 #
 # Everything happens in a fresh mktemp directory with a sentinel file. Nothing
@@ -21,9 +21,9 @@ case $SCALE in
   *) echo "scale: small|large"; exit 2 ;;
 esac
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-PURGEON=${PURGEON:-$HERE/target/release/purgeon}
+VARNEY=${VARNEY:-$HERE/varney}
 NPKILL=${NPKILL:-$(command -v npkill || true)}
-[ -x "$PURGEON" ] || (cd "$HERE" && cargo build --release -q)
+[ -x "$VARNEY" ] || (cd "$HERE" && blood build varney.main -o varney)
 
 BENCH=$(mktemp -d "${TMPDIR:-/tmp}/purgeon-bench.XXXXXX")
 touch "$BENCH/.purgeon-bench"
@@ -49,13 +49,13 @@ check_deleted() {   # all node_modules gone, every project file still there
   [ "$left" = 0 ] && [ "$src" = "$P" ] || { echo "  !! wrong result: $left node_modules left, $src/$P projects intact"; exit 1; }
 }
 # time_it LABEL PREP KIND CMD...
-#   PREP: cold (fresh tree, empty cache) | warm (fresh tree, then one untimed purgeon scan)
+#   PREP: cold (fresh tree, empty cache) | warm (fresh tree, then one untimed varney scan)
 #   KIND: find | delete (time until the command returns) | freed (until the trash is empty)
 time_it() {
   local label=$1 prep=$2 kind=$3; shift 3; local total=0 best=999999
   for _ in $(seq "$RUNS"); do
     fresh
-    [ "$prep" = warm ] && "$PURGEON" scan "$R" -t node_modules --json >/dev/null 2>&1
+    [ "$prep" = warm ] && "$VARNEY" scan "$R" -t node_modules --json >/dev/null 2>&1
     local a b; a=$(now); "$@" >/dev/null 2>&1 || true
     [ "$kind" = freed ] && wait_freed
     b=$(now)
@@ -66,23 +66,28 @@ time_it() {
   printf "  %-44s best %7.3fs   avg %7.3fs\n" "$label" "$best" "$(python3 -c "print($total/$RUNS)")"
 }
 
-S=("$PURGEON" scan "$R" -t node_modules --json)
-D=("$PURGEON" delete-all "$R" -t node_modules -y --json)
+S=("$VARNEY" scan "$R" -t node_modules --json)
+D=("$VARNEY" delete-all "$R" -t node_modules -y --json)
 echo "== cold scan (search + sizes, nothing cached)"
-time_it "purgeon scan"                                 cold find "${S[@]}"
+time_it "varney scan"                                 cold find "${S[@]}"
 [ -n "$NPKILL" ] && time_it "npkill --json"            cold find "$NPKILL" -d "$R" -t node_modules --json
 echo "== warm rescan (after one scan of the same tree)"
 fresh; "${S[@]}" >/dev/null 2>&1
 KIND=$("${S[@]}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("index","?"))')
-time_it "purgeon scan (index: $KIND)"                  warm find "${S[@]}"
-time_it "purgeon scan --no-index (size cache only)"    warm find "${S[@]}" --no-index
+time_it "varney scan (index: $KIND)"                  warm find "${S[@]}"
+time_it "varney scan --no-index (size cache only)"    warm find "${S[@]}" --no-index
 [ -n "$NPKILL" ] && time_it "npkill --json (keeps no state)" warm find "$NPKILL" -d "$R" -t node_modules --json
+mkdir "$BENCH/empty"
+if ! "$VARNEY" delete-all "$BENCH/empty" -t node_modules -y --json >/dev/null 2>&1; then
+  echo "== delete-all: not measured, this program cannot delete yet"
+  exit
+fi
 echo "== delete-all: until the command returns and the disk space is free"
-time_it "purgeon delete-all"                           cold delete "${D[@]}"
-time_it "purgeon delete-all, after a scan"             warm delete "${D[@]}"
+time_it "varney delete-all"                           cold delete "${D[@]}"
+time_it "varney delete-all, after a scan"             warm delete "${D[@]}"
 [ -n "$NPKILL" ] && time_it "npkill --delete-all"      cold delete "$NPKILL" -d "$R" -t node_modules --delete-all -y --json
 time_it "rm -rf (no search)"                           cold delete sh -c "rm -rf '$R'/team*/project*/node_modules"
 echo "== delete-all --background: folders gone from the projects, space NOT free yet"
-time_it "purgeon delete-all --background"              cold delete "${D[@]}" --background
-time_it "purgeon delete-all --background, after a scan" warm delete "${D[@]}" --background
+time_it "varney delete-all --background"              cold delete "${D[@]}" --background
+time_it "varney delete-all --background, after a scan" warm delete "${D[@]}" --background
 time_it "  ... until the disk space is free"           cold freed "${D[@]}" --background

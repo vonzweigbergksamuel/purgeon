@@ -1,0 +1,33 @@
+/// Runs a scan: the command line, the search and the report. There is no code that deletes.
+namespace varney
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, BulkSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        try {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ""
+            let o = parse(std.os.args(), std.os.cpu_count(), home)?
+            let root = std.os.physical_path(o.dir)?
+            let from = std.perf.now_ns()
+            let hits = search(root, o.what, o.threads)
+            let took_ms = (std.perf.now_ns() - from) / 1_000_000
+            let seen = hits.len()
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            let found = rows(o, move hits, home, now)
+            std.sys.Stdio.write_out(report(o, root, found, seen, took_ms, now))?
+            if o.format is .Text {
+                let total: u64 = 0
+                for r in found { total += r.bytes }
+                std.sys.Stdio.eprintln("${found.len()} folders, ${human(total)} total, searched in $took_ms ms")
+            }
+            0
+        } catch {
+            Info { text } => try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 },
+            Usage { message } => { std.sys.Stdio.eprintln("varney: $message\n\nRun `varney --help` for usage."); 2 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("varney: cannot open the folder (errno $code)"); 1 },
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

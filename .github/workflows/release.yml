@@ -1,5 +1,5 @@
-# Release: push a tag `vX.Y.Z`, or `vX.Y.Z-rc.1` for a prerelease, that matches the version in Cargo.toml.
-# Builds and tests purgeon on every platform and makes a GitHub release. It also publishes
+# Release: push a tag `vX.Y.Z`, or `vX.Y.Z-rc.1` for a prerelease, that matches the version in package.blood.
+# Builds and tests varney on every platform and makes a GitHub release. It also publishes
 # to npm once the repository variable NPM_PUBLISH is "true".
 # On pull requests that touch the packaging, everything but the publishing runs.
 name: release
@@ -8,7 +8,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml", "npm/**", "Cargo.toml", "rust-toolchain.toml"]
+    paths: [".github/workflows/release.yml", ".github/install-blood.sh", "npm/**", "src/**", "package.blood"]
 
 permissions:
   contents: read
@@ -17,48 +17,70 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-
 jobs:
   build:
     name: build (${{ matrix.target }})
     strategy:
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
-          # static, so one program runs on every distribution (musl would too, but
-          # scans were 2-4x slower with it on the CI machines)
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          # Blood has no compiler that runs on Intel Macs, so this one is cross-compiled. Without
+          # full LTO, Blood 0.0.23 stops with an LLVM relocation error for this target.
+          - { target: x86_64-apple-darwin, os: macos-15, flags: --lto full }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
       TARGET: ${{ matrix.target }}
-      RUSTFLAGS: ${{ endsWith(matrix.target, 'linux-gnu') && '-C target-feature=+crt-static' || '' }}
+      FLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: The tag matches the version
         if: github.ref_type == 'tag'
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - run: rustup target add "$TARGET"
-      - run: cargo test --locked --target "$TARGET"
-      - run: cargo build --locked --release --target "$TARGET"
+        run: |
+          grep -qx "    version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - run: .github/install-blood.sh
       - name: Pack
         run: |
           mkdir dist
-          cp "target/$TARGET/release/purgeon" LICENSE README.md dist/
-          ./dist/purgeon --version
-          case "$TARGET" in *linux*) file dist/purgeon | grep -E 'static-pie|statically' ;; esac
-          tar -czf "purgeon-$TARGET.tar.gz" -C dist purgeon LICENSE README.md
+          # shellcheck disable=SC2086 # no flags, or several
+          blood build varney.main --target "$TARGET" $FLAGS -o dist/varney
+          cp LICENSE README.md dist/
+          file dist/varney
+          tar -czf "varney-$TARGET.tar.gz" -C dist varney LICENSE README.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: purgeon-*.tar.gz
+          path: varney-*.tar.gz
           if-no-files-found: error
+
+  # The programs that will be released, against npkill, each on its own kind of machine.
+  parity:
+    name: parity (${{ matrix.target }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "${{ matrix.target }}", path: program }
+      - run: tar -xzf program/*.tar.gz -C program
+      - name: Install the parity oracle (npkill, pinned, no install scripts)
+        run: npm install --global --ignore-scripts npkill@1.0.0 && npkill --version
+      - run: ./ci.sh "$PWD/program/varney"
 
   # Built once: the files that are tried here are the ones in the release and on npm.
   npm-packages:
@@ -83,7 +105,7 @@ jobs:
     name: npm install (${{ matrix.os }})
     needs: npm-packages
     strategy:
-      matrix: { os: [macos-latest, macos-15-intel, ubuntu-24.04-arm, ubuntu-latest] }
+      matrix: { os: [macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-latest] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -93,11 +115,13 @@ jobs:
         with: { node-version: "24" }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: packages, name: npm-packages }
-      - run: npm/smoke.sh packages
+      # A tag needs a program that can delete, so nothing can be released before that is ported.
+      - env: { WITHOUT_DELETE: "${{ github.ref_type != 'tag' && '1' || '' }}" }
+        run: npm/smoke.sh packages
 
   github-release:
     if: github.ref_type == 'tag'
-    needs: try-npm
+    needs: [parity, try-npm]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: { contents: write }

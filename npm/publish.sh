@@ -6,7 +6,7 @@
 set -euo pipefail
 tag=${1:?usage: npm/publish.sh TAG}
 version=${tag#v}
-# A prerelease (v0.2.0-rc.1) is only installed by those who ask for purgeon@next.
+# A prerelease (v0.2.0-rc.1) is only installed by those who ask for varney@next.
 case $version in *-*) channel=next ;; *) channel=latest ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -20,8 +20,8 @@ field() {
   [ -f "$1" ] || { echo "the release has no $1" >&2; return 1; }
   tar -xzOf "$1" package/package.json | node -p "const p = JSON.parse(fs.readFileSync(0)); $2"
 }
-main="purgeon-$version.tgz"
-# The packages `purgeon` needs come from its own list, and go first.
+main="varney-$version.tgz"
+# The packages `varney` needs come from its own list, and go first.
 needs=$(field "$main" 'Object.keys(p.optionalDependencies).map((n) => n.slice(1).replace("/", "-")).join(" ")')
 files=()
 for n in $needs; do files+=("$n-$version.tgz"); done

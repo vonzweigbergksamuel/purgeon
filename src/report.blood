@@ -1,0 +1,134 @@
+/// What a scan found: filtered, sorted, and as text or JSON.
+namespace varney
+
+pub struct Row { path: Vec<u8>, bytes: u64, mtime: Option<i64>, risk: Option<str> }
+
+/// The rows that pass the filters, sorted and limited. `now` is in seconds since 1970.
+pub fn rows(o: Options, move hits: Vec<Hit>, home: str, now: i64) -> Vec<Row> needs { std.os.Libc } {
+    let out: Vec<Row> = []
+    for h in move hits {
+        let Hit { path, bytes } = move h
+        let mtime = project_mtime(path)
+        let risk = risk_reason(std.text.from_utf8_lossy(path), home)
+        if risk is .Some(_) && !o.what.include_sensitive { continue }
+        if bytes < o.min_size { continue }
+        if o.older_than_days is .Some(days) {
+            let .Some(age) = age_days(mtime, now) else { continue }
+            if age < days { continue }
+        }
+        out.push(Row { path: move path, bytes, mtime, risk })
+    }
+    match o.sort {
+        .Size => out.sort_by { a, b => b.bytes.cmp(a.bytes) },
+        .Path => out.sort_by { a, b => std.slice.cmp(a.path, b.path) },
+        .Age => out.sort_by { a, b => (a.mtime ?? 0i64).cmp(b.mtime ?? 0i64) },
+        .None => (),
+    }
+    if o.limit is .Some(n) { out.truncate(n) }
+    out
+}
+
+/// Whole days since `mtime`. A time in the future is 0 days ago.
+priv fn age_days(mtime: Option<i64>, now: i64) -> Option<u64> {
+    let .Some(t) = mtime else { return .None }
+    .Some(if now > t { (now - t).to_u64() / 86400 } else { 0 })
+}
+
+/// `seen`: how many folders were found before the filters.
+pub fn report(o: Options, root: str, found: Vec<Row>, seen: u64, took_ms: u64, now: i64) -> std.bytes.Bytes {
+    let total: u64 = 0
+    for r in found { total += r.bytes }
+    let out = std.bytes.Bytes.new()
+    match o.format {
+        .Json => {
+            if o.npkill {
+                out.push_str("{\"version\":1,\"results\":[")
+            } else {
+                out.push_str("{\"root\":")
+                std.json.push_str(mut out, root)
+                out.push_str(",\"target\":")
+                std.json.push_str(mut out, std.text.join([t.name.clone() for t in o.what.targets], ","))
+                out.push_str(",\"count\":${found.len()},\"total_bytes\":$total,\"total\":\"${human(total)}\"")
+                out.push_str(",\"scanned_matches\":$seen,\"elapsed_ms\":$took_ms,\"index\":\"off\",\"results\":[")
+            }
+            for i in 0..found.len() {
+                if i > 0 { out.push_str(",") }
+                if o.npkill { found[i].npkill(mut out) } else { found[i].json(mut out, now, "{") }
+            }
+            if o.npkill {
+                out.push_str("],\"meta\":{\"resultsCount\":${found.len()},\"runDuration\":$took_ms}}\n")
+            } else {
+                out.push_str("]}\n")
+            }
+        },
+        .Ndjson => {
+            for r in found {
+                if o.npkill {
+                    out.push_str("{\"version\":1,\"result\":")
+                    r.npkill(mut out)
+                } else {
+                    r.json(mut out, now, "{\"event\":\"result\",")
+                }
+                out.push_str(if o.npkill { "}\n" } else { "\n" })
+            }
+            if !o.npkill {
+                out.push_str("{\"event\":\"done\",\"count\":${found.len()},\"total_bytes\":$total,\"elapsed_ms\":$took_ms,\"index\":\"off\"}\n")
+            }
+        },
+        .Text => {
+            for r in found {
+                let age = match age_days(r.mtime, now) { .Some(d) => "${d}d", .None => "?" }
+                out.push_str("${pad(human(r.bytes), 10)}  ${pad(age, 6)}  ")
+                out.push_bytes(r.path)
+                out.push_str(if r.risk is .Some(_) { "  \u{26A0}\n" } else { "\n" })
+            }
+        },
+    }
+    out
+}
+
+/// One result as purgeon writes it. `start` is how the object begins.
+priv fn Row.json(r: Row, mut out: std.bytes.Bytes, now: i64, start: str) {
+    let name: u64 = 0
+    for i in 0..r.path.len() { if r.path[i] == '/' { name = i + 1 } }
+    out.push_str(start)
+    out.push_str("\"path\":")
+    std.json.push_str_bytes(mut out, r.path)
+    out.push_str(",\"target\":")
+    std.json.push_str_bytes(mut out, r.path.view_of()[name..])
+    out.push_str(",\"bytes\":${r.bytes},\"size\":\"${human(r.bytes)}\",\"risky\":${r.risk is .Some(_)}")
+    let mtime = match r.mtime { .Some(t) => "$t", .None => "null" }
+    let age = match age_days(r.mtime, now) { .Some(d) => "$d", .None => "null" }
+    out.push_str(",\"project_mtime\":$mtime,\"age_days\":$age}")
+}
+
+/// One result in the shape of npkill 1.0.
+priv fn Row.npkill(r: Row, mut out: std.bytes.Bytes) {
+    out.push_str("{\"path\":")
+    std.json.push_str_bytes(mut out, r.path)
+    let mtime = match r.mtime { .Some(t) => "${t * 1000}", .None => "null" }
+    out.push_str(",\"size\":${r.bytes},\"projectModificationTime\":$mtime,\"riskAnalysis\":{\"isSensitive\":")
+    match r.risk {
+        .Some(why) => { out.push_str("true,\"reason\":"); std.json.push_str(mut out, why) },
+        .None => out.push_str("false"),
+    }
+    out.push_str("}}")
+}
+
+/// `1.4 MB`: one decimal, and a tie goes to the even one.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 1024
+    let i: u64 = 0
+    while bytes / unit >= 1024 && i < 3 { unit *= 1024; i += 1 }
+    let rest = bytes % unit * 10
+    let tenths = bytes / unit * 10 + rest / unit
+    let part = rest % unit
+    if part * 2 > unit || (part * 2 == unit && tenths % 2 == 1) { tenths += 1 }
+    "${tenths / 10}.${tenths % 10} ${units[i]}"
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    if s.len() >= width { s.clone() } else { "${std.text.repeat(" ", width - s.len())}$s" }
+}

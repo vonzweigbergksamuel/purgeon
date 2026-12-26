@@ -1,38 +1,33 @@
 # Tests and CI
 
 ```bash
-./ci.sh                        # exactly what CI runs: deps gate, fmt, clippy -D warnings, all tests
-cargo test --test cli          # 65 tests of our own (~10 s)
-cargo test --bin purgeon       # 57 unit tests (the incremental planner, the TUI and safety, on every OS)
-cargo test --test incremental  # 18 macOS tests against the real FSEvents journal
-cargo test --test parity       # 9 parity tests against npkill 1.0 as the oracle (needs npkill)
-bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: purgeon vs npkill vs rm -rf
-bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
-bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
+./ci.sh                        # exactly what CI runs: check, lint, unit tests, npm script types, parity
+./ci.sh PROGRAM                # only the tests of a built program: its version, and parity
+blood test                     # the unit tests
+tests/parity.py PROGRAM        # 9 parity tests against npkill 1.0.0 as the oracle (needs npkill)
+bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: varney vs npkill vs rm -rf
+bench/tui_deletes.py [N]       # needs the TUI, so it does not work with varney yet
+bench/space_curve.py PROJECT   # needs `delete`, so it does not work with varney yet
 ```
 
-- **Every test builds its own fixture trees** in `$TMPDIR/purgeon-tests`. `HOME` and `XDG_CACHE_HOME` point inside the fixture, so no test ever reads your real files or cache. (One Linux test puts its cache in a folder of its own in `/dev/shm`, because it needs a second disk.) The benchmark only works in a fresh `mktemp` directory that has a sentinel file.
-- **The parity tests** cover npkill 1.0.0's rules (48 rules extracted from its source). Each test runs npkill and purgeon on the same fixture and compares: the folders found, the sensitivity flags, sizes (npkill's formula is checked separately), the JSON schema, and the remaining tree after `delete-all`.
-- **Safety tests:**
-  - deletion never follows symlinks (content behind a symlink survives);
-  - hardlinks survive;
-  - deletion refuses non-targets, symlinks, files, sensitive paths and folders without their marker file;
-  - dry-run changes nothing;
-  - the background reaper keeps symlink targets and hard links too, never touches a folder without a real marker file (or a symlinked one), unlocks read-only folders it owns, and resumes leftovers, also next to projects on other disks;
-  - a trash folder that is swapped for a symlink while it is being emptied redirects nothing;
-  - Ctrl-C, `q` in the TUI and a closed terminal hand over to the background, and a background process that cannot start is reported;
-  - every folder is checked again right before it is deleted (results may come from an index or an old TUI scan).
-- **The incremental planner** is unit-tested on every OS: after each kind of change (new project, install, delete, grow, rename, a rule's marker file added or removed, symlinks, ignored folders) it must give exactly what a full walk gives. On macOS the same is checked end to end against the real journal.
-- **Mutation-checked:** each safety property was broken on purpose, and the right test went red.
+- **Every test builds its own fixture trees** in a fresh temporary folder, with `HOME` inside it.
+- **The parity tests** are the 9 of purgeon's `tests/parity.rs`. Each runs npkill and varney on the same fixture and compares the folders found, the sensitivity flags, the sizes, the JSON schema, and the tree that is left after `delete-all`.
+- **`test_delete_all_same_result` is an expected failure**, because deleting is not ported. Once it passes, the run fails until the mark is taken away.
 
-## CI (`.github/workflows/ci.yml`)
-- `lint`: zero dependencies (supply-chain gate), `cargo fmt --check`, `clippy -D warnings`.
-- `test` on macOS + Linux: own tests + parity tests with a pinned npkill 1.0.0 (`--ignore-scripts`), then a release build smoke test.
-- `ci-ok`: one aggregate check. Make it **required** in branch protection or the merge queue (Settings → Rules), so only green changes get in.
-- Security:
-  - `permissions: contents: read`;
-  - every action pinned to a commit SHA (Dependabot keeps them up to date);
-  - `persist-credentials: false`;
-  - no secrets, no `pull_request_target`;
-  - timeouts on every job.
-- `bench.yml`: weekly / manual benchmark. Not a merge gate, because shared runners are too noisy for timing thresholds.
+## Still to port from purgeon 0.1.1
+
+These describe behaviour that varney does not have yet. Port them together with it (`git show v0.1.1:FILE`):
+
+| Tests | What they hold |
+|---|---|
+| `tests/cli.rs` (65) | the command line, the JSON, every rule for deleting, the background process, Ctrl-C |
+| `tests/incremental.rs` (18) | rescans from the FSEvents journal give what a full scan gives |
+| `src/tests/`, `src/tui/tests.rs` (57) | the incremental planner, the TUI, ages, worktrees, deletion |
+
+## CI
+
+- `ci.yml` runs `./ci.sh` on macOS (arm64) and Linux (arm64 and x64). `ci-ok` is the one required check.
+- `release.yml` builds the program for four platforms, and runs parity with npkill and the npm packages on each kind of machine. It runs on tags and on pull requests that touch the code or the packaging. On a tag the npm test also deletes a folder, so a version that cannot delete is never released.
+- `bench.yml` is a weekly or manual benchmark, not a merge gate: shared runners are too noisy for that.
+- The Blood compiler is pinned with its checksums in `.github/install-blood.sh`. Blood has no compiler for Intel Macs, so that program is cross-compiled.
+- Security: a read-only token, actions pinned to a commit, `persist-credentials: false`, no secrets, no `pull_request_target`, timeouts on every job.

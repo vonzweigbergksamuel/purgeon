@@ -1,5 +1,8 @@
 # How purgeon works
 
+> [!NOTE]
+> This describes purgeon 0.1.1 (Rust), and is what the rewrite in Blood has to live up to. What varney can do so far is in the [README](../README.md#what-is-ported).
+
 ## How it is fast
 
 - **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.

@@ -12,7 +12,7 @@ if not os.path.isdir(f"{src}/node_modules"):
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # still clean up
 runs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-bins = dict(a.split("=", 1) for a in sys.argv[3:]) or {"purgeon": f"{here}/target/release/purgeon"}
+bins = dict(a.split("=", 1) for a in sys.argv[3:]) or {"varney": f"{here}/varney"}
 base = tempfile.mkdtemp(prefix="purgeon-curve.")
 run, trash = f"{base}/run", f"{base}/cache/purgeon/.purgeon-trash"
 env = dict(os.environ, XDG_CACHE_HOME=f"{base}/cache", HOME=f"{base}/home")

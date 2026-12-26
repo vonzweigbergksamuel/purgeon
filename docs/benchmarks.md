@@ -1,5 +1,8 @@
 # Benchmarks
 
+> [!NOTE]
+> This describes purgeon 0.1.1 (Rust), and is what the rewrite in Blood has to live up to. What varney can do so far is in the [README](../README.md#what-is-ported).
+
 Each metric is reported on its own. Some are limited by the file system, and those are not 100x faster and never will be.
 
 ## Synthetic fixture, Linux (cloud VM, x86_64)

@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# Run exactly what CI runs, locally.
+# Run exactly what CI runs, locally: ci.sh [VARNEY]
+# VARNEY is an already built program to test. Without it, the code is checked and built first.
 set -euo pipefail
 cd "$(dirname "$0")"
-export RUSTFLAGS="-D warnings" PURGEON_REQUIRE_PARITY="${PURGEON_REQUIRE_PARITY:-1}"
-n=$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["packages"]))')
-[ "$n" = 1 ] || { echo "purgeon must not have dependencies"; exit 1; }
-cargo fmt --check
-cargo clippy --locked --all-targets
-cargo test --locked
-npm --prefix npm ci --ignore-scripts --no-audit --no-fund --silent
-npm --prefix npm run --silent check
+want=0.0.23
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+tmp=$(mktemp -d)
+trap '[ -f "$tmp/.purgeon-bench" ] && rm -rf "$tmp"' EXIT
+touch "$tmp/.purgeon-bench"
+varney=${1:-}
+if [ -z "$varney" ]; then
+  blood -V | grep -qF "$want" || { echo "needs Blood $want, found: $(blood -V)"; exit 1; }
+  if grep -q 'deps' package.blood; then echo "varney must not have dependencies"; exit 1; fi
+  blood check
+  blood lint
+  blood test
+  varney="$tmp/varney"
+  blood build varney.main -o "$varney"
+  npm --prefix npm ci --ignore-scripts --no-audit --no-fund --silent
+  npm --prefix npm run --silent check
+fi
+[ "$("$varney" --version)" = "varney $version" ] || { echo "VERSION in src/options.blood is not $version"; exit 1; }
+# Against npkill 1.0.0: npm install --global --ignore-scripts npkill@1.0.0
+python3 tests/parity.py "$varney"
 echo "all green"

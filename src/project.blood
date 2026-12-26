@@ -1,0 +1,31 @@
+/// How long ago somebody worked in a project.
+namespace varney
+
+priv const FILES: [str; 6] = [
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
+]
+
+/// When the project that owns the build folder `path` was last touched, in seconds since 1970:
+/// the newest of the project folder itself, its package.json and its lockfiles.
+pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    let newest = mtime(path[0..end])
+    for f in FILES {
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(path[0..end])
+        file.push_str(f)
+        let .Some(t) = mtime(file) else { continue }
+        if newest is .Some(n) && n >= t { continue }
+        newest = .Some(t)
+    }
+    newest
+}
+
+priv fn mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
+    try {
+        let st = std.os.stat_bytes(path)?
+        let t = std.sys.stat_mtime(st)
+        if t.sec < 0 { .None } else { .Some(t.sec) }
+    } catch { std.os.Errno { .. } => .None }
+}

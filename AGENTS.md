@@ -1,38 +1,33 @@
-# purgeon
+# varney
 
-A zero-dependency Rust rewrite of npkill: it finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. Usage lives in `purgeon --help` and `README.md`.
+The rewrite in Blood of purgeon, a tool that finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. What is ported is listed in `README.md`.
+
+purgeon 0.1.1 is the bar. The rewrite replaces the Rust code and nothing else: npm packages, releases, CI, benchmarks, npkill parity, the safety rules and the documentation stay, and have to work with varney. Read the Rust version with `git show v0.1.1:src/walk.rs`.
 
 ## Safety guardrail
 
-purgeon deletes data, so every test, benchmark, and manual try runs against synthetic fixture trees the run creates itself:
-
-- Tests use `Fx` in `tests/common/mod.rs`. It creates the tree under `$TMPDIR/purgeon-tests` and points `HOME` and `XDG_CACHE_HOME` inside the fixture.
-- Benchmarks live in `bench/` (`bench.sh`, `tui_deletes.py`, `space_curve.py`). Each works in a fresh `mktemp` folder; new ones also put a sentinel file in it, as `bench.sh` does.
-- Point `delete`, `delete-all` and the TUI only at those folders.
+- There is no code here that deletes yet.
+- Tests, benchmarks and manual tries that write or remove files work only in a fresh temporary folder that the run creates itself. Unit tests use `std.test.TempDir`, `tests/parity.py` makes its own folder with a marker file, and `bench/gen_fixture.py` refuses a folder without a `.purgeon-bench` file.
 - Scanning a real directory is read-only and is fine for timing.
 
-The deletion rules are the product's core promise. Keep them intact:
+These rules come from purgeon and stay when the rest is ported:
 
 - Symlinks are never followed.
-- `delete` refuses anything that is not a real target folder, and refuses risky paths unless `--force` is given.
-- The reaper only empties folders named `.purgeon-trash` that contain the marker file.
+- Only a real target folder may be deleted, and risky paths only with `--force`.
+- Only folders named `.purgeon-trash` that contain the marker file are emptied.
 
 ## Conventions
 
-- **Zero crate dependencies.** OS APIs are declared by hand with `extern "C"`: `getattrlistbulk`, `openat` and `unlinkat`, and FSEvents. `ci.sh` and CI fail on any dependency.
-- **One module per job.** `src/main.rs` only picks the mode. Each file says at its top what it is for; keep new code in the module whose job it is, and import by name (no `use super::*`).
-  - `options`, `targets`: the command line, and what counts as a build folder.
-  - `walk`, `lister`, `scan`, `index`, `cache`: search and measure; `index` holds the change journal.
-  - `delete` (`trash`, `turns`, `unlink`), `dirfd`: everything that removes files goes through these. The deletion rules above live here.
-  - `batch`, `tui`, `term`, `demo`: the command line output and the interactive mode.
-  - `worktree`, `project`, `risk`: git worktrees, project age, folders that apps need.
-  - `src/tests/` and `src/tui/tests.rs`: the unit tests.
-- **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.rs` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
-- **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Some of these are filesystem-bound; say so instead of folding them into one speedup number.
+- **Blood 0.0.23, exactly.** The version is pinned in `ci.sh` and, with its checksums, in `.github/install-blood.sh`. Change both together. `blood guide` has the language and the standard library.
+- **Zero dependencies.** `package.blood` lists none. OS APIs that `std` lacks are declared as an `extern service`, and their symbols are listed under `ffi` in `package.blood`.
+- **One module per job.** Each file says at its top what it is for: `options` and `targets` are the command line and what counts as a build folder, `lister` and `walk` search and measure, `risk` and `project` judge a folder, `report` filters and prints, `main` runs it.
+- **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
+- **purgeon parity.** The options, the JSON and the exit codes are those of purgeon 0.1.1.
+- **Honest benchmarks.** Report each metric on its own, and say when one is bound by the filesystem.
 
 ## Done means
 
-`./ci.sh` is green. It runs the dependency gate, `cargo fmt --check`, clippy with `-D warnings`, and `cargo test --locked` with parity required. A behaviour change comes with a test in `tests/cli.rs`, or in `tests/parity.rs` when npkill has the same behaviour. macOS-only code paths need tests gated with `#[cfg(target_os = "macos")]`; GitHub CI runs them on macOS and Linux.
+`./ci.sh` is green. It runs `blood check`, `blood lint` (two known advisories in `src/walk.blood`), `blood test`, the types of the npm scripts, and parity with npkill. A behaviour change comes with a test in `src/tests.blood`, or in `tests/parity.py` when npkill has the same behaviour. GitHub CI runs it on macOS and Linux.
 
 ## Agent skills
 
