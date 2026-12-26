@@ -1,6 +1,6 @@
 /// `getattrlistbulk(2)`: a whole directory per system call. macOS only.
 /// The Blood twin of `src/lister/macos.rs`, asking the kernel for the same attributes.
-namespace proto
+namespace varney
 
 @derive(Copy)
 @repr(C)

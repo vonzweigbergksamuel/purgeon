@@ -1,6 +1,6 @@
 /// The walker: searches a tree for target folders and measures them, on all threads.
 /// The same rules and the same work sharing as `src/walk.rs`, without cache and journal.
-namespace proto
+namespace varney
 
 /// Folders a search never enters. The same list as `DEFAULT_IGNORED` in `src/options.rs`.
 priv const IGNORED: [str; 29] = [

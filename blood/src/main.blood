@@ -1,6 +1,6 @@
 /// `scan [DIR] [-t NAME[,NAME]] [-j N]`: print the target folders below DIR and their sizes as
 /// JSON. A prototype: it only reads, and it has no code that deletes.
-namespace proto
+namespace varney
 
 priv struct Usage { message: str }
 
@@ -65,8 +65,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(report(root, move found, std.perf.now_ns() - from))?
             0
         } catch {
-            Usage { message } => { std.sys.Stdio.eprintln("proto: $message"); 2 },
-            std.os.Errno { code } => { std.sys.Stdio.eprintln("proto: cannot open the folder (errno $code)"); 1 },
+            Usage { message } => { std.sys.Stdio.eprintln("varney: $message"); 2 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("varney: cannot open the folder (errno $code)"); 1 },
             std.sys.IoError { .. } => 1,
         }
     }

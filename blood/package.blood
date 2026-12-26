@@ -1,7 +1,7 @@
 Package {
-    name: "proto"
+    name: "varney"
     version: "0.1.0"
     src: "src"
-    entry: "proto.main"
+    entry: "varney.main"
     ffi: Ffi { symbols: ["getattrlistbulk"] }
 }

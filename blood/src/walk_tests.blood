@@ -1,4 +1,4 @@
-namespace proto
+namespace varney
 
 /// Everything happens in a fresh temporary folder, and nothing here deletes a target folder.
 priv struct Tree { dir: str }

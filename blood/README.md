@@ -1,11 +1,11 @@
-# purgeon in Blood: a prototype
+# varney: purgeon in Blood, a prototype
 
 Can the search and measuring part of purgeon be written in [Blood](https://blood-lang.org)? This finds target folders and adds up their sizes, like `purgeon scan`. It only reads: there is no code here that deletes.
 
 ```bash
 cd blood
 blood test
-blood build proto.main -o /tmp/proto && /tmp/proto scan ~/code -t node_modules
+blood build varney.main -o /tmp/varney && /tmp/varney scan ~/code -t node_modules
 ```
 
 Needs Blood 0.0.23 and macOS 15 on Apple silicon. `ci.sh` and CI do not build it.
