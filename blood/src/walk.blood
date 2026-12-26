@@ -1,0 +1,228 @@
+/// The walker: searches a tree for target folders and measures them, on all threads.
+/// The same rules and the same work sharing as `src/walk.rs`, without cache and journal.
+namespace proto
+
+/// Folders a search never enters. The same list as `DEFAULT_IGNORED` in `src/options.rs`.
+priv const IGNORED: [str; 29] = [
+    ".git",
+    ".svn",
+    ".hg",
+    ".fossil",
+    ".Trash",
+    ".Trashes",
+    "$$RECYCLE.BIN",
+    "System Volume Information",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".nvm",
+    ".rvm",
+    ".rustup",
+    ".pyenv",
+    ".rbenv",
+    ".asdf",
+    ".deno",
+    ".volta",
+    ".bun",
+    ".vscode",
+    ".vscode-server",
+    ".idea",
+    ".vs",
+    ".settings",
+    "node_modules",
+    "__pycache__",
+    ".cache",
+    ".venv",
+    "venv",
+]
+priv const TRASH: str = ".purgeon-trash"
+/// `Job.hit` of a folder that is searched, not measured.
+priv const SEARCHING: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// One directory to list. `path` ends in a NUL, and `path[leaf..]` is its own name, so that it
+/// can be opened relative to its parent.
+priv struct Job {
+    path: std.bytes.Bytes,
+    leaf: u64,
+    /// The open parent. None: open by the whole path.
+    parent: Option<std.os.DirPin>,
+    /// The target folder it is part of, or SEARCHING.
+    hit: u64,
+}
+
+pub struct Hit { path: Vec<u8>, bytes: u64 }
+
+/// What one worker found. Sizes are added up per worker, so workers share no counter for them.
+priv struct Part {
+    found: Vec<(u64, Vec<u8>)>,
+    /// bytes per target folder, by its number
+    sums: Vec<u64>,
+    errors: u64,
+}
+
+pub struct Outcome { hits: Vec<Hit>, errors: u64 }
+
+/// Search below `root` for folders named like one of `targets`, and measure them.
+pub fn search(root: [u8], targets: Vec<str>, threads: u64) -> Outcome
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    let pending = std.sync.Atomic.new<u64>(1u64)
+    let idle = std.sync.Atomic.new<u32>(0u32)
+    let next_hit = std.sync.Atomic.new<u64>(0u64)
+    let pool = std.os.DirPinPool.new(pin_budget(threads))
+    let path = std.bytes.Bytes.with_capacity(root.len() + 1)
+    path.push_bytes(root)
+    path.push_byte(0u8)
+    let _ = queue.send(Job { path, leaf: 0, parent: .None, hit: SEARCHING })
+    let parts = std.tasks.run_workers<Part>(threads, |_i: u64| -> Part {
+        work(queue, pending, idle, next_hit, pool, targets)
+    })
+    std.sync.Channel.release(move queue)
+    std.os.DirPinPool.close(move pool)
+    merge(move parts, next_hit.load(.SeqCst))
+}
+
+/// How many parent folders may stay open; the rest are opened by their whole path.
+priv fn pin_budget(threads: u64) -> u32 needs { std.os.Libc } {
+    let spare = 16 + 2 * threads
+    let limit = std.num.min(std.os.nofile_soft_limit(), 65_536u64)
+    if limit > spare { (limit - spare).to_u32() } else { 0 }
+}
+
+priv fn merge(move parts: Vec<Part>, count: u64) -> Outcome {
+    let hits: Vec<Hit> = []
+    for _ in 0..count { hits.push(Hit { path: [], bytes: 0 }) }
+    let errors: u64 = 0
+    for part in move parts {
+        let Part { found, sums, errors: e } = move part
+        errors += e
+        for i in 0..sums.len() { hits[i].bytes += sums[i] }
+        for f in move found { let (id, path) = move f; hits[id].path = move path }
+    }
+    Outcome { hits, errors }
+}
+
+priv fn work(
+    queue: std.sync.Channel<Job>,
+    pending: std.sync.Atomic<u64>,
+    idle: std.sync.Atomic<u32>,
+    next_hit: std.sync.Atomic<u64>,
+    pool: std.os.DirPinPool,
+    targets: Vec<str>,
+) -> Part needs { std.os.Libc, BulkSys } {
+    let part = Part { found: [], sums: [], errors: 0 }
+    let list = Listing.new()
+    let local: Vec<Job> = []
+    while true {
+        let .Some(job) = next(queue, idle, mut local) else { break }
+        run(move job, pending, next_hit, pool, targets, mut list, mut local, mut part)
+        if pending.fetch_sub(1, .SeqCst) == 1 { queue.close() }
+        share(queue, idle, mut local)
+    }
+    part
+}
+
+/// The newest job of this worker, else one that another worker gave away.
+priv fn next(queue: std.sync.Channel<Job>, idle: std.sync.Atomic<u32>, mut local: Vec<Job>) -> Option<Job> {
+    if local.len() > 0 { return try { .Some(local.pop()?) } catch { NotFound { .. } => .None } }
+    let _ = idle.fetch_add(1, .SeqCst)
+    let got: Option<Job> = try { .Some(queue.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+    let _ = idle.fetch_sub(1, .SeqCst)
+    got
+}
+
+/// Give away the oldest half of the work (the biggest subtrees) when another worker has none.
+priv fn share(queue: std.sync.Channel<Job>, idle: std.sync.Atomic<u32>, mut local: Vec<Job>) {
+    if local.len() < 2 || idle.load(.Relaxed) == 0 { return }
+    let give = local.len() / 2
+    local.reverse()
+    for _ in 0..give {
+        let job = try { local.pop()? } catch { NotFound { .. } => break }
+        let _ = queue.send(move job)
+    }
+    local.reverse()
+}
+
+priv fn open(job: Job, pool: std.os.DirPinPool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let end = job.path.len() - 1
+    match job.parent {
+        .Some(pin) => {
+            defer pool.release(pin)
+            pool.open_dir_at_nofollow_in(pin, job.path, job.leaf, end - job.leaf)?
+        },
+        .None => std.os.DirFd.open_dir_nofollow_bytes(job.path.view_range(0, end))?,
+    }
+}
+
+priv fn run(
+    move job: Job,
+    pending: std.sync.Atomic<u64>,
+    next_hit: std.sync.Atomic<u64>,
+    pool: std.os.DirPinPool,
+    targets: Vec<str>,
+    mut list: Listing,
+    mut local: Vec<Job>,
+    mut part: Part,
+) needs { std.os.Libc, BulkSys } {
+    let dir = try { open(job, pool)? } catch { std.os.Errno { .. } => { part.errors += 1; return } }
+    try { list.read(dir)? } catch { std.os.Errno { .. } => part.errors += 1 }
+    let first = local.len()
+    if job.hit != SEARCHING { add(mut part.sums, job.hit, list.bytes) }
+    for name in list.dirs {
+        let leaf = list.names.view_range(name.from, name.to)
+        let path = child(job.path, leaf)
+        let hit = job.hit
+        if hit == SEARCHING {
+            if is_target(dir, leaf, targets) {
+                hit = next_hit.fetch_add(1, .SeqCst)
+                part.found.push((hit, path.view_range(0, path.len() - 1).to_vec()))
+            } else if skipped(leaf) {
+                continue
+            }
+        }
+        let at = path.len() - 1 - leaf.len()
+        local.push(Job { path: move path, leaf: at, parent: .None, hit })
+    }
+    let children = local.len() - first
+    if children > 0 { let _ = pending.fetch_add(children, .SeqCst) }
+    let pin = pool.pin_or_close(move dir, children.to_u32())
+    for i in first..local.len() { local[i].parent = pin }
+}
+
+priv fn add(mut sums: Vec<u64>, hit: u64, bytes: u64) {
+    while sums.len() <= hit { sums.push(0) }
+    sums[hit] += bytes
+}
+
+/// `parent` ends in a NUL, and so does the result.
+priv fn child(parent: std.bytes.Bytes, leaf: [u8]) -> std.bytes.Bytes {
+    let end = parent.len() - 1
+    let path = std.bytes.Bytes.with_capacity(parent.len() + leaf.len() + 1)
+    path.push_bytes(parent.view_range(0, end))
+    if end > 1 || parent.byte(0) != '/' { path.push_byte('/') }
+    path.push_bytes(leaf)
+    path.push_byte(0u8)
+    path
+}
+
+/// A folder with a target's name counts, unless it is a git checkout: that is somebody's work.
+priv fn is_target(dir: std.os.DirFd, name: [u8], targets: Vec<str>) -> bool needs { std.os.Libc } {
+    if same(name, TRASH) { return false }
+    let named = false
+    for t in targets { if same(name, t) { named = true } }
+    if !named { return false }
+    let git = std.bytes.Bytes.new()
+    git.push_bytes(name)
+    git.push_str("/.git")
+    try {
+        let _ = dir.fstatat_bytes(git, std.os.AT_SYMLINK_NOFOLLOW)?
+        false
+    } catch { std.os.Errno { .. } => true }
+}
+
+priv fn skipped(name: [u8]) -> bool {
+    if same(name, TRASH) { return true }
+    for i in IGNORED { if same(name, i) { return true } }
+    false
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
