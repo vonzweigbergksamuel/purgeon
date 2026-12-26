@@ -1,32 +1,24 @@
 # varney
 
-**Find `node_modules` and other build folders, and see how big they are.** A rewrite of [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1) in [Blood](https://blood-lang.org), with no dependencies.
+**Find `node_modules` and other build folders, and see how big they are.** The rewrite of [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1) in [Blood](https://blood-lang.org), with no dependencies. The bar is purgeon 0.1.1: the same npm packages, releases and safety rules, and parity with [npkill](https://github.com/voidcosmos/npkill).
 
 > [!WARNING]
-> This is an early rewrite. It only searches and measures: there is no code here that deletes. To clean up your disk, use purgeon: `npx purgeon`.
+> The rewrite is not finished. It searches and measures, but it cannot delete yet, and it is not on npm. To clean up your disk, use purgeon: `npx purgeon`.
 
 ## Getting started
 
-You need macOS 15 on Apple silicon and Blood 0.0.23. Blood is a young language that changes between versions, so use exactly that one.
+Build it with Blood 0.0.23, on macOS 15 (Apple silicon) or Linux. Blood is a young language that changes between versions, so use exactly that one.
 
 ```bash
 blood build varney.main -o varney
-./varney scan ~/code                        # node_modules
-./varney scan ~/code -t target,.venv -j 4   # other names, on 4 threads
+./varney scan ~/code                        # JavaScript and TypeScript build folders
+./varney scan ~/code -t node_modules        # only node_modules
+./varney scan ~/code -p python,rust         # other languages; `-p` alone lists all profiles
+./varney scan ~/code --older-than 90        # only projects untouched for 90 days or more
+./varney scan ~/code --json --min-size 100MB
 ```
 
-The answer is one JSON document, with the biggest folder first (`total_bytes` and `bytes` are the space used on disk):
-
-```json
-{
-  "root": "/Users/me/code",
-  "count": 1,
-  "total_bytes": 3002368,
-  "unreadable": 0,
-  "elapsed_us": 1840,
-  "results": [{ "path": "/Users/me/code/shop/node_modules", "bytes": 3002368 }]
-}
-```
+`varney --help` lists every option. The JSON is the same as purgeon's, and `--npkill-format` gives npkill's.
 
 | Exit code | Meaning |
 |---|---|
@@ -34,24 +26,17 @@ The answer is one JSON document, with the biggest folder first (`total_bytes` an
 | `1` | the folder could not be opened |
 | `2` | wrong usage |
 
-## What works, compared with purgeon
+## What is ported
 
-| | purgeon 0.1.1 (Rust) | varney |
-|---|---|---|
-| Parallel search and measuring | yes | yes |
-| Symlinks are never followed | yes | yes |
-| A git checkout is never taken for a build folder | yes | yes |
-| Profiles, and rules such as "`target` needs a `Cargo.toml`" | yes | no: every folder with the name counts |
-| Warnings for folders that apps need, project ages, git worktrees | yes | no |
-| Fast rescans (size cache, change journal) | yes | no |
-| Deleting, the TUI | yes | no |
-| Linux, Intel Macs, npm packages | yes | no |
+| | varney |
+|---|---|
+| Parallel search and measuring, on macOS and Linux | yes |
+| Profiles and their rules, excludes, filters, sorting | yes |
+| Folders that apps need are left out; a git checkout is never a build folder; symlinks are never followed | yes |
+| JSON of purgeon and of npkill | yes. `--ndjson` prints when the search is done, not as folders are found |
+| npm packages and releases | built and tested on every change to the code. Nothing can be released until `delete` works |
+| `delete`, `delete-all`, `--background` | not yet |
+| Size cache and change journal (fast rescans) | not yet |
+| The TUI, git worktrees, `--demo` | not yet |
 
-## The code
-
-- `src/lister.blood`: reads a whole folder per system call, with `getattrlistbulk(2)`.
-- `src/walk.blood`: the parallel search.
-- `src/main.blood`: the command line and the JSON.
-- `src/walk_tests.blood`: the tests.
-
-`./ci.sh` runs everything that CI runs.
+[How purgeon works](docs/how-it-works.md) has the rules for what is left. [Tests and CI](docs/testing.md) says how it is all checked.

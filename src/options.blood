@@ -1,0 +1,228 @@
+/// The command line: `--help`, the options and how they are parsed.
+namespace varney
+
+/// The same as in package.blood; ci.sh checks that.
+pub const VERSION: str = "0.2.0"
+
+/// Folders a search does not enter, unless `--no-ignore-default` is given. The list of npkill 1.0.
+priv const IGNORED: [str; 29] = [
+    ".git",
+    ".svn",
+    ".hg",
+    ".fossil",
+    ".Trash",
+    ".Trashes",
+    "$$RECYCLE.BIN",
+    "System Volume Information",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".nvm",
+    ".rvm",
+    ".rustup",
+    ".pyenv",
+    ".rbenv",
+    ".asdf",
+    ".deno",
+    ".volta",
+    ".bun",
+    ".vscode",
+    ".vscode-server",
+    ".idea",
+    ".vs",
+    ".settings",
+    "node_modules",
+    "__pycache__",
+    ".cache",
+    ".venv",
+    "venv",
+]
+
+priv const HELP: str = r"varney - find node_modules and other build folders, fast.
+
+USAGE
+  varney scan [DIR] [OPTIONS]   list folders and their sizes (`scan` can be left out)
+
+WHAT TO FIND
+  -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php, ...
+                            or all (default: node). `-p` alone lists them.
+  -t, --targets A,B         Exact folder names instead of profiles
+      --node-modules        Shortcut for -t node_modules
+  -f, --full                Search from your home folder
+  -E, --exclude A,B,...     Folder names not to descend into
+  -x, --exclude-hidden-directories
+                            Skip folders whose name starts with '.'
+      --no-ignore-default   Also look inside .git, .Trash, .cache etc.
+      --include-sensitive   Also show folders apps need (inside ~/Library,
+                            .app bundles, editor extensions, global npm)
+      --no-size             Don't compute sizes (fastest)
+  -s, --sort size|path|age|none
+                            Sort order (default: size)
+      --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
+      --older-than DAYS     Only folders whose project was last touched DAYS+ ago
+      --limit N             Only the first N results (after sorting)
+  -j, --threads N           Worker threads (default: min(CPUs, 6))
+
+OUTPUT
+      --json                One JSON document
+      --ndjson              One JSON event per line
+      --npkill-format       With --json/--ndjson: emit npkill 1.0's JSON schema
+      --list                Plain text (the default)
+
+Exit codes: 0 ok, 1 the folder cannot be opened, 2 bad usage.
+Nothing is deleted: `delete`, `delete-all` and the TUI are not ported from purgeon yet.
+"
+
+@derive(Copy)
+pub enum Format { Text, Json, Ndjson }
+
+@derive(Copy)
+pub enum Sort { Size, Path, Age, None }
+
+pub struct Options {
+    dir: str,
+    what: Search,
+    format: Format,
+    npkill: bool,
+    sort: Sort,
+    min_size: u64,
+    older_than_days: Option<u64>,
+    limit: Option<u64>,
+    threads: u64,
+}
+
+/// Why there are no options to go on with.
+pub struct Usage { message: str }
+/// Print this and stop: help, the version, the profiles.
+pub struct Info { text: str }
+
+pub fn parse(args: Vec<str>, cpus: u64, home: str) -> Options fails { Usage, Info } {
+    let o = Options {
+        dir: ".",
+        what: Search {
+            targets: profile_targets("node"),
+            excludes: [],
+            ignored: [i.clone() for i in IGNORED],
+            exclude_hidden: false,
+            include_sensitive: false,
+            home_library: std.path.join(home, "Library"),
+            no_size: false,
+        },
+        format: .Text,
+        npkill: false,
+        sort: .Size,
+        min_size: 0,
+        older_than_days: .None,
+        limit: .None,
+        threads: std.num.min(cpus, 6u64),
+    }
+    let dirs: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if i == 1 {
+            if a == "scan" || a == "list" || a == "ls" { continue }
+            if a == "delete" || a == "rm" || a == "delete-all" || a == "tui" {
+                fail Usage { message: "`$a` is not ported from purgeon yet" }
+            }
+        }
+        match a {
+            "-h" | "--help" => fail Info { text: HELP },
+            "-V" | "--version" => fail Info { text: "varney $VERSION\n" },
+            "-t" | "--target" | "--targets" => {
+                o.what.targets = [Target.plain(n) for n in names(value(args, mut i, a)?)]
+                if o.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
+            },
+            "--node-modules" => { o.what.targets = [Target.plain("node_modules")] },
+            "-p" | "--profile" | "--profiles" => {
+                if i == args.len() || args[i].starts_with("-") { fail Info { text: list_profiles() } }
+                o.what.targets = []
+                for p in names(value(args, mut i, a)?) {
+                    let more = profile_targets(p)
+                    if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
+                    for t in move more { add_target(mut o.what.targets, move t) }
+                }
+            },
+            "-f" | "--full" => dirs.push(home.clone()),
+            "-d" | "--directory" => dirs.push(value(args, mut i, a)?),
+            "-E" | "--exclude" => { for n in names(value(args, mut i, a)?) { o.what.excludes.push(n.clone()) } },
+            "-x" | "--exclude-hidden-directories" => { o.what.exclude_hidden = true },
+            "--no-ignore-default" => { o.what.ignored = [] },
+            "--include-sensitive" => { o.what.include_sensitive = true },
+            "--no-size" | "--no-stats" => { o.what.no_size = true },
+            "-s" | "--sort" => {
+                let by = value(args, mut i, a)?
+                o.sort = match by {
+                    "size" => Sort.Size, "path" => Sort.Path, "age" => Sort.Age, "none" => Sort.None,
+                    _ => fail Usage { message: "unknown sort '$by'" },
+                }
+            },
+            "-j" | "--threads" => {
+                o.threads = number(value(args, mut i, a)?, a)?
+                if o.threads == 0 || o.threads > 256 { fail Usage { message: "bad thread count" } }
+            },
+            "--min-size" => {
+                let .Some(bytes) = parse_size(value(args, mut i, a)?) else { fail Usage { message: "bad --min-size" } }
+                o.min_size = bytes
+            },
+            "--older-than" => { o.older_than_days = .Some(number(value(args, mut i, a)?, a)?) },
+            "--limit" => { o.limit = .Some(number(value(args, mut i, a)?, a)?) },
+            "--list" => { o.format = .Text },
+            "--json" => { o.format = .Json },
+            "--ndjson" | "--json-stream" => { o.format = .Ndjson },
+            "--npkill-format" => { o.npkill = true },
+            // There is no cache and no change journal yet, so these change nothing.
+            "--no-cache" | "--no-index" | "-e" | "--hide-errors" => (),
+            _ => {
+                if a.starts_with("-") && a.len() > 1 { fail Usage { message: "unknown option '$a'" } }
+                dirs.push(a)
+            },
+        }
+    }
+    if dirs.len() > 1 { fail Usage { message: "only one directory can be given" } }
+    if dirs.len() == 1 { o.dir = dirs[0].clone() }
+    o
+}
+
+priv fn value(args: Vec<str>, mut i: u64, option: str) -> str fails { Usage } {
+    if i == args.len() { fail Usage { message: "$option needs a value" } }
+    i += 1
+    args[i - 1].clone()
+}
+
+priv fn number(text: str, option: str) -> u64 fails { Usage } {
+    try { std.num.parse_u64(text)? } catch { _ => fail Usage { message: "bad $option" } }
+}
+
+/// The parts between the commas.
+priv fn names(list: str) -> Vec<str> {
+    [n.trim() for n in list.split(",") if !n.trim().is_empty()]
+}
+
+priv fn parse_size(text: str) -> Option<u64> {
+    let s = std.text.lower(text.trim())
+    let end: u64 = 0
+    while end < s.len() && ((s.byte(end) >= '0' && s.byte(end) <= '9') || s.byte(end) == '.') { end += 1 }
+    let number = try { std.num.parse_f64(s[0..end])? } catch { std.Malformed { .. } => return .None }
+    let unit: f64 = match s[end..].trim() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1048576.0,
+        "g" | "gb" | "gib" => 1073741824.0,
+        "t" | "tb" | "tib" => 1099511627776.0,
+        _ => return .None,
+    }
+    let bytes = number * unit
+    if bytes >= 9.0e18 { .None } else { .Some(bytes.to_u64()) }
+}
+
+priv fn list_profiles() -> str {
+    let out = "Profiles (use -p NAME[,NAME...]; default: node):\n\n"
+    for p in profiles() {
+        out.push("  ${p.name}${std.text.repeat(" ", 11 - p.name.len())}${p.about}\n")
+        for t in profile_targets(p.name) { out.push("             ${t.describe()}\n") }
+        out.push("\n")
+    }
+    out.push("  all        every profile above\n")
+    out
+}

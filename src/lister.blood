@@ -1,4 +1,5 @@
-/// `getattrlistbulk(2)`: a whole directory per system call. macOS only.
+/// Reads one folder: with `getattrlistbulk(2)` on macOS, a whole folder per system call, and
+/// with `getdents64(2)` and one `fstatat(2)` per file on Linux.
 /// The twin of `src/lister/macos.rs` in purgeon 0.1.1 (Rust), asking the kernel for the same attributes.
 namespace varney
 
@@ -27,6 +28,9 @@ priv const ATTR_CMN_ERROR: u32 = 0x2000_0000
 priv const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000
 priv const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004
 priv const VDIR: u32 = 2
+priv const DT_DIR: u8 = 4
+priv const S_IFMT: u16 = 0xF000
+priv const S_IFDIR: u16 = 0x4000
 priv const CHUNK: u64 = 262_144
 /// The record's length and its five bitmaps of returned attributes.
 priv const HEADER: u64 = 24
@@ -49,11 +53,35 @@ pub fn Listing.new() -> Listing {
     Listing { buf: std.bytes.Bytes.zeroed(CHUNK), names: std.bytes.Bytes.new(), dirs: [], bytes: 0 }
 }
 
-/// List `dir` into `l`. What was read before an error stays in it.
-pub fn Listing.read(mut l: Listing, dir: std.os.DirFd) needs { BulkSys } fails { std.os.Errno } {
+/// List `dir` into `l`. What was read before an error stays in it. `bytes` is only sure to be
+/// filled in with `sizes`.
+pub fn Listing.read(mut l: Listing, dir: std.os.DirFd, sizes: bool)
+    needs { BulkSys, std.os.Libc } fails { std.os.Errno } {
     l.names.clear()
     l.dirs.clear()
     l.bytes = 0
+    if std.os.target() is .MacOs { l.read_bulk(dir)? } else { l.read_entries(dir, sizes)? }
+}
+
+priv fn Listing.read_entries(mut l: Listing, dir: std.os.DirFd, sizes: bool)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirCursor.new()
+    while at.next(dir, mut l.buf, CHUNK)? is .Some(e) {
+        let is_dir = e.dtype == DT_DIR
+        if e.dtype == 0 || (sizes && !is_dir) {
+            let st = try { dir.fstatat_bytes(l.buf.view_range(e.name_off, e.name_off + e.name_len), std.os.AT_SYMLINK_NOFOLLOW)? }
+                catch { std.os.Errno { .. } => continue }
+            is_dir = std.sys.stat_mode(st) & S_IFMT == S_IFDIR
+            if !is_dir { l.bytes += std.sys.stat_blocks(st).to_u64() * 512 }
+        }
+        if !is_dir { continue }
+        let start = l.names.len()
+        l.names.push_bytes(l.buf.view_range(e.name_off, e.name_off + e.name_len))
+        l.dirs.push(Name { from: start, to: l.names.len() })
+    }
+}
+
+priv fn Listing.read_bulk(mut l: Listing, dir: std.os.DirFd) needs { BulkSys } fails { std.os.Errno } {
     let attrs = AttrList {
         bitmapcount: 5,
         reserved: 0,

@@ -1,0 +1,74 @@
+namespace varney
+
+/// Everything happens in a fresh temporary folder, and nothing here deletes a target folder.
+priv struct Tree { dir: str }
+
+priv fn Tree.file(t: Tree, rel: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = std.path.join(t.dir, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, Vec.filled<u8>(size, 120u8))?
+}
+
+/// The found paths below the tree with their sizes, sorted. `args` are options of the command line.
+priv fn Tree.scan(t: Tree, args: Vec<str>) -> Vec<str>
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys } fails { Usage, Info } {
+    let o = parse(args, 4, t.dir)?
+    let out: Vec<str> = []
+    for h in search(t.dir, o.what, o.threads) {
+        let rel = std.text.from_utf8_lossy(h.path.view_of()[t.dir.len() + 1..])
+        out.push("$rel ${h.bytes}")
+    }
+    out.sort()
+    out
+}
+
+test "finds outer targets with their size and skips everything else" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-blood-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.file("app/node_modules/a/index.js", 5000)?
+        t.file("app/node_modules/a/node_modules/b/index.js", 1)?
+        t.file("checkout/node_modules/.git", 1)?
+        t.file("editor/.vscode/x/node_modules/f", 1)?
+        t.file(".purgeon-trash/node_modules/f", 1)?
+        t.file("other/target/f", 1)?
+        std.sys.Fs.make_dir_all(std.path.join(t.dir, "empty/node_modules"))?
+        std.sys.Fs.symlink("../app/node_modules", std.path.join(t.dir, "other/node_modules"))?
+        for threads in 1..=8u64 {
+            assert t.scan(["-t", "node_modules", "-j", "$threads"])? == ["app/node_modules 12288", "empty/node_modules 0"]
+        }
+        assert t.scan(["-t", "target,node_modules"])?.len() == 3
+    }
+}
+
+test "the command line" {
+    let o = parse(["scan", "/x", "-t", "target, .venv", "-j", "3", "--min-size", "1.5KB"], 8, "/h")?
+    assert o.dir == "/x" && o.threads == 3 && o.min_size == 1536
+    assert o.what.targets == [Target.plain("target"), Target.plain(".venv")]
+    assert parse([], 4, "/h")?.threads == 4
+    assert parse(["-f"], 4, "/h")?.dir == "/h"
+    let bad: Vec<Vec<str>> = [
+        ["-t"], ["-t", ","], ["-j", "0"], ["-j", "x"], ["--nope"], ["a", "b"], ["-p", "cobol"],
+        ["--min-size", "big"], ["-s", "colour"], ["delete", "x"], ["delete-all", "-y"], ["tui"],
+    ]
+    for args in bad {
+        let refused = try { let _ = parse(args, 8, "/h")?; false } catch { Usage { .. } => true, Info { .. } => false }
+        assert refused
+    }
+}
+
+test "the same target in two profiles gets the rules of both" {
+    let all = profile_targets("all")
+    let targets: Vec<str> = [t.describe() for t in all if t.name == "target"]
+    assert targets == ["target (next to pom.xml | next to Cargo.toml | next to build.sbt | next to build.properties)"]
+    add_target(mut all, Target.plain("target"))
+    assert [t.describe() for t in all if t.name == "target"] == ["target"]
+    assert profile_targets("cobol").is_empty()
+}
+
+test "sizes as text" {
+    assert human(1023) == "1023 B" && human(1024) == "1.0 KB" && human(1536) == "1.5 KB"
+    assert human(1280) == "1.2 KB" && human(1408) == "1.4 KB" && human(3002368) == "2.9 MB"
+    assert human(1048575) == "1024.0 KB" && human(1099511627776) == "1.0 TB"
+}

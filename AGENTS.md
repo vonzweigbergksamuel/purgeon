@@ -1,13 +1,13 @@
 # varney
 
-A rewrite in Blood of purgeon, a tool that finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. So far varney only searches and measures. What is missing is listed in `README.md`.
+The rewrite in Blood of purgeon, a tool that finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. What is ported is listed in `README.md`.
 
-The Rust version is the reference: `git show v0.1.1:src/walk.rs`, and the same for its other files.
+purgeon 0.1.1 is the bar. The rewrite replaces the Rust code and nothing else: npm packages, releases, CI, benchmarks, npkill parity, the safety rules and the documentation stay, and have to work with varney. Read the Rust version with `git show v0.1.1:src/walk.rs`.
 
 ## Safety guardrail
 
-- There is no code here that deletes. Adding it is a decision for the user, not a step on the way: Blood's ownership checker still has known gaps.
-- Tests, benchmarks and manual tries that write or remove files work only in a fresh temporary folder that the run creates itself. Tests use `std.test.TempDir`; `bench/gen_fixture.py` refuses a folder without a `.purgeon-bench` file.
+- There is no code here that deletes yet.
+- Tests, benchmarks and manual tries that write or remove files work only in a fresh temporary folder that the run creates itself. Unit tests use `std.test.TempDir`, `tests/parity.py` makes its own folder with a marker file, and `bench/gen_fixture.py` refuses a folder without a `.purgeon-bench` file.
 - Scanning a real directory is read-only and is fine for timing.
 
 These rules come from purgeon and stay when the rest is ported:
@@ -18,15 +18,16 @@ These rules come from purgeon and stay when the rest is ported:
 
 ## Conventions
 
-- **Blood 0.0.23, exactly.** The version is pinned in `ci.sh` and, with its checksum, in `.github/workflows/ci.yml`. Change both together. `blood guide` has the language and the standard library.
+- **Blood 0.0.23, exactly.** The version is pinned in `ci.sh` and, with its checksums, in `.github/install-blood.sh`. Change both together. `blood guide` has the language and the standard library.
 - **Zero dependencies.** `package.blood` lists none. OS APIs that `std` lacks are declared as an `extern service`, and their symbols are listed under `ffi` in `package.blood`.
-- **One module per job.** Each file says at its top what it is for: `lister` reads one folder, `walk` searches and measures, `main` is the command line and the JSON.
-- **purgeon parity.** purgeon 0.1.1 is the oracle. Compare paths and sizes with `npx purgeon@0.1.1 scan DIR -t node_modules --no-cache --no-index --include-sensitive --json` on the same fixture.
+- **One module per job.** Each file says at its top what it is for: `options` and `targets` are the command line and what counts as a build folder, `lister` and `walk` search and measure, `risk` and `project` judge a folder, `report` filters and prints, `main` runs it.
+- **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
+- **purgeon parity.** The options, the JSON and the exit codes are those of purgeon 0.1.1.
 - **Honest benchmarks.** Report each metric on its own, and say when one is bound by the filesystem.
 
 ## Done means
 
-`./ci.sh` is green. It runs `blood check`, `blood lint` (two known advisories in `src/walk.blood`), `blood test`, and the built program on a fixture. A behaviour change comes with a test in `src/walk_tests.blood`.
+`./ci.sh` is green. It runs `blood check`, `blood lint` (two known advisories in `src/walk.blood`), `blood test`, the types of the npm scripts, and parity with npkill. A behaviour change comes with a test in `src/tests.blood`, or in `tests/parity.py` when npkill has the same behaviour. GitHub CI runs it on macOS and Linux.
 
 ## Agent skills
 

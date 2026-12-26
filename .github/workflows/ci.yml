@@ -1,5 +1,5 @@
 # CI for varney. Safe by design: read-only token, pinned actions, a pinned and
-# checksummed Blood compiler, no secrets, no code from forks with write access.
+# checksummed Blood compiler (.github/install-blood.sh), no secrets, no code from forks with write access.
 name: ci
 
 on:
@@ -16,25 +16,23 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  BLOOD_VERSION: "0.0.23"   # `want` in ci.sh is the same version
-  BLOOD_SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
-
 jobs:
+  # check, lint, unit tests, the types of the npm scripts, and parity with npkill
   test:
-    runs-on: macos-15       # arm64; Blood needs macOS 15, and varney only runs on macOS
-    timeout-minutes: 10
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, ubuntu-latest, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: Install Blood (pinned version and checksum)
-        run: |
-          archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
-          echo "$BLOOD_SHA256  $archive" | shasum -a 256 -c
-          mkdir blood && tar -xzf "$archive" -C blood
-          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - run: .github/install-blood.sh
+      - name: Install the parity oracle (npkill, pinned, no install scripts)
+        run: npm install --global --ignore-scripts npkill@1.0.0 && npkill --version
       - run: ./ci.sh
 
   # Single required check for branch protection / merge queue: green only if everything is.
