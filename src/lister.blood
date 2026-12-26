@@ -1,5 +1,5 @@
 /// `getattrlistbulk(2)`: a whole directory per system call. macOS only.
-/// The Blood twin of `src/lister/macos.rs`, asking the kernel for the same attributes.
+/// The twin of `src/lister/macos.rs` in purgeon 0.1.1 (Rust), asking the kernel for the same attributes.
 namespace varney
 
 @derive(Copy)

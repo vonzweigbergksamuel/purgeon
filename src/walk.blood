@@ -1,8 +1,8 @@
 /// The walker: searches a tree for target folders and measures them, on all threads.
-/// The same rules and the same work sharing as `src/walk.rs`, without cache and journal.
+/// The same rules and the same work sharing as `src/walk.rs` in purgeon 0.1.1 (Rust), without cache and journal.
 namespace varney
 
-/// Folders a search never enters. The same list as `DEFAULT_IGNORED` in `src/options.rs`.
+/// Folders a search never enters. The same list as `DEFAULT_IGNORED` in its `src/options.rs`.
 priv const IGNORED: [str; 29] = [
     ".git",
     ".svn",
