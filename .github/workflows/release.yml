@@ -39,7 +39,8 @@ jobs:
         with: { persist-credentials: false }
       - name: The tag matches the version
         if: github.ref_type == 'tag'
-        run: grep -qx "    version: \"${GITHUB_REF_NAME#v}\"" package.blood
+        run: |
+          grep -qx "    version: \"${GITHUB_REF_NAME#v}\"" package.blood
       - run: .github/install-blood.sh
       - name: Pack
         run: |
