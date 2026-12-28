@@ -13,7 +13,8 @@ pub enum Grounds {
     Worktree { agreed: Option<str> }
 }
 
-/// A folder to delete. It carries its own grounds, so no caller can forget to check it.
+/// A folder to delete, not checked yet: `cleared.check` makes a `Cleared` of it, and only that can
+/// be deleted.
 pub struct Request {
     /// what the caller calls it, in events
     id: u64,
@@ -53,7 +54,8 @@ pub fn NotDeletable.changed(n: NotDeletable) -> str {
 }
 
 /// The one check of what may be deleted: a real directory (never a symlink) whose grounds still
-/// hold. A worktree is returned, for git to be told that it is gone.
+/// hold. A worktree is returned, for git to be told that it is gone. To delete the folder, ask
+/// `cleared.check`, which asks this.
 pub fn check_deletable(targets: Vec<Target>, r: Request) -> Result<Option<Worktree>, NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let st = try { std.os.lstat_bytes(r.path)? } catch { std.os.Errno { code } => return .Err(.Missing(reason(code))) }
@@ -99,28 +101,24 @@ pub fn delete_folders(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
-    let in_place: Vec<Request> = []
-    let slow_trees: Vec<Worktree> = []
+    let in_place: Vec<varney.cleared.Cleared> = []
     let moved: Vec<Doomed> = []
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
     let batches: Vec<Batch> = []
     for r in requests {
         if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
         // The results may be from a search that ran a while ago.
-        let tree = match check_deletable(how.targets, r) {
-            .Ok(t) => t,
+        let ok = match varney.cleared.check(how.targets, r) {
+            .Ok(c) => c,
             .Err(why) => { fail_one(out, r.id, "${text(r.path)}: ${why.changed()}"); continue },
         }
-        match try move_in(how.at, r.path, r.id, mut batches) {
+        match try move_in(how.at, ok, mut batches) {
             .Ok(d) => {
                 moved.push(move d)
                 from.push(r.path.clone())
-                if tree is .Some(w) { forget_worktree(w) }
+                if ok.tree is .Some(w) { forget_worktree(w) }
             },
-            .Err(_) => {
-                in_place.push(r.clone())
-                if tree is .Some(w) { slow_trees.push(w) }
-            },
+            .Err(_) => in_place.push(move ok),
         }
     }
     let trashes = [b.trash.clone() for b in batches]
@@ -147,28 +145,28 @@ pub fn delete_folders(
         }
     }
     delete_in_place(how, in_place, turns, leave, out)
-    for w in slow_trees { forget_worktree(w) }
+    for c in in_place { if c.tree is .Some(w) { forget_worktree(w) } }
 }
 
 priv fn delete_in_place(
-    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    how: Deleting, checked: Vec<varney.cleared.Cleared>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) needs { std.sys.Threads, std.os.Libc, BulkSys } {
     let list: Vec<Doomed> = []
     let which: Vec<u64> = []
     let folders = Vec.new_linear<std.os.DirFd>()
-    for i in 0..requests.len() {
-        let r = requests[i]
-        match (leaf(r.path), parent(r.path)) {
+    for i in 0..checked.len() {
+        let c = checked[i]
+        match (leaf(c.path), parent(c.path)) {
             (.Some(name), .Some(up)) => match try std.os.DirFd.open_dir_nofollow_bytes(up) {
                 .Ok(dir) => {
-                    list.push(Doomed { id: r.id, dir: dir.raw_fd(), name: name.clone(), path: r.path.clone() })
+                    list.push(Doomed { id: c.id, dir: dir.raw_fd(), name: name.clone(), path: c.path.clone() })
                     which.push(i)
                     folders.push_linear(move dir)
                 },
-                .Err(e) => fail_one(out, r.id, "${text(r.path)}: ${reason(e.code)}"),
+                .Err(e) => fail_one(out, c.id, "${text(c.path)}: ${reason(e.code)}"),
             },
-            _ => fail_one(out, r.id, "${text(r.path)}: not deletable"),
+            _ => fail_one(out, c.id, "${text(c.path)}: not deletable"),
         }
     }
     let never = std.sync.Shared.new_atomic<bool>(false)
@@ -178,7 +176,7 @@ priv fn delete_in_place(
     std.sync.Shared.release_atomic(move never)
     folders.drain_with { move d => std.os.DirFd.close_quiet(move d) }
     for k in 0..list.len() {
-        let path = text(requests[which[k]].path)
+        let path = text(checked[which[k]].path)
         match states[k] {
             .Gone => (), // told already
             .Failed(e) => fail_one(out, list[k].id, "$path: $e"),

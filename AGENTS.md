@@ -25,11 +25,11 @@ The deletion rules are the product's core promise. Keep them intact:
 - **One module per job.** `src/main.blood` only picks the mode. Each file says at its top what it is for; keep new code in the module whose job it is.
   - `options`, `targets`: the command line, and what counts as a build folder.
   - `walk`, `lister`, `scan`, `cache`: search and measure. `fsevents`, `planner`, `index`: rescans from the change journal.
-  - `delete`, `trash`, `turns`, `remove`, `leave`: everything that removes files goes through these. The deletion rules above live here.
+  - `delete`, `cleared`, `trash`, `turns`, `remove`, `leave`: everything that removes files goes through these. The deletion rules above live here.
   - `batch`, `report`: the command line output. `tui/`, `term`, `demo`: the interactive mode.
   - `worktree`, `project`, `risk`: git worktrees, project age, folders that apps need.
   - `src/tests/`: the unit tests.
-- **Names are shared by the whole package.** Blood has one namespace here, so a type or function name can only be used once.
+- **Names are shared by the whole package.** All files are in the namespace `varney`, so a type or function name can only be used once. The exception is `varney.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
 - **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
 - **purgeon parity.** The options, the JSON and the exit codes are those of purgeon 0.1.1, and the cache and trash folders are shared with it.
 - **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Say when one is bound by the file system.

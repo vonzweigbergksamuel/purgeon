@@ -211,10 +211,10 @@ priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc
     .None
 }
 
-/// Rename `p` into a trash folder, in this delete's batch there. Returns where it is now.
-pub fn move_in(at: Place, p: [u8], id: u64, mut batches: Vec<Batch>) -> Doomed
+/// Rename the folder `c` into a trash folder, in this delete's batch there. Returns where it is now.
+pub fn move_in(at: Place, c: varney.cleared.Cleared, mut batches: Vec<Batch>) -> Doomed
     needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
-    let t = dir_for(at, p)?
+    let t = dir_for(at, c.path)?
     let known: Option<u64> = .None
     for i in 0..batches.len() { if same(batches[i].trash, t.path) { known = .Some(i) } }
     let i = match known {
@@ -236,9 +236,9 @@ pub fn move_in(at: Place, p: [u8], id: u64, mut batches: Vec<Batch>) -> Doomed
     TrashDir.close(move t)
     let name = "${batches[i].count}"
     batches[i].count += 1
-    let to = Doomed { id, dir: batches[i].dir, path: join(batches[i].path, name), name: bytes(name) }
+    let to = Doomed { id: c.id, dir: batches[i].dir, path: join(batches[i].path, name), name: bytes(name) }
     // rename(2) moves a symlink itself, never what it points to.
-    std.os.rename_bytes(p, to.path)?
+    std.os.rename_bytes(c.path, to.path)?
     to
 }
 
