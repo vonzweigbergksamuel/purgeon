@@ -237,6 +237,7 @@ priv fn changes_of(targets: Vec<Target>, root: [u8], hits: Map<Vec<u8>, Entry>, 
             if within(root, e.path) && f & GONE != 0 { return .None } // something above the root changed
             continue
         }
+        if same(e.path, root) && closed_or_opened(e) { return .None }
         if nearest(hits, root, e.path) is .Some(i) { c.need(known[i], true); continue }
         if f & MUST_SCAN_SUB_DIRS != 0 || (f & IS_DIR != 0 && f & IS_DIR_NEW != 0) { c.deep.push(e.path.clone()) }
         if f & GONE != 0 { gone.insert(e.path.clone(), true) }
@@ -269,15 +270,22 @@ priv fn topmost(move dirs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     out
 }
 
+/// Were the permissions of a folder changed? The journal leaves out what the user may not reach when
+/// it is read: not a word about a file that was edited before its folder was closed, only this.
+priv fn closed_or_opened(e: Change) -> bool { e.flags & IS_DIR != 0 && e.flags & PERMISSIONS != 0 }
+
 /// Turn what an earlier scan knew + the journal's events since into a plan. None: do a full walk.
 ///
 /// `mounts` are the mount points below the root, and the folders that could not be read. The journal
-/// of the root's disk says nothing about what is in them, so they are always walked.
+/// of the root's disk says nothing about what is in them, so they are always walked. So is a folder
+/// whose permissions were changed.
 pub fn plan_from(
     what: Search, root: [u8], move hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>,
 ) -> Option<Plan> needs { std.os.Libc, BulkSys } {
     let .Some(c) = changes_of(what.targets, root, hits, events, mounts) else { return .None }
-    for m in mounts {
+    let unheard = mounts.clone()
+    for e in events { if closed_or_opened(e) && within(e.path, root) { unheard.push(e.path.clone()) } }
+    for m in topmost(move unheard) {
         if nearest(hits, root, m) is .Some(i) { c.need(hits.keys_view()[i], true); continue }
         hits.retain({ h, _ => !within(h, m) })
         c.deep.push(m.clone())

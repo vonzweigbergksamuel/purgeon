@@ -443,6 +443,48 @@ test "an edited source file makes a project young" {
     }
 }
 
+test "nothing is known about a folder whose permissions were changed" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }.base("tree")?
+        t.project("a/src/inner", 1)?
+        t.file("b/src/x.js", 1)?
+        let what = t.what("node")?
+        what.times = true
+        let hits = t.index_of(what)
+        // Files in it were edited, but these are the only events that a user who may not reach them gets.
+        let chmod = IS_DIR | PERMISSIONS
+        let events: Vec<Change> = [t.ev("b/src", chmod), t.ev("a", chmod), t.ev("a/src", chmod), t.ev("c/inner/node_modules/pkg0", chmod)]
+        let plan = t.replayed(what, hits, events, [])?
+        assert t.names(plan.deep) == "a b/src" && t.names(plan.resize) == "c/inner/node_modules" && plan.known.len() == 2
+        let known = [Fresh { path: t.b(d), newest: 7 } for d in ["a/src", "b", "b/src", "b/src/deep"]]
+        assert t.fresh(still_known(known, plan, events)) == "b 7"
+        // a file says so itself, and for the root it is a full walk
+        assert t.replayed(what, hits, [t.ev("b/src/x.js", A_FILE | PERMISSIONS)], [])?.deep.is_empty()
+        assert plan_from(what, bytes(t.dir), hits.clone(), [Change { path: bytes(t.dir), flags: chmod }], []) is .None
+
+        must("chmod", ["000", t.p("a"), t.p("b/src")])?
+        let root = !paths_in(t.b("b/src")).is_empty() // root may read everything
+        let closed = t.closed_in(.Changes(t.replayed(what, hits, events, [])?), what)
+        must("chmod", ["755", t.p("a"), t.p("b/src")])?
+        assert root || closed == ["a", "b/src"]
+    }
+}
+
+/// The folders that a search from `start` cannot read.
+priv fn Tree.closed_in(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
+    std.sync.Sink.release(move to)
+    let out: Vec<Vec<u8>> = []
+    while events.try_recv() is .Ok(ev) { if ev is .Closed { path } { out.push(path.clone()) } }
+    std.sync.Channel.release(move events)
+    out.sort_by { a, b => order(a, b) }
+    [text(below(p, t.dir)) for p in out]
+}
+
 test "only folders that a scan gets into count" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?

@@ -308,7 +308,7 @@ class Incremental(Case):
     @unittest.skipIf(os.geteuid() == 0, "root may read everything")
     def test_a_folder_that_cannot_be_read_keeps_the_age_unknown(self):
         fx = self.fx("inc-closed")
-        for p in "a", "b", "c":
+        for p in "a", "b", "c", "d":
             fx.project(p)
             fx.file(f"{p}/src/x.js", 10)
         fx.project("a/src/inner")
@@ -323,19 +323,19 @@ class Incremental(Case):
 
         os.chmod(fx.p("a/src"), 0)
         try:
-            self.assertEqual(ages("full"), {"a": None, "b": True, "c": True})
+            self.assertEqual(ages("full"), {"a": None, "b": True, "c": True, "d": True})
             for _ in range(2):  # from the index
-                self.assertEqual(ages("incremental"), {"a": None, "b": True, "c": True})
+                self.assertEqual(ages("incremental"), {"a": None, "b": True, "c": True, "d": True})
             fx.file("b/src/x.js", 11)  # and then nobody may look
-            for p in "b/src", "c/.git":
+            for p in "b/src", "c/.git", "d":
                 os.chmod(fx.p(p), 0)
-            for _ in range(2):
+            for _ in range(2):  # `d` is not found, as in a full walk
                 self.assertEqual(ages("incremental"), {"a": None, "b": None, "c": None})
         finally:
-            for p in "a/src", "b/src", "c/.git":
+            for p in "a/src", "b/src", "c/.git", "d":
                 os.chmod(fx.p(p), 0o755)
         # what is in it is found again
-        self.assertEqual(ages("incremental"), {"a": True, "a/src/inner": True, "b": 0, "c": True})
+        self.assertEqual(ages("incremental"), {"a": True, "a/src/inner": True, "b": 0, "c": True, "d": True})
 
     def test_worktrees_are_found_and_checked_again(self):
         fx = self.fx("inc-worktrees")
