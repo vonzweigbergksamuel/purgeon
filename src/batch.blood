@@ -117,27 +117,6 @@ priv fn refuse_reason(o: Options, path: [u8]) -> Option<str>
 
 priv fn grounds(any_folder: bool) -> Grounds { if any_folder { .AnyFolder } else { .BuildFolder } }
 
-/// The sizes of `paths`, measured now.
-priv fn sizes_of(paths: Vec<Vec<u8>>, o: Options) -> Vec<u64>
-    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
-    let sizes: Vec<u64> = [0 for _ in paths]
-    if paths.is_empty() { return sizes }
-    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
-    let to = events.sink()
-    let walker = start_search(.Folders(paths.clone()), o.scan.what.clone(), Map.new<Vec<u8>, Size>(), o.scan.threads, to)
-    while true {
-        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
-            .Sized { id, bytes } => { sizes[id] = bytes },
-            .Done { .. } => break,
-            _ => (),
-        }
-    }
-    wait_for(move walker)
-    std.sync.Sink.release(move to)
-    std.sync.Channel.release(move events)
-    sizes
-}
-
 /// What came of a delete. `trouble` and `gone` go by the place of a folder among the candidates.
 struct Outcome {
     gone: Vec<bool>,
@@ -327,8 +306,7 @@ pub fn run_delete(
             _ => todo.push(i),
         }
     }
-    let measured = sizes_of([ok[i].clone() for i in todo], o)
-    for k in 0..todo.len() { sizes[todo[k]] = measured[k] }
+    measure_each([ok[i].clone() for i in todo], o.scan) { k, bytes => sizes[todo[k]] = bytes }
     let hits: Vec<Hit> = []
     for i in 0..ok.len() {
         hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: project_mtime(ok[i]), risk: risk_reason(text(ok[i]), o.home) })

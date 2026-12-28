@@ -94,6 +94,33 @@ test "finds outer targets with their size and skips everything else" {
     }
 }
 
+test "each size is told before the last folder is measured" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.file("first/f", 1)?
+        t.file("last/f", 1)?
+        let s = t.options(["-j", "1"])?.scan
+        // One worker takes them in this order. The last folder goes away when the first size comes,
+        // so it has no size, unless all were measured by then. A busy machine gets more tries.
+        let paths = [t.b("first") for _ in 0..20_000u64]
+        paths.push(t.b("last"))
+        let early = false
+        for _ in 0..10u64 {
+            let sizes: Vec<u64> = [1 for _ in paths]
+            measure_each(paths, s) { id, bytes =>
+                if id == 0 { let _ = try { t.rename("last", "gone")?; true } catch { std.sys.IoError { .. } => false } }
+                sizes[id] = bytes
+            }
+            t.rename("gone", "last")?
+            assert sizes[0] > 1
+            if sizes[20_000] == 0 { early = true; break }
+        }
+        assert early
+    }
+}
+
 test "the command line" {
     let t = Tree { dir: "/h" }
     let o = t.options(["scan", "/x", "-t", "target, .venv", "-j", "3", "--min-size", "1.5KB"])?

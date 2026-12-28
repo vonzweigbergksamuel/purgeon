@@ -297,6 +297,10 @@ priv fn CheckThread.run(move t: CheckThread)
     std.sync.Sink.release(move out)
 }
 
+priv fn Worktree.tell_size(w: Worktree, id: u64, bytes: u64, out: std.sync.Sink<Event>) {
+    tell(out, .Known { id, path: w.path.clone(), sig: 0, bytes, mtime: w.mtime })
+}
+
 /// Find, measure and check worktrees, with ids from `first_id`. Sends `Worktree`, then `Known` and
 /// `Checked` for each, and returns when all are done.
 pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: u64, out: std.sync.Sink<Event>)
@@ -316,27 +320,11 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
             .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run() },
         }
     }
-    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
-    let to = events.sink()
     if s.what.no_size {
-        for i in 0..found.len() { tell(to, .Sized { id: i, bytes: 0 }) }
-        tell(to, .Done { ms: 0 })
+        for i in 0..found.len() { found[i].tell_size(first_id + i, 0, out) }
     } else {
-        let paths = [w.path.clone() for w in found]
-        wait_for(start_search(.Folders(paths), s.what.clone(), Map.new<Vec<u8>, Size>(), s.threads, to))
+        measure_each([w.path.clone() for w in found], s) { i, bytes => found[i].tell_size(first_id + i, bytes, out) }
     }
-    while true {
-        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
-            .Sized { id, bytes } => {
-                let w = found[id]
-                tell(out, .Known { id: first_id + id, path: w.path.clone(), sig: 0, bytes, mtime: w.mtime })
-            },
-            .Done { .. } => break,
-            _ => (),
-        }
-    }
-    std.sync.Sink.release(move to)
-    std.sync.Channel.release(move events)
     threads.drain_with { move t => wait_for(move t) }
     std.sync.Shared.release_atomic(move next)
 }

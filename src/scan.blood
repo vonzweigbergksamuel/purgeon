@@ -137,3 +137,22 @@ priv fn ScanThread.run(move t: ScanThread)
     tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
     std.sync.Sink.release(move out)
 }
+
+/// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are done.
+pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size })
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+    if paths.is_empty() { return }
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let walker = start_search(.Folders(paths.clone()), s.what.clone(), Map.new<Vec<u8>, Size>(), s.threads, to)
+    while true {
+        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+            .Sized { id, bytes } => on_size(id, bytes),
+            .Done { .. } => break,
+            _ => (),
+        }
+    }
+    wait_for(move walker)
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+}
