@@ -380,7 +380,8 @@ priv fn lacks(dir: std.os.DirFd, name: str, names: Vec<str>) -> bool needs { std
     false
 }
 
-priv const SMALL_LIST: u64 = 32_768
+/// Enough to list most folders in one go, when only names are needed.
+pub const SMALL_LIST: u64 = 32_768
 
 pub fn one_of(name: [u8], names: Vec<str>) -> bool {
     for n in names { if same(name, n) { return true } }

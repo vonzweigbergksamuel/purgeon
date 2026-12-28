@@ -1,10 +1,13 @@
 /// Sizes of unchanged node_modules folders are remembered between runs, in the file that purgeon
 /// uses: `~/.cache/purgeon/sizes.tsv`.
 ///
-/// The signature is the mtime of the folder plus the mtime of the lockfile the package manager
-/// writes *inside* node_modules on every install (npm, pnpm, yarn). Folders without such a
-/// lockfile are never cached, and neither is anything but node_modules: a build changes `.next` or
-/// `target` without touching any lockfile.
+/// The signature is the mtime of the folder and of the scopes in it (`@types`), plus the mtime of the
+/// lockfile the package manager writes *inside* node_modules on every install (npm, pnpm, yarn).
+/// It is never one of purgeon: a size in this file also says that no git worktree was seen in the
+/// folder, which purgeon does not look for. So each measures again what the other has measured.
+///
+/// Folders without such a lockfile are never cached, and neither is anything but node_modules: a
+/// build changes `.next` or `target` without touching any lockfile.
 namespace varney
 
 priv const LOCKS: [str; 4] = [".package-lock.json", ".modules.yaml", ".yarn-state.yml", ".yarn-integrity"]
@@ -65,12 +68,34 @@ priv fn tools_in(dir: [u8]) -> Option<u64> needs { std.os.Libc, BulkSys } {
     .Some(std.num.max(sum, 1u64))
 }
 
-/// 0 = "don't cache". Only node_modules with a lockfile somewhere get a signature. Without tool
-/// folders it is that of purgeon 0.1.1, which reads the same file; with them it never is.
+/// The scopes in `dir`, such as `@types`: what is put in one changes no time of `dir` itself. None:
+/// it cannot be read.
+@overflow(wrap)
+priv fn scopes_in(dir: [u8]) -> Option<u64> needs { std.os.Libc } {
+    let fd = try { std.os.DirFd.open_dir_nofollow_bytes(dir)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.zeroed(SMALL_LIST)
+    let at = std.os.DirCursor.new()
+    let sum: u64 = 0
+    while true {
+        let next = try { at.next(fd, mut buf, SMALL_LIST)? } catch { std.os.Errno { .. } => return .None }
+        let .Some(e) = next else { break }
+        if e.name_len == 0 || buf.byte(e.name_off) != '@' { continue }
+        let st = try { fd.fstatat_bytes(buf.view_range(e.name_off, e.name_off + e.name_len), std.os.AT_SYMLINK_NOFOLLOW)? }
+            catch { std.os.Errno { .. } => return .None }
+        sum += stamp(mix(0xcbf2_9ce4_8422_2325, std.sys.stat_ino(st)), st)
+    }
+    .Some(sum)
+}
+
+/// What a signature stands for. Another number when that changes; purgeon has none.
+priv const SIGNATURE: u64 = 2
+
+/// 0 = "don't cache". Only node_modules with a lockfile somewhere get a signature.
 pub fn signature(dir: [u8]) -> u64 needs { std.os.Libc, BulkSys } {
     if !(leaf(dir) is .Some(name) && same(name, "node_modules")) { return 0 }
     let .Some(st) = lstat(dir) else { return 0 }
-    let h = stamp(0xcbf2_9ce4_8422_2325, st)
+    let h = stamp(mix(0xcbf2_9ce4_8422_2325, SIGNATURE), st)
     let any_lock = false
     for i in 0..LOCKS.len() + 1 {
         let name = if i < LOCKS.len() { LOCKS[i] } else { ".bin" }
@@ -78,8 +103,8 @@ pub fn signature(dir: [u8]) -> u64 needs { std.os.Libc, BulkSys } {
         if i < LOCKS.len() { any_lock = true }
         h = stamp(mix(h, i + 1), st)
     }
-    let .Some(tools) = tools_in(dir) else { return 0 }
-    if tools != 0 { h = mix(mix(h, 50), tools) }
+    let (tools, scopes) = match (tools_in(dir), scopes_in(dir)) { (.Some(t), .Some(s)) => (t, s), _ => return 0 }
+    h = mix(mix(h, tools), scopes)
     // Workspace packages / bun projects: use the nearest project lockfile up the tree.
     let at = parent(dir)
     for _ in 0..6 {

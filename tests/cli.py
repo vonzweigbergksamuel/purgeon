@@ -681,6 +681,43 @@ class Cli(Case):
         j, code = fx.json(*everything, *args)
         self.assertEqual((code, paths(j["deleted"])), (0, [build]))
 
+    def other_repository(self, fx):
+        """A repository that is not around the projects, and that no scan of them finds."""
+        other = fx.dir(f"{fx.root}/other")
+        fx.git(other, "init", "-q")
+        fx.git(other, "commit", "-q", "--allow-empty", "-m", "a")
+        return other
+
+    def test_the_size_cache_hides_no_worktree_in_a_scope(self):
+        fx = self.fx("wt-scope")
+        modules = fx.project("a")
+        fx.file("a/node_modules/@me/lib/x.js")
+        for _ in range(2):
+            fx.json("scan", "--no-index")
+        inner = fx.p("a/node_modules/@me/tree")
+        fx.git(self.other_repository(fx), "worktree", "add", "-q", inner)
+        fx.file(f"{inner}/idea.txt")
+        for args in ["delete-all", "-y", "--no-index"], ["delete", modules], ["delete-all", "-y"], ["delete-all", "-y"]:
+            j, code = fx.json(*args)
+            self.assertEqual((code, paths(j["refused"])), (1, [modules]), args)
+
+    def test_a_size_from_purgeon_is_not_taken(self):
+        # It would not say whether there is a worktree in the folder.
+        fx = self.fx("cache-purgeon")
+        modules = fx.project("a")
+
+        def stamp(h, path):
+            st = os.lstat(path)
+            for v in (st.st_mtime_ns // 10**9 << 32) ^ (st.st_mtime_ns % 10**9), st.st_size:
+                h = (h ^ v) * 0x100_0000_01B3 % 2**64
+            return h
+
+        theirs = stamp((stamp(0xCBF2_9CE4_8422_2325, modules) ^ 1) * 0x100_0000_01B3 % 2**64, f"{modules}/.package-lock.json")
+        os.makedirs(f"{fx.cache}/purgeon")
+        write(f"{fx.cache}/purgeon/sizes.tsv", f"{theirs}\t1\t{modules}\n")
+        j, _ = fx.json("scan")
+        self.number(j["total_bytes"], du_files(modules))
+
     def test_the_size_cache_hides_no_worktree(self):
         fx = self.fx("wt-cached")
         modules = fx.project("a")
