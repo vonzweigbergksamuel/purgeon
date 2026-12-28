@@ -235,6 +235,24 @@ class Cli(Case):
         self.assertEqual(fx.run("--help").returncode, 0)
         self.assertEqual(fx.run("--version").returncode, 0)
 
+    def test_option_values_that_are_not_utf8_are_refused(self):
+        fx = self.fx("values")
+        a = fx.project("a")
+        for option in ("-t", "-E", "-s", "-j", "--min-size", "--older-than", "--limit"):
+            out = fx.run("delete-all", "-y", option, b"caf\xe9")
+            self.assertEqual(out.returncode, 2, option)
+            self.assertIn(f"{option}: not valid UTF-8\n".encode(), out.stderr)
+        self.assertTrue(exists(a))
+        # paths are taken as they are
+        for args in (["scan", b"caf\xe9"], ["scan", "-d", b"caf\xe9"], ["delete", b"caf\xe9"]):
+            out = fx.run(*args)
+            self.assertNotIn(b"UTF-8", out.stderr, args)
+        if LINUX:  # macOS refuses to create such a folder
+            os.rename(fx.p("a"), fx.p(os.fsdecode(b"caf\xe9")))
+            self.assertIn(b"/caf\xe9/node_modules\n", fx.run("scan", "-d", b"caf\xe9").stdout)
+            self.assertEqual(fx.run("delete", b"caf\xe9/node_modules").returncode, 0)
+            self.assertFalse(exists(fx.p(os.fsdecode(b"caf\xe9/node_modules"))))
+
     # ───────────── deleting ─────────────
 
     def test_delete_removes_exactly_the_given_folder(self):
