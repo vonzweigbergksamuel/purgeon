@@ -1,0 +1,160 @@
+/// An index of the folders one scan found, so the next scan only has to look at what the file
+/// system's change journal (macOS FSEvents) says has changed since.
+///
+/// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the volume's
+/// journal UUID, the journal event id captured *before* the walk, the time of the last full walk
+/// and the root; then one `mount \t path` line per mount point below the root and one
+/// `bytes \t mtime \t signature \t path` line per folder. Scans that look for git worktrees also
+/// remember where the repositories are, and scans for the TUI where files were changed lately.
+/// It is used only when the UUID and the mount points match, the last full walk is less than 3
+/// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
+/// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
+/// walk.
+namespace varney
+
+priv const MAX_AGE_SECS: i64 = 259_200
+priv const MAGIC: str = "purgeon-index\t3"
+
+pub struct Index {
+    stamp: Stamp,
+    /// when the whole tree was last walked; incremental scans keep it
+    walked: i64,
+    root: Vec<u8>,
+    hits: Map<Vec<u8>, Entry>,
+    repos: Vec<Vec<u8>>,
+    /// folders with a file that was changed lately
+    changed: Vec<Vec<u8>>,
+}
+
+pub fn Scan.uses_index(s: Scan) -> bool {
+    // A root where the data volume shows up under this name cannot be matched with the
+    // journal's paths.
+    let plain_paths = !within(s.root, DATA_VOLUME) && !within(DATA_VOLUME, s.root)
+    std.os.target() is .MacOs && plain_paths && !s.no_index && s.uses_cache()
+}
+
+@overflow(wrap)
+priv fn mix_bytes(before: u64, part: [u8]) -> u64 {
+    let h = before
+    for b in part { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    (h ^ 0xff) * 0x100_0000_01b3 // separator
+}
+
+/// Everything that changes which folders a scan finds.
+priv fn Scan.fingerprint(s: Scan) -> u64 {
+    let h = mix_bytes(mix_bytes(0xcbf2_9ce4_8422_2325, "varney $MAGIC"), s.root)
+    for t in s.what.targets { h = mix_bytes(h, t.describe()) }
+    for e in s.what.excludes { h = mix_bytes(h, "-E $e") }
+    for e in s.what.ignored { h = mix_bytes(h, "-I $e") }
+    h = mix_bytes(h, "${s.what.exclude_hidden} ${s.what.include_sensitive} ${s.what.home_library}")
+    mix_bytes(h, "${s.worktrees} ${s.recent ?? 0}")
+}
+
+pub fn Scan.index_file(s: Scan) -> Option<Vec<u8>> {
+    match s.cache { .Some(c) => .Some(join(c, "index-${hex16(s.fingerprint())}.tsv")), .None => .None }
+}
+
+pub fn load_index(file: [u8]) -> Option<Index> needs { std.os.Libc } {
+    let .Some(content) = read_file(file) else { return .None }
+    let lines = lines_of(content)
+    if lines.is_empty() { return .None }
+    let head = fields(content.view_of()[lines[0].0..lines[0].1], 6)
+    if head.len() != 6 || "${text(head[0])}\t${text(head[1])}" != MAGIC { return .None }
+    let (event_id, walked) = match (decimal(head[3]), decimal(head[4])) { (.Some(e), .Some(w)) => (e, w), _ => return .None }
+    let x = Index {
+        stamp: Stamp { uuid: text(head[2]), event_id, mounts: [] }, walked: walked.to_i64(), root: head[5].clone(),
+        hits: Map.new<Vec<u8>, Entry>(), repos: [], changed: [],
+    }
+    for i in 1..lines.len() { if !x.take_line(content.view_of()[lines[i].0..lines[i].1]) { return .None } }
+    .Some(x)
+}
+
+/// False: it is no line of an index.
+priv fn Index.take_line(mut x: Index, line: [u8]) -> bool {
+    let f = fields(line, 4)
+    if f.len() >= 2 && one_of(f[0], ["mount", "repo", "changed"]) {
+        let path = line[f[0].len() + 1..].to_vec()
+        match text(f[0]) {
+            "mount" => x.stamp.mounts.push(path),
+            "repo" => x.repos.push(path),
+            _ => x.changed.push(path),
+        }
+        return true
+    }
+    if f.len() != 4 { return false }
+    let mtime: Option<i64> = .None
+    if !same(f[1], "-") {
+        let .Some(m) = decimal(f[1]) else { return false }
+        mtime = .Some(m.to_i64())
+    }
+    match (decimal(f[0]), decimal(f[2])) {
+        (.Some(bytes), .Some(sig)) => { x.hits.insert(f[3].clone(), Entry { bytes, mtime, sig }); true },
+        _ => false,
+    }
+}
+
+/// Write an index. With a path that cannot be read back the same: none, and a full walk next time.
+pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
+    if !fits_a_field(x.root) || !fits_a_field(x.stamp.uuid) { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$MAGIC\t${x.stamp.uuid}\t${x.stamp.event_id}\t${x.walked}\t")
+    out.push_bytes(x.root)
+    out.push_str("\n")
+    let fits = true
+    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone()), ("changed", x.changed.clone())] {
+        for p in list {
+            // a mount point that does not fit never matches: a full walk
+            if kind != "mount" && !fits_a_field(p) { fits = false }
+            out.push_str("$kind\t")
+            out.push_bytes(p)
+            out.push_str("\n")
+        }
+    }
+    for p in x.hits.keys_view() {
+        let .Some(e) = x.hits.lookup(p) else { continue }
+        if !fits_a_field(p) { fits = false }
+        let mtime = match e.mtime { .Some(m) if m >= 0 => "$m", _ => "-" }
+        out.push_str("${e.bytes}\t$mtime\t${e.sig}\t")
+        out.push_bytes(p)
+        out.push_str("\n")
+    }
+    if !fits { std.os.unlink_bytes_quiet(file); return }
+    let _ = try { write_whole(file, out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub struct Planned { plan: Plan, walked: i64 }
+
+/// Load the index, replay the journal since it was written, and plan the scan. None: do a full walk.
+pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
+    needs { std.os.Libc, BulkSys, JournalSys, PathSys, std.sys.Clock } {
+    let (file, cache) = match (s.index_file(), s.cache) { (.Some(f), .Some(c)) => (f, c.clone()), _ => return .None }
+    let .Some(x) = load_index(file) else { return .None }
+    let age = now_secs() - x.walked // below 0: from the future
+    if x.stamp.uuid != now.uuid || x.stamp.mounts != now.mounts || !same(x.root, s.root) { return .None }
+    if x.stamp.event_id > now.event_id || age < 0 || age > MAX_AGE_SECS { return .None }
+    // Fewer events to replay: varney's own trash, and ~/Library (never walked).
+    let real_cache = try { real(cache)? } catch { std.os.Errno { .. } => cache.clone() }
+    let exclude: Vec<Vec<u8>> = [join(real_cache, TRASH)]
+    let library = bytes(s.what.home_library)
+    // never the cache folder itself: the replay's barrier file is written there
+    if !s.what.include_sensitive && library.len() > 0 && !within(real_cache, library)
+        && within(library, s.root) && !same(library, s.root) { exclude.push(library.clone()) }
+    let .Some(events) = replay(s.root, x.stamp.event_id, exclude, cache) else { return .None }
+    let repos: Vec<Vec<u8>> = []
+    if s.worktrees {
+        let all = Map.new<Vec<u8>, bool>()
+        for r in x.repos { all.insert(r.clone(), true) }
+        for r in changed_repos(x.hits, s.root, events) { all.insert(r.clone(), true) }
+        repos = sorted_paths(all)
+    }
+    let look: Vec<Vec<u8>> = []
+    if s.recent is .Some(_) {
+        let all = touched(x.hits, s.root, events)
+        for d in x.changed { all.insert(d.clone(), true) }
+        for d in sorted_paths(all) { if searched(s.what, s.root, d) { look.push(d.clone()) } }
+    }
+    let .Some(plan) = plan_from(s.what, s.root, std.mem.take(mut x.hits), events, now.mounts) else { return .None }
+    plan.repos = move repos
+    plan.look = move look
+    .Some(Planned { plan: move plan, walked: x.walked })
+}

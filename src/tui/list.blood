@@ -1,0 +1,236 @@
+/// Step 3: the list of folders.
+namespace varney
+
+/// The columns of the list that fit; a width of 0 leaves the column out.
+@derive(Copy)
+pub struct Columns {
+    bar: u64,
+    age: bool,
+    folder: u64,
+    /// the size a full bar stands for
+    biggest: u64,
+}
+
+pub fn age_text(mtime: i64, now: i64) -> str {
+    let days = age_days(.Some(mtime), now) ?? 0
+    if days == 0 { return "today" }
+    let (n, unit) = if days < 60 { (days, "day") } else if days < 730 { (days / 30, "month") } else { (days / 365, "year") }
+    "$n $unit${if n == 1 { "" } else { "s" }}"
+}
+
+pub fn Tui.list_columns(t: Tui, cols: u64) -> Columns {
+    let name_w: u64 = 6
+    let biggest: u64 = 0
+    for i in t.order {
+        name_w = std.num.max(name_w, columns(t.types[t.items[i].of].name()))
+        biggest = std.num.max(biggest, t.items[i].bytes ?? 0)
+    }
+    Columns {
+        bar: if t.o.scan.what.no_size || cols < 72 { 0 } else if cols < 100 { 6 } else if cols < 130 { 10 } else { 16 },
+        age: cols >= 44,
+        folder: if cols < 60 { 0 } else { std.num.min(name_w, 18u64) },
+        biggest,
+    }
+}
+
+pub fn Tui.heading(t: Tui, c: Columns, cols: u64) -> str {
+    let by = t.o.sort
+    let l = t.line(cols)
+    l.put(if by is .Size { "1" } else { "2" }, "    ${pad(if by is .Size { "▼ SIZE" } else { "SIZE" }, 9)}")
+    if c.bar > 0 { l.put("", spaces(c.bar + 2)) }
+    if c.age { l.put(if by is .Age { "1" } else { "2" }, "  ${pad_end(if by is .Age { "AGE ▼" } else { "AGE" }, 9)}") }
+    if c.folder > 0 { l.put("2", "  ${pad_end("FOLDER", c.folder)}") }
+    l.put(if by is .Path { "1" } else { "2" }, if by is .Path { "  PROJECT ▲" } else { "  PROJECT" })
+    l.text
+}
+
+/// A path as seen from the root.
+priv fn Tui.short_path(t: Tui, p: [u8]) -> str {
+    if !within(p, t.o.scan.root) { return text(p) }
+    let rel = below(p, t.o.scan.root)
+    if rel.len() == 0 { "." } else { text(rel) }
+}
+
+priv fn Tui.row(t: Tui, id: u64, cursor: bool, c: Columns, cols: u64) -> str {
+    let it = t.items[id]
+    let l = t.line(cols)
+    if cursor { l.under_cursor() }
+    let gone = it.gone()
+    let (mark_sgr, mark) = match it.status {
+        .Idle => if t.prompt is .Confirm(_) { ("1;31", "●") } else if it.selected { ("1;36", "●") } else { ("2", "○") },
+        .Deleting => ("33", t.spinner()),
+        .Deleted | .Pending | .GoneAlong => ("32", "✓"),
+        .Failed(_) => ("1;31", "✗"),
+    }
+    l.put("", if cursor { "▸ " } else { "  " })
+    l.put(mark_sgr, mark)
+
+    let size = if t.o.scan.what.no_size { "-" } else { match it.bytes { .Some(b) => human(b), .None => "…" } }
+    let bytes = it.bytes ?? 0
+    let size_sgr = if gone || bytes < 10_485_760 { "2" } else if bytes >= 1_073_741_824 { "1" } else { "" }
+    l.put(size_sgr, " ${pad(size, 9)}")
+
+    if c.bar > 0 {
+        l.put("", "  ")
+        if it.status is .Deleting {
+            let b = bar(it.freed, bytes, c.bar)
+            l.put_bar(.Freed, b.full)
+            l.put("2", std.text.repeat("░", b.rest))
+        } else {
+            let b = bar(if gone { 0 } else { bytes }, c.biggest, c.bar)
+            l.put_bar(.Size, b.full)
+            l.put("", spaces(b.rest))
+        }
+    }
+    if c.age {
+        let (sgr, what) = match it.status {
+            .Idle => ("", match it.mtime { .Some(m) => age_text(m, t.now), .None => "" }),
+            .Deleting => ("33", "deleting"),
+            .Pending => ("32", "removed"),
+            .Deleted | .GoneAlong => ("32", "deleted"),
+            .Failed(_) => ("1;31", "failed"),
+        }
+        l.put(sgr, "  ${pad_end(what, 9)}")
+    }
+    let name = t.types[it.of].name()
+    if c.folder > 0 {
+        let short = cut_right(name, c.folder)
+        l.put(if gone { "2" } else { "" }, "  $short${spaces(less(c.folder, columns(short)))}")
+    }
+    l.put("", "  ")
+    if it.risk is .Some(_) || (!gone && t.unsaved(id) is .Some(_)) { l.put("1;33", "⚠ ") }
+    // The project's own name carries the row; the folders above it step back.
+    let whole = c.folder == 0 || it.tree is .Some(_)
+    let shown = if whole { t.short_path(it.path) } else { t.short_path(parent(it.path) ?? it.path) }
+    let project = cut_left(shown, l.room())
+    let own = project.len()
+    if whole && it.tree is .None {
+        if project.ends_with(name) { own -= name.len() }
+        while own > 0 && project.byte(own - 1) == '/' { own -= 1 }
+    }
+    let split = own
+    while split > 0 && project.byte(split - 1) != '/' { split -= 1 }
+    l.put("2", project[0..split])
+    l.put(if gone { "2" } else if it.selected { "1;36" } else { "1" }, project[split..])
+    l.put("", spaces(l.room()))
+    l.text
+}
+
+/// The middle of the screen: the folders, or what a prompt puts in their place.
+pub fn Tui.list_body(mut t: Tui, h: u64, cols: u64) -> Vec<str> {
+    let c = t.list_columns(cols)
+    if t.prompt is .Help { return t.help_body(cols) }
+    if t.prompt is .Confirm(batch) {
+        // Exactly what is about to go, also when it is scrolled out of the list.
+        let n = if batch.len() > h { h - 1 } else { batch.len() }
+        let out: Vec<str> = [t.row(batch[i].id, false, c, cols) for i in 0..n]
+        if n < batch.len() {
+            let more = t.sum([batch[i].id for i in n..batch.len()])
+            out.push(t.styled(cols, "2", "    … and ${more.n} more, ${human(more.bytes)}"))
+        }
+        return out
+    }
+    let n = t.order.len()
+    if n == 0 { return t.empty_body(cols) }
+    let scroll = std.num.max(std.num.min(t.scroll, t.cursor), less(t.cursor + 1, h))
+    t.scroll = std.num.min(scroll, less(n, h))
+    let out: Vec<str> = []
+    for k in 0..std.num.min(h, n) {
+        let at = t.scroll + k
+        let line = t.row(t.order[at], at == t.cursor, c, less(cols, 2))
+        if n > h && cols >= 8 {
+            // The part of the list on screen, as a scroll bar.
+            let size = std.num.max(h * h / n, 1u64)
+            let top = t.scroll * (h - size) / (n - h)
+            line = "$line${t.styled(2, "2", if k >= top && k < top + size { " █" } else { " │" })}"
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn Tui.empty_body(t: Tui, cols: u64) -> Vec<str> {
+    let names = cut_right(target_names(t.o.scan.what.targets).replace(",", ", "), less(cols, 17))
+    if t.scanning { return [t.styled(cols, "2", "   Looking for $names")] }
+    if !t.filter.is_empty() { return [t.styled(cols, "", "   No folder matches the filter. Press esc to clear it.")] }
+    [
+        t.styled(cols, "1", "   Nothing to clean up here."),
+        t.styled(cols, "2", "   Looked for $names"),
+        t.styled(cols, "2", "   Try another folder, or every profile: varney ~/code -p all"),
+    ]
+}
+
+priv fn Tui.help_body(t: Tui, cols: u64) -> Vec<str> {
+    let first: Vec<(str, str)> = if t.only is .Some(_) { [
+        ("space  t", "choose or unchoose this folder"),
+        ("enter  d  del", "delete what is chosen, after a question"),
+    ] } else { [
+        ("space  d  del", "delete this folder now, or the selected ones if there are any"),
+        ("t", "select or unselect this folder"),
+    ] }
+    let rest: Vec<(str, str)> = [
+        ("↑ ↓  k j", "move"),
+        ("PgUp PgDn", "move a page"),
+        ("g G", "first / last"),
+        ("a", "select or unselect everything in the list"),
+        ("/", "filter by path"),
+        ("s", "sort by size, path, age or in the order found"),
+        ("o", "open the project in the file manager"),
+        ("esc  ←", "clear the filter, or go back a step"),
+        ("q", "quit; space still being freed goes on in the background"),
+    ]
+    first.append_move(move rest)
+    let out: Vec<str> = []
+    for (key, what) in first {
+        let l = t.line(cols)
+        l.put("1;36", "   ${pad_end(key, 15)}")
+        l.put("", what)
+        out.push(l.text)
+    }
+    out
+}
+
+/// Two lines about the row under the cursor, or about what is being asked.
+pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
+    let a = t.line(cols)
+    let b = t.line(cols)
+    if t.prompt is .Confirm(batch) {
+        a.put("1;31", " ${t.question(batch)}")
+        let lost: Vec<str> = []
+        for r in batch {
+            // For a worktree, exactly what a yes agrees to.
+            let what: Option<str> = if r.grounds is .Worktree { agreed: .Some(agreed) } { .Some(agreed.clone()) } else { t.unsaved(r.id) }
+            if what is .Some(w) { lost.push(w) }
+        }
+        if lost.len() == 1 { b.put("1;31", " ⚠ Unsaved work: ${lost[0]}.") }
+        if lost.len() > 1 { b.put("1;31", " ⚠ ${lost.len()} folders have unsaved work.") }
+        b.put("", " There is no undo.")
+        return (a.text, b.text)
+    }
+    let .Some(id) = t.current() else { return (a.text, b.text) }
+    if t.prompt is .Help { return (a.text, b.text) }
+    let it = t.items[id]
+    a.put("", " ${cut_left(t.full_path(it.path), less(cols, 1))}")
+    match it.status {
+        .Idle => {
+            if it.mtime is .Some(m) {
+                let age = age_text(m, t.now)
+                b.put("2", " Project last changed $age${if age == "today" { "" } else { " ago" }}")
+            }
+            if it.tree is .Some(tree) {
+                b.put("2", match tree.branch { .Some(name) => ", on branch $name", .None => ", on no branch" })
+            }
+            match t.unsaved(id) {
+                .Some(what) => b.put("33", " ⚠ Unsaved work: $what"),
+                .None => if it.tree is .Some(_) { b.put("32", ", all work is saved") },
+            }
+            if it.risk is .Some(why) { b.put("33", " ⚠ Apps may need this: $why") }
+        },
+        .Deleting => b.put("33", " Freeing its space: ${human(it.freed)} of ${human(std.num.max(it.bytes ?? 0, it.freed))}"),
+        .Pending => b.put("32", " Removed. Its space is being freed in the background"),
+        .GoneAlong => b.put("32", " Gone with the folder it was in"),
+        .Deleted => b.put("32", if t.o.world is .DryRun { " Would have been deleted (dry run)" } else { " Deleted, and its space is free" }),
+        .Failed(e) => b.put("31", " Could not be deleted: $e"),
+    }
+    (a.text, b.text)
+}

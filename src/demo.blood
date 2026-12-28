@@ -1,0 +1,124 @@
+/// `--demo`: the TUI over made-up folders. It is fed the same events as by a real scan and a real
+/// delete, but nothing here opens, lists or deletes a file.
+namespace varney
+
+pub const DEMO_HOME: str = "/demo"
+pub const DEMO_ROOT: str = "/demo/code"
+
+/// Deleting this one fails, to show what that looks like.
+priv const REFUSES: str = "client/legacy-shop/node_modules"
+
+priv const MB: u64 = 1_048_576
+
+/// A made-up folder: path below the root, size in MB, days since the project was changed.
+priv struct Fake { path: str, mb: u64, days: u64 }
+
+priv const FAKES: [Fake; 28] = [
+    Fake { path: "webshop/apps/storefront/node_modules", mb: 1843, days: 2 },
+    Fake { path: "webshop/apps/storefront/.next", mb: 612, days: 2 },
+    Fake { path: "webshop/apps/admin/node_modules", mb: 934, days: 2 },
+    Fake { path: "webshop/.turbo", mb: 341, days: 2 },
+    Fake { path: "portfolio-2022/node_modules", mb: 702, days: 940 },
+    Fake { path: "portfolio-2022/.next", mb: 118, days: 940 },
+    Fake { path: "client/dashboard/packages/design-system/node_modules", mb: 488, days: 211 },
+    Fake { path: "client/dashboard/node_modules", mb: 455, days: 211 },
+    Fake { path: "client/dashboard/.turbo", mb: 96, days: 211 },
+    Fake { path: "client/dashboard/coverage", mb: 7, days: 211 },
+    Fake { path: REFUSES, mb: 267, days: 1200 },
+    Fake { path: "playground/three-js-test/node_modules", mb: 310, days: 402 },
+    Fake { path: "playground/svelte-demo/node_modules", mb: 188, days: 377 },
+    Fake { path: "playground/svelte-demo/.svelte-kit", mb: 4, days: 377 },
+    Fake { path: "playground/räksmörgås/node_modules", mb: 64, days: 30 },
+    Fake { path: "playground/日本語プロジェクト/node_modules", mb: 52, days: 12 },
+    Fake { path: "blog/node_modules", mb: 143, days: 58 },
+    Fake { path: "blog/.next", mb: 71, days: 58 },
+    Fake { path: "tools/release-bot/node_modules", mb: 22, days: 0 },
+    Fake { path: "tools/Recorder.app/Contents/node_modules", mb: 80, days: 90 },
+    Fake { path: "rust/raytracer/target", mb: 2410, days: 120 },
+    Fake { path: "rust/cli/target", mb: 780, days: 1 },
+    Fake { path: "ml/notebooks/.venv", mb: 1210, days: 300 },
+    Fake { path: "ml/notebooks/__pycache__", mb: 3, days: 300 },
+    Fake { path: "ios/Camera/.build", mb: 540, days: 64 },
+    Fake { path: "webshop/.claude/worktrees/fix-login/node_modules", mb: 1790, days: 21 },
+    Fake { path: "webshop/.claude/worktrees/new-checkout/node_modules", mb: 1801, days: 34 },
+    Fake { path: "webshop/.claude/worktrees/review-2412/node_modules", mb: 1795, days: 1 },
+]
+
+/// A made-up worktree. `branch` and what would be `lost` are "" for none.
+priv struct FakeTree { at: Fake, branch: str, lost: str }
+
+priv const FAKE_TREES: [FakeTree; 4] = [
+    FakeTree { at: Fake { path: "webshop/.claude/worktrees/fix-login", mb: 1832, days: 21 }, branch: "fix-login", lost: "" },
+    FakeTree {
+        at: Fake { path: "webshop/.claude/worktrees/new-checkout", mb: 1846, days: 34 },
+        branch: "new-checkout", lost: "3 files not committed",
+    },
+    FakeTree { at: Fake { path: "webshop/.claude/worktrees/review-2412", mb: 1838, days: 1 }, branch: "review-2412", lost: "" },
+    FakeTree { at: Fake { path: "webshop/.claude/worktrees/spike", mb: 41, days: 90 }, branch: "", lost: "2 commits on no branch" },
+]
+
+priv struct DemoScan { targets: Vec<Target>, worktrees: bool, out: std.sync.Sink<Event> }
+
+/// What `-t` or `-p` asked for, by name only: there is no disk to check rules on.
+pub fn start_demo_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
+    needs { std.sys.Threads, std.sys.Clock } {
+    let all = DemoScan { targets: s.what.targets.clone(), worktrees: s.worktrees, out: out.share() }
+    match std.sys.Thread.spawn(move all, { move d => d.run() }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run(); .None },
+    }
+}
+
+priv fn DemoScan.run(move d: DemoScan) needs { std.sys.Clock } {
+    let DemoScan { targets, worktrees, out } = move d
+    let from = std.perf.now_ns()
+    let now = now_secs()
+    let id: u64 = 0
+    // 60 more, so that there is something to scroll in
+    for i in 0..FAKES.len() + 60 {
+        let (path, mb, days) = if i < FAKES.len() { (FAKES[i].path.clone(), FAKES[i].mb, FAKES[i].days) } else {
+            let n = i - FAKES.len() + 1
+            ("experiments/exp-${n / 10}${n % 10}/node_modules", 61 - n, n * 9)
+        }
+        let name = leaf(path) ?? []
+        if !targets.any({ t => same(name, t.name) }) { continue }
+        nap(25)
+        let whole = join(DEMO_ROOT, path)
+        tell(out, .Found { id, path: whole.clone(), sig: 0 })
+        tell(out, .Known { id, path: whole, sig: 0, bytes: mb * MB, mtime: .Some(now - days.to_i64() * 86400) })
+        id += 1
+    }
+    if worktrees {
+        for t in FAKE_TREES {
+            let path = join(DEMO_ROOT, t.at.path)
+            let mtime: Option<i64> = .Some(now - t.at.days.to_i64() * 86400)
+            let branch: Option<str> = if t.branch.is_empty() { .None } else { .Some(t.branch.clone()) }
+            tell(out, .Worktree { id, tree: Worktree { path: path.clone(), repo: join(DEMO_ROOT, "webshop/.git"), branch, mtime } })
+            nap(150)
+            tell(out, .Known { id, path, sig: 0, bytes: t.at.mb * MB, mtime })
+            tell(out, .Checked { id, work: if t.lost.is_empty() { .Saved } else { .Unsaved(t.lost.clone()) } })
+            id += 1
+        }
+    }
+    tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
+    std.sync.Sink.release(move out)
+}
+
+/// Pretend to free a folder, about 2 GB a second.
+pub fn demo_delete(id: u64, path: [u8], bytes: u64, leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>)
+    needs { std.sys.Clock } {
+    if same(path, join(DEMO_ROOT, REFUSES)) {
+        tell(out, .Deleted { id, trouble: .Some("${text(path)}: Permission denied (this is the demo)") })
+        return
+    }
+    let still = bytes
+    while still > 0 && !left(leave) {
+        nap(20)
+        let now = std.num.min(still, 40 * MB)
+        still -= now
+        tell(out, .Freed { id, bytes: now })
+    }
+    tell(out, if still == 0 { .Deleted { id, trouble: .None } } else { .Pending { id } })
+}
+
+pub fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }

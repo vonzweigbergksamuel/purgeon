@@ -1,0 +1,233 @@
+/// What is deleted, by whom, and what is never touched.
+namespace varney
+
+/// Everything that a delete says, and the threads and flags it needs.
+priv fn delete_in(
+    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+) -> Vec<str> needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let leave = std.sync.Shared.new_atomic<bool>(false)
+    delete_folders(how, requests, turns, leave, to)
+    std.sync.Shared.release_atomic(move leave)
+    std.sync.Sink.release(move to)
+    let said: Vec<str> = []
+    while events.try_recv() is .Ok(ev) {
+        match ev {
+            .Deleted { id, trouble } => said.push("$id: ${trouble ?? "gone"}"),
+            .Pending { id } => said.push("$id: pending"),
+            _ => (),
+        }
+    }
+    std.sync.Channel.release(move events)
+    said
+}
+
+test "a trash folder swapped for a symlink redirects nothing" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let old = "p/$TRASH/1-old"
+        t.file("p/$TRASH/$TRASH", 5)?
+        t.file("$old/a.js", 10)?
+        t.file("$old/big.bin", 1_000_000)?
+        t.file("p/$TRASH/loose", 10)?
+        t.lock_folder(old)?
+        // the victim has the same names, even a marker
+        let names = [TRASH, "notes.txt", "loose", "1-old/a.js"]
+        for f in names { t.file("victim/$f", 10)? }
+        t.file("victim/1-old/big.bin", 1_000_000)?
+        let trash = TrashDir.open(t.b("p/$TRASH"))?
+        defer TrashDir.close(move trash)
+        std.sys.Fs.rename(t.p("p/$TRASH"), t.p("p/moved"))?
+        std.sys.Fs.symlink(t.p("victim"), t.p("p/$TRASH"))?
+        let turns = std.sync.Shared.new(Turns.new(2))
+        assert trash.empty(turns) is .None
+        std.sync.Shared.release(move turns)
+        for f in names { assert read_file(t.b("victim/$f")) == .Some(bytes("xxxxxxxxxx")) }
+        assert t.has("victim/1-old/big.bin")
+        // the real trash folder was emptied, wherever it is now
+        assert !t.has("p/moved/1-old") && !t.has("p/moved/loose")
+        // and a symlink is no trash folder
+        assert try { TrashDir.close(TrashDir.open(t.b("p/$TRASH"))?); false } catch { std.os.Errno { .. } => true }
+    }
+}
+
+fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match check_deletable(targets, Request { id: 0, path: t.b(rel), grounds: grounds.clone() }) { .Ok(_) => .None, .Err(no) => .Some(no) }
+}
+
+test "folders are checked again right before deleting" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let modules = t.project("a", 1)?
+        t.file("r/target/x", 10)?
+        t.file("w/node_modules/.git", 1)?
+        std.sys.Fs.make_dir_all(t.p("c"))?
+        std.sys.Fs.symlink(text(modules), t.p("c/node_modules"))?
+        let targets = t.options(["-p", "node,rust"])?.scan.what.targets
+        assert t.checked(targets, "a/node_modules", .BuildFolder) is .None
+        assert t.checked(targets, "c/node_modules", .BuildFolder) is .Some(.Symlink)
+        assert t.checked(targets, "gone/node_modules", .BuildFolder) is .Some(.Missing(_))
+        assert t.checked(targets, "a/package.json", .BuildFolder) is .Some(.NotFolder)
+        assert t.checked(targets, "r/target", .BuildFolder) is .Some(.RulesFail(_)) // no Cargo.toml
+        assert t.checked(targets, "r", .BuildFolder) is .Some(.NotTarget)
+        assert t.checked(targets, "w/node_modules", .BuildFolder) is .Some(.Checkout)
+        assert NotDeletable.NotTarget.changed() == "no longer looks like a build folder"
+        // `delete --force` may name any real directory, but never a symlink
+        assert t.checked(targets, "r", .AnyFolder) is .None
+        assert t.checked(targets, "c/node_modules", .AnyFolder) is .Some(.Symlink)
+    }
+}
+
+test "opening a folder never follows a symlink" {
+    // One system call decides, so there is no moment to swap in a symlink.
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.file("real/x.js", 10)?
+        std.sys.Fs.symlink(t.p("real"), t.p("link"))?
+        let dir = std.os.DirFd.open_dir_bytes(bytes(t.dir))?
+        defer std.os.DirFd.close_quiet(move dir)
+        for (name, opens) in [("real", true), ("link", false), ("real/x.js", false)] {
+            let opened = try { std.os.DirFd.close_quiet(open_in(dir.raw_fd(), bytes(name))?); true } catch { std.os.Errno { .. } => false }
+            assert opened == opens
+        }
+    }
+}
+
+test "a background process that cannot start is reported" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let modules = t.project("a", 2)?
+        let at = Place { cache: .Some(t.b("cache")), exe: .Some(t.p("no-such-program")), threads: .None }
+        let turns = std.sync.Shared.new(Turns.new(2))
+        let how = Deleting { targets: [], at, background: true, stop_in_place: true }
+        let said = delete_in(how, [Request { id: 0, path: modules.clone(), grounds: .AnyFolder }], turns)
+        std.sync.Shared.release(move turns)
+        assert said.len() == 1 && said[0].contains("could not start")
+        assert !there(modules)
+    }
+}
+
+test "a delete frees each folder and leaves the rest alone" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let requests: Vec<Request> = []
+        for i in 0..12u64 { requests.push(Request { id: i, path: t.project("p$i", 30)?, grounds: .BuildFolder }) }
+        requests.push(Request { id: 12, path: t.b("p0"), grounds: .BuildFolder })
+        for cache in [Option.Some(t.b("cache")), Option.None] { // through the trash, and in place
+            let at = Place { cache: cache.clone(), exe: .None, threads: .None }
+            let how = Deleting { targets: profile_targets("node"), at, background: false, stop_in_place: true }
+            let turns = std.sync.Shared.new(Turns.new(3))
+            let said = delete_in(how, requests, turns)
+            std.sync.Shared.release(move turns)
+            assert said.len() == 13 && said.contains("12: ${t.p("p0")}: no longer looks like a build folder")
+            for i in 0..12u64 {
+                assert said.contains("$i: gone") && !t.has("p$i/node_modules") && t.has("p$i/package.json")
+                let _ = t.project("p$i", 3)?
+            }
+        }
+        assert paths_in(t.b("cache/$TRASH")).len() == 1 // the marker
+    }
+}
+
+test "leaving hands over a folder with a read-only subfolder, instead of calling it a failure" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let requests: Vec<Request> = []
+        for i in 0..3u64 { requests.push(Request { id: i, path: t.project("p$i", 1)?, grounds: .AnyFolder }) }
+        t.lock_folder("p0/node_modules/pkg0")? // the first pass cannot empty it, a later one can
+        let at = Place { cache: .Some(t.b("cache")), exe: .Some("/usr/bin/true"), threads: .None }
+        // One thread deletes the folders in order, and it waits while two events are not read. So
+        // the user leaves after the first pass has failed on folder 0, and before it is done with 2.
+        let turns = std.sync.Shared.new(Turns.new(1))
+        defer std.sync.Shared.release(move turns)
+        let leave = std.sync.Shared.new_atomic<bool>(false)
+        let events: std.sync.Channel<Event> = std.sync.Channel.new<Event>(1)
+        let to = events.sink()
+        let deleter = start_delete(Deleting { targets: [], at, background: false, stop_in_place: true }, move requests, turns, leave, to)
+        let said: Vec<str> = []
+        while true {
+            match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+                .Deleted { id, trouble } => {
+                    said.push("$id: ${trouble ?? "gone"}")
+                    if id == 1 { leave.with { l => l.store(true, .SeqCst) } }
+                },
+                .Pending { id } => said.push("$id: pending"),
+                .Done { .. } => break,
+                _ => (),
+            }
+        }
+        wait_for(move deleter)
+        std.sync.Sink.release(move to)
+        std.sync.Channel.release(move events)
+        std.sync.Shared.release_atomic(move leave)
+        // (nothing is read-only for root)
+        assert said == ["1: gone", "0: pending", "2: pending"] || said == ["0: gone", "1: gone", "2: pending"]
+        // and whoever takes over can free it: the locks are gone too
+        let trash = TrashDir.open(t.b("cache/$TRASH"))?
+        defer TrashDir.close(move trash)
+        assert trash.empty(turns) is .None
+        assert paths_in(t.b("cache/$TRASH")).len() == 1 // the marker
+    }
+}
+
+priv struct Racer { turns: std.sync.Shared<Turns>, busy: std.sync.Shared<std.sync.Atomic<u64>>, most: std.sync.Shared<std.sync.Atomic<u64>> }
+
+priv fn race(move r: Racer) {
+    let Racer { turns, busy, most } = move r
+    for _ in 0..200 {
+        turns.with { t => t.take(0) }
+        let now = busy.with { b => b.fetch_add(1, .SeqCst) } + 1
+        most.with { m => while m.load(.SeqCst) < now { m.store(now, .SeqCst) } }
+        let _ = busy.with { b => b.fetch_sub(1, .SeqCst) }
+        turns.with { t => t.give_back(0) }
+    }
+    std.sync.Shared.release(move turns)
+    std.sync.Shared.release_atomic(move busy)
+    std.sync.Shared.release_atomic(move most)
+}
+
+test "deletes at the same time share one limit per disk" {
+    provide { std.sys.Threads.Live } {
+        let turns = std.sync.Shared.new(Turns.new(2))
+        // disks have turns of their own, and one disk always the same
+        let (a, b) = turns.with { t => (t.disk(5), t.disk(6)) }
+        assert a != b && turns.with({ t => t.disk(5) }) == a
+        let busy = std.sync.Shared.new_atomic<u64>(0u64)
+        let most = std.sync.Shared.new_atomic<u64>(0u64)
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        for _ in 0..12 {
+            let all = Racer { turns: turns.share(), busy: busy.share(), most: most.share() }
+            match std.sys.Thread.spawn(move all, { move r => race(move r) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; race(move arg) },
+            }
+        }
+        threads.drain_with { move t => std.sys.Thread.join(move t) }
+        let highest = most.with { m => m.load(.SeqCst) }
+        std.sync.Shared.release(move turns)
+        std.sync.Shared.release_atomic(move busy)
+        std.sync.Shared.release_atomic(move most)
+        assert highest >= 1 && highest <= 2
+    }
+}
+
+test "the background process gets the thread count" {
+    let at = Place { cache: .None, exe: .Some("/bin/varney"), threads: .None }
+    assert reaper(at, [bytes("/t/$TRASH")])?.args == ["__reap", "/t/$TRASH"]
+    at.threads = .Some(3)
+    assert reaper(at, [bytes("/t/$TRASH")])?.args == ["__reap", "-j", "3", "/t/$TRASH"]
+}

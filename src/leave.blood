@@ -1,0 +1,79 @@
+/// Leaving early: Ctrl-C, a closed terminal, or `q` in the TUI. The flag says to stop waiting and
+/// to hand what is in the trash over to the background process.
+namespace varney
+
+pub shareable extern service SignalSys {
+    priv fn signal(sig: i32, handler: u64) -> u64 = "signal";
+}
+
+priv const SIG_IGN: u64 = 1
+priv const SIGPIPE: i32 = 13
+
+/// A closed pipe is an error to handle, not the end of the program.
+pub fn ignore_closed_pipes() needs { SignalSys } { let _ = SignalSys.signal(SIGPIPE, SIG_IGN) }
+
+priv struct Watch {
+    signals: std.sys.SignalWatcher,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>,
+    busy: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Set `leave` on Ctrl-C, SIGTERM and SIGHUP. A second Ctrl-C ends the program right away. The
+/// others may arrive twice for one event (from the group and from a parent that passes them on),
+/// so repeats do not interrupt the handover. As long as `busy` is not set there is nothing to hand
+/// over, and the first one ends the program. Call it before other threads start.
+///
+/// The thread runs until the program ends, with `quit`. None: signals cannot be watched, and
+/// end the program as usual.
+pub fn leave_on_signals(
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<std.sys.Thread<()>>
+    needs { std.sys.Signals, std.sys.Threads, std.sys.Process, SignalSys } {
+    // One that is ignored stays ignored, e.g. when started with nohup.
+    let watched = [s for s in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] if !ignored(s.number())]
+    let signals = try { std.sys.Signals.open(watched)? } catch { std.sys.IoError { .. } => return .None }
+    let all = Watch { signals: move signals, leave: leave.share(), busy: busy.share() }
+    match std.sys.Thread.spawn(move all, { move w => watch_here(move w) }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let Watch { signals, leave: flag, busy: work } = move arg
+            std.sync.Shared.release_atomic(move flag)
+            std.sync.Shared.release_atomic(move work)
+            let _ = try { std.sys.Signals.close(move signals)?; true } catch { std.sys.IoError { .. } => false }
+            .None
+        },
+    }
+}
+
+/// End the program, also when threads are still busy.
+pub fn quit(code: u8, move signals: Option<std.sys.Thread<()>>) -> u8 needs { std.sys.Process } {
+    std.sys.Process.exit(code)
+    match move signals { .Some(t) => std.sys.Thread.join(move t), .None => () }
+    code
+}
+
+priv fn ignored(sig: i32) -> bool needs { SignalSys } {
+    let old = SignalSys.signal(sig, SIG_IGN)
+    if old == SIG_IGN { return true }
+    let _ = SignalSys.signal(sig, old)
+    false
+}
+
+priv fn watch_here(move w: Watch) needs { std.sys.Process } {
+    provide { std.sys.Signals.Live } { watch(move w) }
+}
+
+priv fn watch(move w: Watch) needs { std.sys.Signals, std.sys.Process } {
+    let Watch { signals, leave, busy } = move w
+    while true {
+        let got = try { std.sys.Signals.wait(signals, .None)? } catch { std.sys.IoError { .. } => break }
+        let .Some(sig) = got else { continue }
+        if !left(busy) { std.sys.Process.exit((128 + sig.number()).to_u8()) }
+        let again = leave.with { l => l.swap(true, .SeqCst) }
+        if again && sig is .Int { std.sys.Process.exit(130) }
+    }
+    std.sync.Shared.release_atomic(move leave)
+    std.sync.Shared.release_atomic(move busy)
+    let _ = try { std.sys.Signals.close(move signals)?; true } catch { std.sys.IoError { .. } => false }
+}

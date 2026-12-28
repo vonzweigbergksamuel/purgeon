@@ -1,0 +1,355 @@
+/// The walker: searches a tree for target folders and measures them, on all threads.
+///
+/// Each worker has its own stack of directories, so it goes depth first, and gives half of it
+/// away only when another worker has nothing to do.
+namespace varney
+
+/// One directory to list. `path` ends in a NUL, and `path[leaf..]` is its own name, so that it
+/// can be opened relative to its parent.
+priv struct Job {
+    path: std.bytes.Bytes,
+    leaf: u64,
+    /// The open parent. None: open by the whole path.
+    parent: Option<std.os.DirPin>,
+    work: Work,
+}
+
+priv enum Work {
+    /// look for target folders in it
+    Search
+    /// only see whether a file in it was changed lately
+    Look
+    /// it is part of a target folder: add up its files
+    Measure(std.sync.Shared<Found>)
+}
+
+/// A target folder that is being measured.
+priv struct Found { id: u64, bytes: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64> }
+
+/// What to look for, and where not to look.
+pub struct Search {
+    targets: Vec<Target>,
+    /// never reported, never entered (`-E`)
+    excludes: Vec<str>,
+    /// not entered, but still reported when they are a target
+    ignored: Vec<str>,
+    exclude_hidden: bool,
+    include_sensitive: bool,
+    /// `~/Library`, which is not entered without `include_sensitive`
+    home_library: str,
+    no_size: bool,
+    /// report folders with a `.git` in them, and folders that may not be opened
+    repos: bool,
+    /// report folders with a file that was changed after this time
+    changed_since: Option<i64>,
+}
+
+/// Where a search starts.
+pub enum Start {
+    /// Look for target folders below this one.
+    Tree(Vec<u8>)
+    /// Report what the change journal says is unchanged, and walk only what changed.
+    Changes(Plan)
+    /// Just measure these folders. Their numbers are their places in the list.
+    Folders(Vec<Vec<u8>>)
+}
+
+/// What the workers share.
+priv struct Crew {
+    queue: std.sync.Channel<Job>,
+    pending: std.sync.Atomic<u64>,
+    idle: std.sync.Atomic<u32>,
+    next_id: std.sync.Atomic<u64>,
+    /// folders that an incremental scan has reported already: the walk skips them
+    known: Map<Vec<u8>, bool>,
+}
+
+/// Search or measure, and return when it is done. Reports `Found` and then `Sized` (or `Known`, when
+/// nothing has changed) for each folder, and what else `what` asks for.
+pub fn search(
+    start: Start, what: Search, sizes: Map<Vec<u8>, Size>, threads: u64, out: std.sync.Sink<Event>,
+) needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let crew = Crew {
+        queue: std.sync.Channel.unbounded<Job>(),
+        pending: std.sync.Atomic.new<u64>(1u64),
+        idle: std.sync.Atomic.new<u32>(0u32),
+        next_id: std.sync.Atomic.new<u64>(0u64),
+        known: match start { .Changes(plan) => plan.reported(), _ => Map.new<Vec<u8>, bool>() },
+    }
+    match start {
+        .Tree(root) => crew.line_up(root, .Search),
+        .Changes(plan) => crew.start_from(plan, what, sizes, out),
+        .Folders(list) => {
+            for path in list { crew.line_up(path, .Measure(Found.new(crew.next_id.fetch_add(1, .SeqCst)))) }
+        },
+    }
+    crew.done_one() // the 1 that kept the queue open until here
+    let pool = std.os.DirPinPool.new(pin_budget(threads))
+    let _ = std.tasks.run_workers<()>(threads, |_i: u64| -> () { crew.walk(pool, what, sizes, out) })
+    let Crew { queue, .. } = move crew
+    std.sync.Channel.close_drain(move queue) { move j => drop_job(move j) }
+    std.os.DirPinPool.close(move pool)
+}
+
+priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, Size>, out: std.sync.Sink<Event>)
+    needs { std.os.Libc } {
+    for k in plan.known {
+        let id = c.next_id.fetch_add(1, .SeqCst)
+        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig })
+        tell(out, .Known { id, path: k.path.clone(), sig: k.entry.sig, bytes: k.entry.bytes, mtime: k.entry.mtime })
+    }
+    // Something changed inside these: measure again, never from the size cache.
+    for path in plan.resize { c.line_up_found(path, what, .None, out) }
+    for path in plan.new_hits { c.line_up_found(path, what, .Some(sizes), out) }
+    for path in plan.deep { c.line_up(path, .Search) }
+    for path in plan.look { c.line_up(path, .Look) }
+}
+
+priv fn Crew.line_up_found(
+    c: Crew, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
+) needs { std.os.Libc } {
+    let id = c.next_id.fetch_add(1, .SeqCst)
+    if report_found(id, path, what, sizes, out) { c.line_up(path, .Measure(Found.new(id))) }
+}
+
+/// How many parent folders may stay open; the rest are opened by their whole path.
+priv fn pin_budget(threads: u64) -> u32 needs { std.os.Libc } {
+    let spare = 16 + 2 * threads
+    let limit = std.num.min(std.os.nofile_soft_limit(), 65_536u64)
+    if limit > spare { (limit - spare).to_u32() } else { 0 }
+}
+
+priv fn Found.new(id: u64) -> std.sync.Shared<Found> {
+    std.sync.Shared.new(Found { id, bytes: std.sync.Atomic.new<u64>(0u64), pending: std.sync.Atomic.new<u64>(1u64) })
+}
+
+priv fn Crew.line_up(c: Crew, path: [u8], move work: Work) {
+    let _ = c.pending.fetch_add(1, .SeqCst)
+    let whole = std.bytes.Bytes.with_capacity(path.len() + 1)
+    whole.push_bytes(path)
+    whole.push_byte(0u8)
+    c.give(Job { path: move whole, leaf: 0, parent: .None, work: move work })
+}
+
+priv fn Crew.give(c: Crew, move j: Job) {
+    match c.queue.send(move j) {
+        .Ok(_) => (),
+        .Err(e) => match move e { .Full { item } => drop_job(move item), .Closed { item } => drop_job(move item) },
+    }
+}
+
+priv fn Crew.done_one(c: Crew) { if c.pending.fetch_sub(1, .SeqCst) == 1 { c.queue.close() } }
+
+priv fn drop_job(move j: Job) {
+    let Job { work, .. } = move j
+    match move work { .Measure(f) => std.sync.Shared.release(move f), .Search | .Look => () }
+}
+
+priv fn pop_job(mut v: Vec<Job>) -> Option<Job> {
+    try { .Some(v.pop_linear()?) } catch { NotFound { .. } => .None }
+}
+
+priv fn Crew.walk(
+    c: Crew, pool: std.os.DirPinPool, what: Search, sizes: Map<Vec<u8>, Size>, out: std.sync.Sink<Event>,
+) needs { std.os.Libc, BulkSys } {
+    let list = Listing.new()
+    let local = Vec.new_linear<Job>()
+    let children = Vec.new_linear<Job>() // of one directory; reused
+    while true {
+        let .Some(job) = c.next(mut local) else { break }
+        c.run(move job, pool, what, sizes, out, mut list, mut children)
+        while pop_job(mut children) is .Some(j) { local.push_linear(move j) }
+        c.done_one()
+        c.share(mut local)
+    }
+    children.drain_with { move j => drop_job(move j) }
+    local.drain_with { move j => drop_job(move j) }
+}
+
+/// The newest job of this worker, else one that another worker gave away.
+priv fn Crew.next(c: Crew, mut local: Vec<Job>) -> Option<Job> {
+    if !local.is_empty_linear() { return pop_job(mut local) }
+    let _ = c.idle.fetch_add(1, .SeqCst)
+    let got: Option<Job> = try { .Some(c.queue.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+    let _ = c.idle.fetch_sub(1, .SeqCst)
+    got
+}
+
+/// Give away the oldest half of the work (the biggest subtrees) when another worker has none.
+priv fn Crew.share(c: Crew, mut local: Vec<Job>) {
+    let n = local.len_linear()
+    if n < 2 || c.idle.load(.Relaxed) == 0 { return }
+    let mine = Vec.new_linear<Job>()
+    for _ in 0..n - n / 2 { if pop_job(mut local) is .Some(j) { mine.push_linear(move j) } }
+    while pop_job(mut local) is .Some(j) { c.give(move j) }
+    while pop_job(mut mine) is .Some(j) { local.push_linear(move j) }
+    mine.drain_with { move j => drop_job(move j) }
+}
+
+priv fn open(j: Job, pool: std.os.DirPinPool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let end = j.path.len() - 1
+    match j.parent {
+        .Some(pin) => {
+            defer pool.release(pin)
+            pool.open_dir_at_nofollow_in(pin, j.path, j.leaf, end - j.leaf)?
+        },
+        .None => std.os.DirFd.open_dir_nofollow_bytes(j.path.view_range(0, end))?,
+    }
+}
+
+priv fn Crew.run(
+    c: Crew, move job: Job, pool: std.os.DirPinPool, what: Search, sizes: Map<Vec<u8>, Size>,
+    out: std.sync.Sink<Event>, mut list: Listing, mut children: Vec<Job>,
+) needs { std.os.Libc, BulkSys } {
+    match try open(job, pool) {
+        .Ok(dir) => {
+            let want = match job.work {
+                .Measure(_) => Want.Sum,
+                .Look => Want.Times,
+                .Search => if what.changed_since is .Some(_) { Want.Times } else { Want.Folders },
+            }
+            // After an error, go on with what was read.
+            let _ = try { list.read(dir, want)?; true } catch { std.os.Errno { .. } => false }
+            let found = Vec.new_linear<Job>()
+            match job.work {
+                .Measure(f) => measure(job, f, list, mut found),
+                .Search => c.look_through(job, dir, list, what, sizes, out, mut found),
+                .Look => (),
+            }
+            if !(job.work is .Measure(_)) && what.changed_since is .Some(since) && list.newest >= since {
+                tell(out, .Changed { path: job.path.view_range(0, job.path.len() - 1).to_vec(), newest: list.newest })
+            }
+            let n = found.len_linear()
+            if n > 0 { let _ = c.pending.fetch_add(n, .SeqCst) }
+            let pin = pool.pin_or_close(move dir, n.to_u32())
+            while pop_job(mut found) is .Some(j) {
+                let Job { path, leaf, work, .. } = move j
+                children.push_linear(Job { path: move path, leaf, parent: pin, work: move work })
+            }
+            found.drain_with { move j => drop_job(move j) }
+        },
+        .Err(e) => {
+            if what.repos && job.work is .Search && e.code == std.os.EACCES { tell(out, .Closed) }
+        },
+    }
+    if job.work is .Measure(f) {
+        let done = f.with { f => if f.pending.fetch_sub(1, .SeqCst) == 1 { Option.Some((f.id, f.bytes.load(.SeqCst))) } else { Option.None } }
+        if done is .Some(d) { tell(out, .Sized { id: d.0, bytes: d.1 }) }
+    }
+    drop_job(move job)
+}
+
+priv fn measure(job: Job, shared: std.sync.Shared<Found>, list: Listing, mut local: Vec<Job>) {
+    shared.with { f =>
+        let _ = f.bytes.fetch_add(list.bytes, .Relaxed)
+        let _ = f.pending.fetch_add(list.dirs.len(), .SeqCst)
+    }
+    for d in list.dirs { local.push_linear(job.child(list.name(d), .Measure(shared.share()))) }
+}
+
+priv fn Crew.look_through(
+    c: Crew, job: Job, dir: std.os.DirFd, list: Listing, what: Search, sizes: Map<Vec<u8>, Size>,
+    out: std.sync.Sink<Event>, mut local: Vec<Job>,
+) needs { std.os.Libc } {
+    if what.repos && list.git { tell(out, .Repo { path: job.path.view_range(0, job.path.len() - 1).to_vec() }) }
+    for d in list.dirs {
+        let name = list.name(d)
+        let next = job.child(name, .Search)
+        let path = next.path.view_range(0, next.path.len() - 1)
+        match classify(what, dir, name, path) {
+            .Skip => drop_job(move next),
+            .Enter => local.push_linear(move next),
+            .Found => {
+                if !c.known.is_empty() && c.known.contains(path.to_vec()) { drop_job(move next); continue }
+                let id = c.next_id.fetch_add(1, .SeqCst)
+                if report_found(id, path, what, .Some(sizes), out) {
+                    local.push_linear(job.child(name, .Measure(Found.new(id))))
+                }
+                drop_job(move next)
+            },
+        }
+    }
+}
+
+/// Report a found folder, with its size when that is known. True: it has to be measured.
+priv fn report_found(
+    id: u64, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
+) -> bool needs { std.os.Libc } {
+    let sig: u64 = if what.no_size { 0 } else { signature(path) }
+    tell(out, .Found { id, path: path.to_vec(), sig })
+    let known: Option<u64> = .None
+    if what.no_size { known = .Some(0) }
+    if sig != 0 && sizes is .Some(all) {
+        if all.lookup(path.to_vec()) is .Some(s) && s.sig == sig { known = .Some(s.bytes) }
+    }
+    let .Some(bytes) = known else { return true }
+    tell(out, .Sized { id, bytes })
+    false
+}
+
+/// `path` ends in a NUL, and so does the child's.
+priv fn Job.child(j: Job, leaf: [u8], move work: Work) -> Job {
+    let end = j.path.len() - 1
+    let path = std.bytes.Bytes.with_capacity(j.path.len() + leaf.len() + 1)
+    path.push_bytes(j.path.view_range(0, end))
+    if end > 1 || j.path.byte(0) != '/' { path.push_byte('/') }
+    path.push_bytes(leaf)
+    path.push_byte(0u8)
+    let at = path.len() - 1 - leaf.len()
+    Job { path: move path, leaf: at, parent: .None, work: move work }
+}
+
+/// What a search does with a folder.
+@derive(Copy, Eq)
+pub enum Class {
+    /// neither reported nor entered
+    Skip
+    /// a target whose rules hold: reported, and only measured
+    Found
+    /// a normal folder: searched
+    Enter
+}
+
+/// `name` is a folder in `dir`, and `path` its whole path. The walker and the incremental planner
+/// both ask this, so they cannot disagree. Everything used here must be part of the fingerprint
+/// of an index.
+pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Class needs { std.os.Libc } {
+    if same(name, TRASH) || one_of(name, what.excludes) { return .Skip }
+    // A target whose rules fail is a normal folder. So is a git checkout with the name of a
+    // build folder: it is somebody's work.
+    for t in what.targets {
+        if same(name, t.name) && t.holds(dir) && !t.is_checkout(dir) { return .Found }
+    }
+    let hidden = what.exclude_hidden && name.len() > 0 && name[0] == '.'
+    if hidden || one_of(name, what.ignored) { return .Skip }
+    // What is in there would be left out as sensitive anyway.
+    let app = (name.len() >= 4 && same(name[name.len() - 4..], ".app")) || same(path, what.home_library)
+    if app && !what.include_sensitive { .Skip } else { .Enter }
+}
+
+/// Do the rules hold for the folder with this name in `dir`?
+pub fn Target.holds(t: Target, dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    if t.rules.is_empty() { return true }
+    for r in t.rules {
+        let ok = true
+        for n in r.next_to { if !exists(dir, n) { ok = false } }
+        for c in r.contains { if !exists(dir, "${t.name}/$c") { ok = false } }
+        if ok { return true }
+    }
+    false
+}
+
+/// A git repository, worktree or submodule: a folder with a `.git` in it.
+pub fn Target.is_checkout(t: Target, dir: std.os.DirFd) -> bool needs { std.os.Libc } { exists(dir, "${t.name}/.git") }
+
+priv fn exists(dir: std.os.DirFd, rel: str) -> bool needs { std.os.Libc } {
+    try {
+        let _ = dir.fstatat(rel, std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+pub fn one_of(name: [u8], names: Vec<str>) -> bool {
+    for n in names { if same(name, n) { return true } }
+    false
+}

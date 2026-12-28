@@ -1,0 +1,7 @@
+Package {
+    name: "varney"
+    version: "0.2.0"
+    src: "src"
+    entry: "varney.main"
+    ffi: Ffi { symbols: ["getattrlistbulk", "fchmodat", "signal", "realpath", "getrlimit", "setrlimit", "setenv", "unsetenv", "strlen", "memcpy", "write", "read", "pipe", "poll", "getfsstat", "syscall", "kCFTypeArrayCallBacks", "CF*", "FSEvent*", "dispatch_*", "varney_journal_event", "varney_nothing"], macos: Link { frameworks: ["CoreServices"] } }
+}

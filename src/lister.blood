@@ -1,0 +1,177 @@
+/// Reads one folder: with `getattrlistbulk(2)` on macOS, a whole folder per system call, and
+/// with `getdents64(2)` and one `fstatat(2)` per file on Linux.
+/// The twin of `src/lister/macos.rs` in purgeon 0.1.1 (Rust), asking the kernel for the same attributes.
+namespace varney
+
+@derive(Copy)
+@repr(C)
+priv struct AttrList {
+    priv bitmapcount: u16,
+    priv reserved: u16,
+    priv commonattr: u32,
+    priv volattr: u32,
+    priv dirattr: u32,
+    priv fileattr: u32,
+    priv forkattr: u32,
+}
+
+pub shareable extern service BulkSys {
+    @target(os: "macos")
+    priv fn getattrlistbulk(
+        dirfd: i32, mut attrs: AttrList, mut buf: [u8], options: u64,
+    ) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+priv const ATTR_CMN_NAME: u32 = 0x0000_0001
+priv const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008
+priv const ATTR_CMN_MODTIME: u32 = 0x0000_0400
+priv const ATTR_CMN_ERROR: u32 = 0x2000_0000
+priv const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000
+priv const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004
+priv const VDIR: u32 = 2
+priv const DT_DIR: u8 = 4
+priv const CHUNK: u64 = 262_144
+/// The record's length and its five bitmaps of returned attributes.
+priv const HEADER: u64 = 24
+
+/// What to read about the entries of a folder, besides which of them are folders.
+@derive(Copy, Eq)
+pub enum Want {
+    Folders
+    /// `bytes`: what everything else takes up
+    Sum
+    /// `files`: the names of everything else
+    Files
+    /// `files`, with the size of each
+    Sizes
+    /// `newest`: when a file was last changed
+    Times
+}
+
+/// Where a name is in `Listing.names`, and the size of a file.
+@derive(Copy)
+pub struct Name { from: u64, to: u64, bytes: u64 }
+
+/// One directory. Reused for every directory a worker lists.
+pub struct Listing {
+    priv buf: std.bytes.Bytes,
+    names: std.bytes.Bytes,
+    /// The folders in it. Symlinks are not folders, so they are never followed.
+    dirs: Vec<Name>,
+    files: Vec<Name>,
+    /// Allocated bytes of everything else in it.
+    bytes: u64,
+    newest: i64,
+    /// Is there something named `.git` in it?
+    git: bool,
+}
+
+pub fn Listing.new() -> Listing {
+    Listing {
+        buf: std.bytes.Bytes.zeroed(CHUNK), names: std.bytes.Bytes.new(), dirs: [], files: [],
+        bytes: 0, newest: 0, git: false,
+    }
+}
+
+/// List `dir` into `l`. What was read before an error stays in it. Only what `want` asks for is
+/// sure to be filled in.
+pub fn Listing.read(mut l: Listing, dir: std.os.DirFd, want: Want)
+    needs { BulkSys, std.os.Libc } fails { std.os.Errno } {
+    l.names.clear()
+    l.dirs.clear()
+    l.files.clear()
+    l.bytes = 0
+    l.newest = 0
+    l.git = false
+    if std.os.target() is .MacOs { l.read_bulk(dir, want)? } else { l.read_entries(dir, want)? }
+}
+
+pub fn Listing.name(l: Listing, n: Name) -> [u8] { l.names.view_range(n.from, n.to) }
+
+priv fn Listing.read_entries(mut l: Listing, dir: std.os.DirFd, want: Want)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirCursor.new()
+    while at.next(dir, mut l.buf, CHUNK)? is .Some(e) {
+        let is_dir = e.dtype == DT_DIR
+        let size: u64 = 0
+        let changed: i64 = 0
+        if e.dtype == 0 || (!is_dir && want is .Sum | .Sizes | .Times) {
+            let st = try { dir.fstatat_bytes(l.buf.view_range(e.name_off, e.name_off + e.name_len), std.os.AT_SYMLINK_NOFOLLOW)? }
+                catch { std.os.Errno { .. } => continue }
+            is_dir = kind_of(st) is .Folder
+            size = std.sys.stat_blocks(st).to_u64() * 512
+            changed = std.sys.stat_mtime(st).sec
+        }
+        l.take(want, e.name_off, e.name_off + e.name_len, is_dir, size, changed)
+    }
+}
+
+/// One entry; its name is in `buf`.
+priv fn Listing.take(mut l: Listing, want: Want, from: u64, to: u64, is_dir: bool, size: u64, changed: i64) {
+    if to - from == 4 && same(l.buf.view_range(from, to), ".git") { l.git = true }
+    if !is_dir {
+        l.bytes += size
+        if want is .Folders | .Sum { return }
+        if want is .Times {
+            // Finder writes a .DS_Store just for looking.
+            if changed > l.newest && !same(l.buf.view_range(from, to), ".DS_Store") { l.newest = changed }
+            return
+        }
+    }
+    let start = l.names.len()
+    l.names.push_bytes(l.buf.view_range(from, to))
+    let name = Name { from: start, to: l.names.len(), bytes: size }
+    if is_dir { l.dirs.push(name) } else { l.files.push(name) }
+}
+
+priv fn Listing.read_bulk(mut l: Listing, dir: std.os.DirFd, want: Want) needs { BulkSys } fails { std.os.Errno } {
+    let times = if want is .Times { ATTR_CMN_MODTIME } else { 0 }
+    let attrs = AttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE | times,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: ATTR_FILE_ALLOCSIZE,
+        forkattr: 0,
+    }
+    while true {
+        let n = BulkSys.getattrlistbulk(dir.raw_fd(), mut attrs, mut l.buf.slice_mut(0, CHUNK), 0)?
+        if n <= 0 { return }
+        l.take_records(want, n.to_u64())
+    }
+}
+
+priv fn Listing.take_records(mut l: Listing, want: Want, count: u64) {
+    let at: u64 = 0
+    for _ in 0..count {
+        let raw: [u8] = l.buf.view_of()
+        if at + HEADER > raw.len() { return }
+        let len = std.bytes.load_u32_le(raw, at).to_u64()
+        if len < HEADER || len > raw.len() - at { return }
+        let common = std.bytes.load_u32_le(raw, at + 4)
+        let file = std.bytes.load_u32_le(raw, at + 16)
+        let q = at + HEADER
+        at += len
+        if common & ATTR_CMN_ERROR != 0 {
+            if std.bytes.load_u32_le(raw, q) != 0 { continue }
+            q += 4
+        }
+        if common & ATTR_CMN_NAME == 0 { continue }
+        let from = q + std.bytes.load_u32_le(raw, q).to_u64()
+        let to = from + std.bytes.load_u32_le(raw, q + 4).to_u64() // includes the NUL
+        q += 8
+        let kind: u32 = 0
+        if common & ATTR_CMN_OBJTYPE != 0 {
+            kind = std.bytes.load_u32_le(raw, q)
+            q += 4
+        }
+        let changed: i64 = 0
+        if common & ATTR_CMN_MODTIME != 0 {
+            changed = std.bytes.load_u64_le(raw, q).to_i64() // seconds, then nanoseconds
+            q += 16
+        }
+        let size = if file & ATTR_FILE_ALLOCSIZE != 0 { std.bytes.load_u64_le(raw, q) } else { 0 }
+        l.take(want, from, to - 1, kind == VDIR, size, changed)
+    }
+}

@@ -1,0 +1,396 @@
+/// The interactive mode. `Tui` decides what is offered, chosen and asked about, and draws it. It
+/// never deletes anything itself: folders come in as events (`Tui.apply`), and what has to go is
+/// left in `orders`, for `run_tui`.
+namespace varney
+
+@derive(Eq)
+pub enum Status {
+    Idle
+    Deleting
+    Deleted
+    /// gone, its space is being freed in the background
+    Pending
+    /// gone with the folder it was in
+    GoneAlong
+    Failed(str)
+}
+
+/// What step 1 chooses from.
+@derive(Eq)
+pub enum FolderType {
+    /// folders of this name
+    Named(str)
+    /// whole git worktrees
+    Worktrees
+}
+
+pub fn FolderType.name(t: FolderType) -> str { match t { .Named(name) => name.clone(), .Worktrees => "worktree" } }
+
+pub struct Item {
+    /// empty: not found yet
+    path: Vec<u8>,
+    /// place in `Tui.types`
+    of: u64,
+    bytes: Option<u64>,
+    mtime: Option<i64>,
+    status: Status,
+    /// why apps may need it
+    risk: Option<str>,
+    selected: bool,
+    sig: u64,
+    /// how much of it is deleted so far
+    freed: u64,
+    /// it is a git worktree
+    tree: Option<ItemTree>,
+}
+
+pub struct ItemTree { branch: Option<str>, work: Checked }
+
+pub fn Item.gone(it: Item) -> bool { it.status is .Deleted | .Pending | .GoneAlong }
+
+/// What deleting it would lose.
+pub fn Item.unsaved(it: Item) -> Option<str> {
+    let .Some(t) = it.tree else { return .None }
+    match t.work {
+        .Unsaved(what) => .Some(what.clone()),
+        .Checking => .Some("not checked yet, kept if there is any"),
+        .Saved => .None,
+    }
+}
+
+/// On what grounds it may be deleted, and what the user agrees to by saying yes now.
+pub fn Item.request(it: Item, id: u64) -> Request {
+    let grounds: Grounds = match it.tree {
+        .None => .BuildFolder,
+        // Nobody can agree to what is not known yet: the last check decides.
+        .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { .Some(what.clone()) } else { .None } },
+    }
+    Request { id, path: it.path.clone(), grounds }
+}
+
+/// Folders to delete, as they were when the user was asked, and how big they are.
+pub struct Order { requests: Vec<Request>, sizes: Vec<u64> }
+
+/// What an event means for the screen.
+@derive(Copy)
+pub struct Redraw { now: bool, sort: bool }
+
+pub enum Prompt { None, Filter(str), Confirm(Vec<Request>), Help }
+
+@derive(Copy, Eq)
+pub enum Step {
+    /// 1: which types of folders
+    Types
+    /// 2: safe, unsafe or manual
+    Amount
+    /// 3: the folders themselves
+    List
+}
+
+pub struct Tui {
+    o: Options,
+    items: Vec<Item>,
+    /// the items that are worktrees
+    trees: Vec<u64>,
+    /// visible items, sorted
+    order: Vec<u64>,
+    /// place in `order`
+    cursor: u64,
+    scroll: u64,
+    filter: str,
+    prompt: Prompt,
+    scanning: bool,
+    took_ms: u64,
+    /// as in `now_ns`
+    started: u64,
+    quitting: bool,
+    /// results came from the change journal
+    journal: bool,
+    /// rows in the list when it was last drawn
+    list_h: u64,
+    step: Step,
+    types: Vec<FolderType>,
+    /// per type: chosen in step 1?
+    chosen: Vec<bool>,
+    groups: Vec<TypeGroup>,
+    at_type: TypeRow,
+    amount: Amount,
+    /// what Safe or Unsafe picked: step 3 shows nothing else
+    only: Option<Map<u64, bool>>,
+    home: Vec<u8>,
+    color: bool,
+    /// seconds since 1970
+    now: i64,
+    /// for the main loop to delete
+    orders: Vec<Order>,
+    /// for the main loop to show in the file manager
+    reveal: Option<Vec<u8>>,
+}
+
+pub fn Tui.new(o: Options, home: [u8], color: bool, now: i64) -> Tui {
+    let t = Tui {
+        o: o.clone(), items: [], trees: [], order: [], cursor: 0, scroll: 0, filter: "", prompt: .None,
+        scanning: true, took_ms: 0, started: std.perf.now_ns(), quitting: false, journal: false, list_h: 1,
+        step: if o.targets_from is .Names { .Amount } else { .Types }, // `-t` has answered step 1
+        types: [], chosen: [], groups: [], at_type: .Group(0), amount: .Safe, only: .None,
+        home: home.to_vec(), color, now, orders: [], reveal: .None,
+    }
+    t.make_groups()
+    for g in 0..if o.select_all { t.groups.len() } else { 1 } {
+        for k in t.groups[g].types.clone() { t.chosen[k] = true }
+    }
+    t
+}
+
+/// The number of a type.
+pub fn Tui.type_number(mut t: Tui, of: FolderType) -> u64 {
+    for i in 0..t.types.len() { if t.types[i] == of { return i } }
+    t.types.push(of.clone())
+    t.chosen.push(false)
+    t.types.len() - 1
+}
+
+/// Take in what the scan, a delete or the keyboard has to say.
+pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
+    match ev {
+        .Found { id, path, sig } => {
+            let of = t.type_number(.Named(text(leaf(path) ?? [])))
+            t.add(id, of, path, risk_reason(text(path), t.o.home))
+            t.items[id].sig = sig
+            Redraw { now: false, sort: true }
+        },
+        .Worktree { id, tree } => {
+            let of = t.type_number(.Worktrees)
+            t.add(id, of, tree.path, worktree_risk(text(tree.path), t.o.home))
+            t.items[id].mtime = tree.mtime
+            if t.items[id].tree is .None { t.trees.push(id) }
+            t.items[id].tree = .Some(ItemTree { branch: tree.branch.clone(), work: .Checking })
+            Redraw { now: false, sort: true }
+        },
+        .Known { id, bytes, mtime, .. } => {
+            t.items[id].bytes = .Some(bytes)
+            t.items[id].mtime = mtime
+            Redraw { now: false, sort: true }
+        },
+        .Checked { id, work } => {
+            if t.items[id].tree is .Some(was) { t.items[id].tree = .Some(ItemTree { branch: was.branch.clone(), work: work.clone() }) }
+            Redraw { now: false, sort: false }
+        },
+        .Index { how } => { t.journal = how == "incremental"; Redraw { now: false, sort: false } },
+        .Done { ms } => {
+            t.scanning = false
+            t.took_ms = ms
+            Redraw { now: true, sort: false }
+        },
+        .Keys { sent } => { t.handle_keys(sent); Redraw { now: true, sort: false } },
+        .Freed { id, bytes } => { t.items[id].freed += bytes; Redraw { now: false, sort: false } },
+        .Pending { id } => { t.goes(id, .Pending); Redraw { now: true, sort: false } },
+        .Deleted { id, trouble } => {
+            match trouble {
+                .None => t.goes(id, .Deleted),
+                .Some(why) => {
+                    // The row says which folder: leave the room to the reason.
+                    let path = "${text(t.items[id].path)}: "
+                    t.items[id].status = .Failed(if why.starts_with(path) { why[path.len()..].clone() } else { why.clone() })
+                },
+            }
+            Redraw { now: true, sort: false }
+        },
+        // only between the walk and the scan
+        .Sized { .. } | .Repo { .. } | .Closed | .Changed { .. } => Redraw { now: false, sort: false },
+    }
+}
+
+priv fn Tui.add(mut t: Tui, id: u64, of: u64, path: [u8], risk: Option<str>) {
+    // ids may arrive out of order: one without a path is not there yet
+    t.items.reserve(less(id + 1, t.items.len()))
+    while t.items.len() <= id {
+        t.items.push(Item {
+            path: [], of: 0, bytes: .None, mtime: .None, status: .Idle, risk: .None, selected: false, sig: 0,
+            freed: 0, tree: .None,
+        })
+    }
+    t.items[id].path = path.to_vec()
+    t.items[id].of = of
+    t.items[id].selected = t.o.select_all && risk is .None
+    t.items[id].risk = risk.clone()
+}
+
+pub fn Tui.is_idle(t: Tui, i: u64) -> bool { t.items[i].status is .Idle }
+
+/// Found, not hidden as something apps need, and let through by `--min-size` and `--older-than`.
+pub fn Tui.offered(t: Tui, i: u64) -> bool {
+    let it = t.items[i]
+    it.path.len() > 0 && (t.o.scan.what.include_sensitive || it.risk is .None)
+        && (!(it.status is .Idle) || t.o.passes(it.bytes ?? 0, it.mtime, t.now))
+}
+
+/// In the list of step 3?
+pub fn Tui.visible(t: Tui, i: u64) -> bool {
+    if !t.offered(i) || !t.chosen[t.items[i].of] { return false }
+    if t.only is .Some(ids) && !ids.contains(i) { return false }
+    t.filter.is_empty() || std.text.lower(text(t.items[i].path)).contains(std.text.lower(t.filter))
+}
+
+/// What deleting it would lose, as far as we know: its own work, or that of a worktree somebody has
+/// put inside a build folder.
+pub fn Tui.unsaved(t: Tui, i: u64) -> Option<str> {
+    if t.items[i].tree is .Some(_) { return t.items[i].unsaved() }
+    for k in t.trees {
+        let tree = t.items[k]
+        if !(tree.status is .Idle) || !within(tree.path, t.items[i].path) { continue }
+        if tree.unsaved() is .Some(what) { return .Some("$what in worktree ${text(leaf(tree.path) ?? [])}") }
+    }
+    .None
+}
+
+pub fn Tui.deleting(t: Tui) -> u64 {
+    let n: u64 = 0
+    for it in t.items { if it.status is .Deleting { n += 1 } }
+    n
+}
+
+pub fn Tui.freed(t: Tui) -> u64 {
+    let sum: u64 = 0
+    for it in t.items { sum += it.freed }
+    sum
+}
+
+/// How much space there will be when the deletes so far are done. One that failed only counts with
+/// what it did free.
+pub fn Tui.goal(t: Tui) -> u64 {
+    let sum: u64 = 0
+    for it in t.items {
+        sum += if it.status is .Deleting | .Deleted | .Pending { std.num.max(it.bytes ?? 0, it.freed) } else { it.freed }
+    }
+    sum
+}
+
+/// `ids` without what goes along with another of them: the build folders in a worktree, and a
+/// worktree that somebody has put in a build folder.
+pub fn Tui.outermost(t: Tui, ids: Vec<u64>) -> Vec<u64> {
+    let trees = Map.new<Vec<u8>, bool>()
+    for i in ids { if t.items[i].tree is .Some(_) { trees.insert(t.items[i].path.clone(), true) } }
+    if trees.is_empty() { return ids.clone() } // build folders are never inside each other
+    let all = Map.new<Vec<u8>, bool>()
+    for i in ids { all.insert(t.items[i].path.clone(), true) }
+    let out: Vec<u64> = []
+    for i in ids {
+        let up = parent(t.items[i].path) ?? []
+        let outer = if t.items[i].tree is .Some(_) { nearest(all, "", up) } else { nearest(trees, "", up) }
+        if outer is .None { out.push(i) }
+    }
+    out
+}
+
+/// Sorts after every time: an unknown age counts as young.
+priv const NEVER: i64 = 9_223_372_036_854_775_807
+
+pub fn Tui.resort(mut t: Tui) {
+    let keep: Option<u64> = if t.cursor < t.order.len() { .Some(t.order[t.cursor]) } else { .None }
+    let list: Vec<u64> = [i for i in 0..t.items.len() if t.visible(i)]
+    match t.o.sort {
+        .Size => list.sort_by { a, b => (t.items[b].bytes ?? 0).cmp(t.items[a].bytes ?? 0) },
+        .Path => list.sort_by { a, b => order(t.items[a].path, t.items[b].path) },
+        .Age => list.sort_by { a, b => (t.items[a].mtime ?? NEVER).cmp(t.items[b].mtime ?? NEVER) },
+        .None => (),
+    }
+    t.cursor = std.num.min(t.cursor, less(list.len(), 1))
+    if keep is .Some(id) { for at in 0..list.len() { if list[at] == id { t.cursor = at; break } } }
+    t.order = move list
+}
+
+pub fn Tui.resort_from_top(mut t: Tui) {
+    t.order = []
+    t.cursor = 0
+    t.resort()
+}
+
+/// The item under the cursor.
+pub fn Tui.current(t: Tui) -> Option<u64> { if t.cursor < t.order.len() { .Some(t.order[t.cursor]) } else { .None } }
+
+pub fn Tui.selected_ids(t: Tui) -> Vec<u64> { [i for i in t.order if t.items[i].selected && t.is_idle(i)] }
+
+/// Space/d: delete the selection, or the current row if nothing is selected. One folder goes right
+/// away, like in npkill. Several, or unsaved work, only after a yes.
+pub fn Tui.request_delete(mut t: Tui) {
+    let ids = t.selected_ids()
+    if ids.is_empty() {
+        let .Some(id) = t.current() else { return }
+        if !t.is_idle(id) { return }
+        ids.push(id)
+    }
+    if ids.len() == 1 && t.unsaved(ids[0]) is .None { t.order_delete(t.batch(ids)) } else { t.ask(ids) }
+}
+
+/// Choose or unchoose the row under the cursor.
+pub fn Tui.toggle_row(mut t: Tui) {
+    let .Some(id) = t.current() else { return }
+    t.items[id].selected = !t.items[id].selected && t.is_idle(id)
+}
+
+/// The folders of `ids` that can still go, each with its grounds.
+priv fn Tui.batch(t: Tui, ids: Vec<u64>) -> Vec<Request> {
+    [t.items[i].request(i) for i in t.outermost(ids) if t.is_idle(i)]
+}
+
+pub fn Tui.order_delete(mut t: Tui, batch: Vec<Request>) {
+    let out = Order { requests: [], sizes: [] }
+    for r in batch {
+        if !t.is_idle(r.id) { continue }
+        t.items[r.id].status = .Deleting
+        t.items[r.id].selected = false
+        out.sizes.push(t.items[r.id].bytes ?? 0)
+        out.requests.push(r.clone())
+    }
+    if !out.requests.is_empty() { t.orders.push(move out) }
+}
+
+pub fn Tui.ask(mut t: Tui, ids: Vec<u64>) {
+    // What would lose work goes first, so it cannot hide below the end of the list.
+    let batch: Vec<Request> = []
+    let rest: Vec<Request> = []
+    for r in t.batch(ids) { if t.unsaved(r.id) is .Some(_) { batch.push(r.clone()) } else { rest.push(r.clone()) } }
+    batch.append_move(move rest)
+    t.prompt = .Confirm(batch)
+}
+
+/// A folder is out of its project. What it means for the others: those inside it went along, and a
+/// worktree is smaller without one of its folders.
+pub fn Tui.goes(mut t: Tui, id: u64, status: Status) {
+    let path = t.items[id].path.clone()
+    let bytes = t.items[id].bytes ?? 0
+    for i in 0..t.items.len() {
+        if i == id || !t.is_idle(i) || t.items[i].path.is_empty() { continue }
+        if within(t.items[i].path, path) {
+            t.items[i].selected = false
+            t.items[i].status = .GoneAlong
+        } else if t.items[i].tree is .Some(_) && within(path, t.items[i].path) && t.items[i].bytes is .Some(b) {
+            t.items[i].bytes = .Some(less(b, bytes))
+        }
+    }
+    t.items[id].status = status.clone()
+}
+
+pub fn Tui.toggle_all(mut t: Tui) {
+    let idle: Vec<u64> = [i for i in t.order if t.is_idle(i)]
+    let all = true
+    for i in idle { if !t.items[i].selected { all = false } }
+    for i in idle { t.items[i].selected = !all }
+}
+
+/// How many folders, and how big together.
+@derive(Copy)
+pub struct Sum { n: u64, bytes: u64 }
+
+/// What lies in a worktree counts once.
+pub fn Tui.sum(t: Tui, ids: Vec<u64>) -> Sum {
+    let s = Sum { n: 0, bytes: 0 }
+    for i in t.outermost(ids) { s.n += 1; s.bytes += t.items[i].bytes ?? 0 }
+    s
+}
+
+/// Everything of the chosen types.
+pub fn Tui.chosen_ids(t: Tui) -> Vec<u64> {
+    [i for i in 0..t.items.len() if t.is_idle(i) && t.offered(i) && t.chosen[t.items[i].of]]
+}

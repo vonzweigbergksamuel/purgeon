@@ -1,0 +1,22 @@
+/// The pass that a delete needs. Only `check` makes one, and moving to the trash and deleting in
+/// place take nothing else, so a folder that was not checked cannot be deleted by mistake.
+///
+/// It has a namespace of its own because `priv` fields can be set by the whole namespace.
+namespace varney.cleared
+
+/// A folder that has passed the check, to be deleted right after it.
+pub struct Cleared {
+    /// what the caller calls it, in events
+    priv id: u64,
+    priv path: Vec<u8>,
+    /// the worktree it is, for git to be told that it is gone
+    priv tree: Option<varney.Worktree>,
+}
+
+pub fn check(targets: Vec<varney.Target>, r: varney.Request) -> Result<Cleared, varney.NotDeletable>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, varney.BulkSys, varney.PathSys, std.sys.Process } {
+    match varney.check_deletable(targets, r) {
+        .Ok(tree) => .Ok(Cleared { id: r.id, path: r.path.clone(), tree }),
+        .Err(why) => .Err(why),
+    }
+}

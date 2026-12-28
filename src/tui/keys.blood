@@ -1,0 +1,94 @@
+/// What the keys do in the list, and in every step.
+namespace varney
+
+pub fn Tui.handle_keys(mut t: Tui, sent: [u8]) {
+    for key in parse_keys(sent) {
+        match t.prompt {
+            .None => match t.step {
+                .Types => t.types_key(key),
+                .Amount => t.amount_key(key),
+                .List => t.list_key(key),
+            },
+            .Filter(typed) => t.filter_key(key, typed.clone()),
+            .Confirm(batch) => {
+                let agreed = batch.clone()
+                t.prompt = .None
+                if key is .Char('y' | 'Y') { t.order_delete(agreed) }
+            },
+            .Help => { t.prompt = .None },
+        }
+    }
+}
+
+/// Typing a filter: the list follows every letter, and the arrows still move in it.
+priv fn Tui.filter_key(mut t: Tui, key: Key, typed: str) {
+    match key {
+        .Char('\r' | '\n') => { t.prompt = .None; return },
+        .Esc | .Char(0x03) => {
+            t.prompt = .None
+            t.filter = ""
+        },
+        .Char(0x7f | 0x08) => {
+            t.filter = if typed.is_empty() { "" } else { typed[0..std.text.char_start_before(typed, typed.len())].clone() }
+            t.prompt = .Filter(t.filter.clone())
+        },
+        .Char(c) => {
+            if c < 0x20 || (c >= 0x80 && c < 0xa0) { return }
+            t.filter = "$typed${std.text.from_scalar(c)}"
+            t.prompt = .Filter(t.filter.clone())
+        },
+        _ => { t.move_cursor(key); return },
+    }
+    t.resort()
+}
+
+priv fn Tui.move_cursor(mut t: Tui, key: Key) {
+    let last = less(t.order.len(), 1)
+    t.cursor = match key {
+        .Up => less(t.cursor, 1),
+        .Down => std.num.min(t.cursor + 1, last),
+        .PageUp => less(t.cursor, t.list_h),
+        .PageDown => std.num.min(t.cursor + t.list_h, last),
+        .Home => 0,
+        .End => last,
+        _ => t.cursor,
+    }
+}
+
+priv fn Tui.list_key(mut t: Tui, key: Key) {
+    // Safe and Unsafe: a checklist. Space only chooses, and Enter asks.
+    let checklist = t.only is .Some(_)
+    match key {
+        .Up | .Char('k') => t.move_cursor(.Up),
+        .Down | .Char('j') => t.move_cursor(.Down),
+        .PageUp | .Char('u' | 0x15) => t.move_cursor(.PageUp),
+        .PageDown | .Char(0x04) => t.move_cursor(.PageDown),
+        .Home | .Char('g') => t.move_cursor(.Home),
+        .End | .Char('G') => t.move_cursor(.End),
+        .Char(' ' | 't' | 'v') if checklist => t.toggle_row(),
+        .Delete | .Char('d' | '\r' | '\n') if checklist => {
+            let ids = t.selected_ids()
+            if !ids.is_empty() { t.ask(ids) }
+        },
+        .Delete | .Char(' ' | 'd') => t.request_delete(),
+        .Char('t' | 'v') => { t.toggle_row(); t.move_cursor(.Down) },
+        .Char('a') => t.toggle_all(),
+        .Char('s') => {
+            t.o.sort = match t.o.sort { .Size => .Path, .Path => .Age, .Age => .None, .None => .Size }
+            t.resort_from_top() // a new order is read from its start
+        },
+        .Char('/') => {
+            t.filter = ""
+            t.prompt = .Filter("")
+            t.resort()
+        },
+        .Char('?') => { t.prompt = .Help },
+        .Char('o') => {
+            if !(t.o.world is .Demo) && t.current() is .Some(id) { t.reveal = parent(t.items[id].path) }
+        },
+        .Esc if !t.filter.is_empty() => { t.filter = ""; t.resort() },
+        .Esc | .Left => t.back_to_amount(),
+        .Char('q' | 0x03) => { t.quitting = true },
+        .Right | .Char(_) => (),
+    }
+}

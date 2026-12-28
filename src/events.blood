@@ -1,0 +1,36 @@
+/// What the threads report, to the batch modes and to the TUI.
+namespace varney
+
+pub enum Event {
+    /// A folder was found: its number, path and size-cache signature. Its size follows.
+    Found { id: u64, path: Vec<u8>, sig: u64 }
+    /// The size of a found folder (from the walker; a scan turns it into `Known`).
+    Sized { id: u64, bytes: u64 }
+    /// Everything about a found folder. `mtime`: when its project was last touched.
+    Known { id: u64, path: Vec<u8>, sig: u64, bytes: u64, mtime: Option<i64> }
+    /// A folder with a `.git` in it (only with `Search.repos`).
+    Repo { path: Vec<u8> }
+    /// A folder that may not be opened (only with `Search.repos`).
+    Closed
+    /// The newest file in this folder, when it was changed lately (see `Search.changed_since`).
+    Changed { path: Vec<u8>, newest: i64 }
+    /// A git worktree was found. `Known` and `Checked` follow.
+    Worktree { id: u64, tree: Worktree }
+    /// Whether deleting this worktree would lose work.
+    Checked { id: u64, work: Checked }
+    /// How the scan is done: "incremental" (change journal), "full" or "off".
+    Index { how: str }
+    /// Some of a folder that is being deleted is gone.
+    Freed { id: u64, bytes: u64 }
+    /// A folder is gone and its space is free, or why not.
+    Deleted { id: u64, trouble: Option<str> }
+    /// A folder is gone; its space is being freed in the background.
+    Pending { id: u64 }
+    /// What was typed (only in the TUI).
+    Keys { sent: Vec<u8> }
+    /// The search or the delete is done, after this many milliseconds.
+    Done { ms: u64 }
+}
+
+/// Sending never waits. When nobody listens any more, events are dropped.
+pub fn tell(to: std.sync.Sink<Event>, move e: Event) { let _ = to.send(move e) }
