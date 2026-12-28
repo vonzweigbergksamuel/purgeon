@@ -1,9 +1,25 @@
 # Benchmarks
 
-> [!NOTE]
-> This describes purgeon 0.1.1 (Rust), and is what the rewrite in Blood has to live up to. What varney can do so far is in the [README](../README.md#what-is-ported).
-
 Each metric is reported on its own. Some are limited by the file system, and those are not 100x faster and never will be.
+
+## varney
+
+`bench/bench.sh small 3` on a MacBook (M4 Pro, internal SSD): 40 node_modules, 16k small files, 145 MB, best of 3. varney has not been measured on bigger trees or on Linux yet.
+
+| metric | npkill 1.0.0 | varney | `rm -rf` | speedup |
+|---|---|---|---|---|
+| cold scan (search + sizes) | 0.21 s | **0.080 s** | – | 2.7x |
+| warm rescan, change journal | 0.21 s | **0.054 s** | – | 4x |
+| warm rescan, `--no-index` (size cache only) | 0.21 s | **0.019 s** | – | 11x |
+| `delete-all`: until the disk space is free | 0.97 s | **0.64 s** | 1.6 s | 1.5x |
+| `delete-all --background`: folders gone, space **not** free yet | 0.97 s | **0.091 s** | – | 11x |
+| the same, after a scan | 0.97 s | **0.050 s** | – | 19x |
+
+In the same run, purgeon 0.1.1 (Rust) took 0.085 s for the cold scan and 0.060 s for the rescan. The two are equally fast.
+
+# purgeon 0.1.1
+
+Everything below was measured with the Rust version, on bigger trees.
 
 ## Synthetic fixture, Linux (cloud VM, x86_64)
 
