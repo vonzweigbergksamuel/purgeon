@@ -22,15 +22,18 @@ if [ -z "$varney" ]; then
 fi
 [ "$("$varney" --version)" = "varney $version" ] || { echo "VERSION in src/options.blood is not $version"; exit 1; }
 # parity compares with npkill 1.0.0: npm install --global --ignore-scripts npkill@1.0.0
-suites=(cli parity)
-[ "$(uname)" = Darwin ] && suites+=(incremental) # the change journal
-pids=()
-for s in "${suites[@]}"; do python3 "tests/$s.py" "$varney" >"$tmp/$s.log" 2>&1 & pids+=($!); done
 failed=
-for i in "${!suites[@]}"; do
-  wait "${pids[$i]}" || failed="$failed ${suites[$i]}"
-  echo "== tests/${suites[$i]}.py"
-  cat "$tmp/${suites[$i]}.log"
-done
+run() { # these suites side by side
+  local suites=("$@") pids=() s i
+  for s in "${suites[@]}"; do python3 "tests/$s.py" "$varney" >"$tmp/$s.log" 2>&1 & pids+=($!); done
+  for i in "${!suites[@]}"; do
+    wait "${pids[$i]}" || failed="$failed ${suites[$i]}"
+    echo "== tests/${suites[$i]}.py"
+    cat "$tmp/${suites[$i]}.log"
+  done
+}
+run cli parity
+# The change journal, on its own: on a disk that is very busy, a rescan does not rely on it.
+[ "$(uname)" = Darwin ] && run incremental
 [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
 echo "all green"

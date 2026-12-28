@@ -387,3 +387,11 @@ test "only folders that a scan gets into count" {
         assert !searched(what, root, bytes("/elsewhere"))
     }
 }
+
+test "a journal that moves on too fast is not relied on" {
+    let quiet: u64 = 3_651_759_363
+    assert !too_busy(quiet, quiet) && !too_busy(quiet, quiet + 20)
+    // the least with which a change was missed
+    assert too_busy(quiet, quiet + 62_351)
+    assert too_busy(quiet, 5) // the ids started again
+}

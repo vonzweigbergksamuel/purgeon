@@ -288,8 +288,16 @@ priv fn plain(p: [u8]) -> Vec<u8> {
     if within(p, DATA_VOLUME) && p.len() > DATA_VOLUME.len() + 1 { p[DATA_VOLUME.len()..].to_vec() } else { p.to_vec() }
 }
 
+/// The journal can fall behind when the disk is very busy. An event is then neither in the history
+/// nor sent afterwards, or it comes seconds later, and no flag says so. Every time that was seen,
+/// the event ids of the disk went up by more than 60,000 while the journal was read. On a quiet disk it is about 20.
+priv const JOURNAL_BUSY: u64 = 20_000
+
+/// Did too much happen on the disk between two event ids to rely on what was read between them?
+pub fn too_busy(from: u64, to: u64) -> bool { to < from || to - from >= JOURNAL_BUSY }
+
 /// It ends with a barrier: a file created in varney's cache folder after the history is done. Its
-/// event comes after every change made before this call, so none of those can be missed.
+/// event comes after those of the changes made before this call, unless the disk is too busy.
 priv fn replay_journal(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8]) -> Option<Vec<Change>>
     needs { std.os.Libc, JournalSys, PathSys, std.sys.Clock } {
     let folder: Option<Vec<u8>> = try { make_folders(cache)?; .Some(real(cache)?) } catch { std.os.Errno { .. } => .None }
@@ -320,8 +328,9 @@ priv fn replay_journal(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8
         }
         let queue = JournalSys.dispatch_queue_create(c"varney.fsevents", 0)
         JournalSys.FSEventStreamSetDispatchQueue(stream, queue)
+        let from = JournalSys.FSEventsGetCurrentEventId()
         let started = JournalSys.FSEventStreamStart(stream) != 0
-        ok = started && h.listen(stream, join(sync_folder, name))
+        ok = started && h.listen(stream, join(sync_folder, name)) && !too_busy(from, JournalSys.FSEventsGetCurrentEventId())
         // A callback that waits for room in the pipe stops waiting now.
         close_raw(ends[0])
         if started { JournalSys.FSEventStreamStop(stream) }

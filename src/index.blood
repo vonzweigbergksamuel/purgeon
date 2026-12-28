@@ -8,7 +8,8 @@
 /// remember where the repositories are, and scans for the TUI where files were changed lately.
 /// It is used only when the UUID and the mount points match, the last full walk is less than 3
 /// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
-/// cannot account for (dropped events, ids wrapped, root moved, mounts) means a full walk.
+/// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
+/// walk.
 namespace varney
 
 priv const MAX_AGE_SECS: i64 = 259_200

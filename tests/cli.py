@@ -1075,11 +1075,6 @@ echo closed >> '{log}'
         write(f"{a}/pkg0/lib/f0.js", b"y" * 200_000)
         j, _ = fx.json("scan", "-t", "node_modules", "--no-index")
         self.number(j["total_bytes"], first, "cache should be used")
-        # … unless the change journal (macOS) saw the change: then it is measured again …
-        if MACOS:
-            j, _ = fx.json("scan", "-t", "node_modules")
-            self.assertEqual(j["index"], "incremental")
-            self.number(j["total_bytes"], du_files(a))
         # … --no-cache re-measures …
         j, _ = fx.json("scan", "-t", "node_modules", "--no-cache")
         self.number(j["total_bytes"], du_files(a))

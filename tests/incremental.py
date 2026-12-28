@@ -85,6 +85,13 @@ class Incremental(Case):
         fx.file("a/node_modules/pkg0/lib/big.js", 500_000)
         self.check(fx)
 
+    def test_an_edit_that_the_size_cache_does_not_notice(self):
+        fx = self.base("inc-edit")
+        first = self.prime(fx)["total_bytes"]
+        fx.file("a/node_modules/pkg0/lib/f0.js", 200_000)
+        self.number(self.scan(fx, "--no-index")["total_bytes"], first, "cache should be used")
+        self.assertGreater(self.check(fx)["total_bytes"], first)
+
     def test_rename_a_folder_holding_projects(self):
         fx = self.base("inc-mv")
         self.prime(fx)
