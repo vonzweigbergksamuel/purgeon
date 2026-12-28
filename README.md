@@ -1,17 +1,20 @@
 <div align="center">
 
+<img src="docs/logo.svg" alt="" width="112">
+
 # varney
 
 **Find `node_modules` and other build folders, see how big they are, and delete the ones you choose. Fast.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/purgeon/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/purgeon/actions/workflows/ci.yml)
+[![Written in Blood](https://img.shields.io/badge/written%20in-Blood-C8102E?style=flat-square)](https://blood-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[Features](#features) • [Getting started](#getting-started) • [The TUI](#the-tui) • [Scripts and agents](#scripts-and-agents) • [Speed](#speed) • [Safety](#safety)
+[Features](#features) • [Getting started](#getting-started) • [The TUI](#the-tui) • [Scripts and agents](#scripts-and-agents) • [Speed](#speed) • [Safety](#safety) • [Written in Blood](#written-in-blood)
 
 </div>
 
-varney is an alternative to [npkill](https://github.com/voidcosmos/npkill). It is the rewrite of [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1) in [Blood](https://blood-lang.org), with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
+varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in [Blood](https://blood-lang.org) with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
 
 > [!NOTE]
 > varney is not released yet. [Build it](#getting-started), or run the Rust version with `npx purgeon`.
@@ -46,7 +49,7 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill). It i
 
 ## Getting started
 
-varney runs on macOS and Linux (arm64 and x64). The Linux programs of a release need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Build it with Blood 0.0.23. Blood is a young language that changes between versions, so use exactly that one.
+varney runs on macOS and Linux (arm64 and x64). The Linux programs of a release need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Build it with exactly Blood 0.0.23, since [Blood still changes between versions](#written-in-blood).
 
 ```bash
 blood build varney.main -o varney
@@ -163,6 +166,19 @@ Results depend on the disk and the system. varney was as fast as purgeon 0.1.1 h
 > If no trash folder can be used on a disk, the folder is deleted in place. Interrupting that can leave half a folder, which is then reported as failed.
 
 The exact rules are in [How varney works](docs/how-it-works.md#safety), and [Tests and CI](docs/testing.md) describes how they are tested.
+
+## Written in Blood
+
+The varney program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
+
+- **The safety check is hard to forget.** Moving a folder to the trash, or deleting it in place, takes a `Cleared`, and only the check can make one.
+- **A forgotten lock does not compile.** The lock on a batch in the trash is a `linear struct`, so the code has to let go of it.
+- **Functions say what they touch.** Everything that uses the disk, threads or other programs lists it under `needs`, where a reviewer can see it.
+
+> [!IMPORTANT]
+> Blood is at an early stage and changes between versions. varney is pinned to Blood 0.0.23, and its tests also compare it with the real npkill.
+
+The name comes from *Varney the Vampire*, a Victorian penny dreadful. This one only drains disks.
 
 ## Coming from npkill
 
