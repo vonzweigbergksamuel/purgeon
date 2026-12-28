@@ -46,7 +46,7 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill). It i
 
 ## Getting started
 
-varney runs on macOS and Linux (arm64 and x64). Build it with Blood 0.0.23. Blood is a young language that changes between versions, so use exactly that one.
+varney runs on macOS and Linux (arm64 and x64). The Linux programs of a release need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Build it with Blood 0.0.23. Blood is a young language that changes between versions, so use exactly that one.
 
 ```bash
 blood build varney.main -o varney

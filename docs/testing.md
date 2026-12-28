@@ -29,7 +29,7 @@ bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a r
 ## CI
 
 - `ci.yml` runs `./ci.sh` on macOS (arm64) and Linux (arm64 and x64). `ci-ok` is the one required check.
-- `release.yml` builds the program for four platforms, and runs the suites and the npm packages (install, scan, delete) on each kind of machine. It runs on tags and on pull requests that touch the code or the packaging.
+- `release.yml` builds the program for four platforms, and runs the suites and the npm packages (install, scan, delete) on each kind of machine. A Linux program that would not start on Ubuntu 24.04, because it needs a newer glibc, fails the build. It runs on tags and on pull requests that touch the code or the packaging.
 - `bench.yml` is a weekly or manual benchmark, not a merge gate: shared runners are too noisy for that.
 - The Blood compiler is pinned with its checksums in `.github/install-blood.sh`. Blood has no compiler for Intel Macs, so that program is cross-compiled.
 - Security: a read-only token, actions pinned to a commit, `persist-credentials: false`, no secrets, no `pull_request_target`, timeouts on every job.
