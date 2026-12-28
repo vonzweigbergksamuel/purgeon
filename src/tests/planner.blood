@@ -284,6 +284,21 @@ test "a rescan walks what the journal is not sure of" {
     }
 }
 
+priv fn Tree.fresh(t: Tree, all: Vec<Fresh>) -> str {
+    std.text.join(["${text(below(f.path, t.dir))} ${f.newest}" for f in all], " ")
+}
+
+test "only what still holds is known about edited files" {
+    let t = Tree { dir: "/r" }
+    let dirs = ["a/src", "gone/src", "look", "look/x", "new/target/x", "walked", "walked/x", "walked-too"]
+    let known = [Fresh { path: t.b(d), newest: 7 } for d in dirs]
+    let plan = Plan {
+        known: [], resize: [], new_hits: [t.b("new/target")], deep: [t.b("walked")], repos: [], look: [t.b("look")],
+    }
+    let events: Vec<Change> = [t.ev("gone", REMOVED | IS_DIR), t.ev("a/src/x", MODIFIED | A_FILE)]
+    assert t.fresh(still_known(known, plan, events)) == "a/src 7 look/x 7 walked-too 7"
+}
+
 test "the index comes back as it was written" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
@@ -296,11 +311,17 @@ test "the index comes back as it was written" {
         assert leaf(file) is .Some(name) && text(name).starts_with("index-") && within(file, t.b("cache"))
         let stamp = Stamp { uuid: "ABC-123", event_id: 42, mounts: [bytes("/x/disk")] }
         let hits = t.index_of(o.scan.what)
-        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], changed: [t.b("b/src")] }
+        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], changed: [
+            Fresh { path: t.b("a/src"), newest: 98 },
+            // an odd name counts for the folder above, and does not cost the index
+            Fresh { path: t.b("b/src/new\nline"), newest: 99 },
+            Fresh { path: t.b("b/src-2"), newest: 97 },
+            Fresh { path: t.b("b/src"), newest: 96 },
+        ] }
         save_index(file, x)
         let back = got(load_index(file))?
         assert back.stamp == x.stamp && same(back.root, x.root) && back.walked == 1234
-        assert back.repos == x.repos && back.changed == x.changed && back.hits.len() == 4
+        assert back.repos == x.repos && t.fresh(back.changed) == "a/src 98 b/src 99 b/src-2 97" && back.hits.len() == 4
         for p in x.hits.keys_view() { assert back.hits.lookup(p) == x.hits.lookup(p) }
     }
 }
@@ -316,6 +337,7 @@ test "changes in a .git folder point at its repository" {
 
 /// The projects that count as changed lately, after a search from `start`.
 priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock } {
+    let repos: Vec<Vec<u8>> = if start is .Changes(plan) { plan.repos.clone() } else { [] } // as a scan does
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
@@ -325,11 +347,12 @@ priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.
         match ev {
             .Found { path, .. } => projects.push(parent(path) ?? []),
             .Changed { path, newest } => changed.push(Fresh { path: path.clone(), newest }),
+            .Repo { path } => repos.push(path.clone()),
             _ => (),
         }
     }
     std.sync.Channel.release(move events)
-    let ages = Ages.new(move changed)
+    let ages = Ages.new(bytes(t.dir), move changed, repos)
     let since = now_secs() - RECENT_SECS.to_i64()
     let out: Vec<str> = []
     projects.sort_by { a, b => order(a, b) }
@@ -353,7 +376,8 @@ test "an edited source file makes a project young" {
             t.file("$r/.git/logs/HEAD", 1)?
         }
         let what = t.what("node")?
-        what.changed_since = .Some(now_secs() - RECENT_SECS.to_i64())
+        what.times = true
+        what.repos = true
         must("find", [t.dir.clone(), "-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])?
         assert t.young(.Tree(bytes(t.dir)), what).is_empty()
         // Writing to a file leaves the time of its folder alone.
@@ -368,7 +392,7 @@ test "an edited source file makes a project young" {
         let hits = t.index_of(what)
         let known = [Known { path: p.clone(), entry: got(hits.lookup(p))? } for p in hits.keys_view()]
         let look = [t.b(d) for d in ["edited/src/deep", "repo/a/src/deep", "ds/src", "gone"]]
-        assert t.young(.Changes(Plan { known, resize: [], new_hits: [], deep: [], repos: [], look }), what) == want
+        assert t.young(.Changes(Plan { known, resize: [], new_hits: [], deep: [], repos: [t.b("repo"), t.b("commit")], look }), what) == want
     }
 }
 

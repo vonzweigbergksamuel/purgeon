@@ -18,7 +18,8 @@ varney scan ~ --json -x -E Library,.Trash          # whole home, skip hidden + n
 
 Output: `{"root","count","total_bytes","total","elapsed_ms","index","results":[{"path","bytes","size","risky","project_mtime","age_days"}]}`.
 `"index"` says how the scan was done: `"incremental"` (macOS: only what the file system's change journal reports as changed since the last scan of the same folder with the same options was looked at; usually well under a second), `"full"` (whole tree walked, index written for next time) or `"off"` (Linux, or `--no-index` / `--no-cache` / `--no-size`). Rescanning after a delete is cheap, so scan again rather than reasoning about what is left.
-`--ndjson` streams `{"event":"result",...}` per folder and ends with `{"event":"done",...}`.
+`age_days` counts any changed file outside the build folders, and activity in the git repository. It is `null` in the output of `delete`.
+`--ndjson` prints `{"event":"result",...}` per folder when the scan is done, and ends with `{"event":"done",...}`.
 
 ## Delete
 

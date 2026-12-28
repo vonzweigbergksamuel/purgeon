@@ -143,13 +143,13 @@ test "the TUI looks for everything, a scan for the default" {
     let at = Tree { dir: "/h" }.setting()
     at.interactive = true
     let tui = parse([], at)?
-    assert tui.mode is .Tui && tui.scan.worktrees && tui.scan.recent == .Some(RECENT_SECS)
+    assert tui.mode is .Tui && tui.scan.worktrees && tui.scan.ages
     assert tui.scan.what.targets.len() == profile_targets("all").len()
-    assert parse([bytes("--older-than"), bytes("30")], at)?.scan.recent == .Some(30 * 86400)
     let named = parse([bytes("-t"), bytes("dist")], at)?
     assert !named.scan.worktrees && named.scan.what.targets.len() == 1
     let scan = parse([bytes("scan")], at)?
-    assert !scan.scan.worktrees && scan.scan.recent is .None
+    assert !scan.scan.worktrees && scan.scan.ages && scan.scan.what.targets == profile_targets("node")
+    assert parse([bytes("delete-all")], at)?.scan.ages && !parse([bytes("delete"), bytes("x")], at)?.scan.ages
 }
 
 test "the same target in two profiles gets the rules of both" {

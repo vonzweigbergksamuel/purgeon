@@ -195,7 +195,7 @@ priv fn repos_inside(targets: Vec<Target>, w: Worktree) -> Option<u64>
     let .Some(dir) = real_opt(.Some(w.path.clone())) else { return .None }
     let what = Search {
         targets: targets.clone(), excludes: [], ignored: [], exclude_hidden: false, include_sensitive: true,
-        home_library: "", no_size: true, repos: true, changed_since: .None,
+        home_library: "", no_size: true, repos: true, times: false,
     }
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
@@ -307,6 +307,7 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let found = find_worktrees(s.what, s.root, repos)
     for i in 0..found.len() {
+        ages.add_repo(found[i].path) // it may be in a folder that is not searched
         found[i].mtime = ages.of(found[i].path, found[i].mtime)
         tell(out, .Worktree { id: first_id + i, tree: found[i].clone() })
     }

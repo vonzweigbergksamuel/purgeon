@@ -104,7 +104,7 @@ varney delete-all ~/code --dry-run               # what would go?
 varney delete-all ~/code -y                      # delete everything a scan finds
 ```
 
-`scan` prints one JSON document (`--ndjson` streams the folders as they are found):
+`scan` prints one JSON document (`--ndjson` prints one line per folder):
 
 ```json
 {
@@ -189,6 +189,6 @@ The profiles and most options are the same, and the *Manual* list works like npk
 | `--delete-all -y` | `varney delete-all -y` |
 | `--json-stream` | `--ndjson` |
 | npkill's JSON format | add `--npkill-format` to `--json` or `--ndjson` |
-| `--older-than`: newest file in the whole project | age of the project folder, its lockfiles and `package.json`; the TUI also notices other changed files |
+| `--older-than`: newest file in the whole project | the same, without build folders and other folders a scan skips; activity in the git repository counts too |
 | info panel (<kbd>←</kbd> <kbd>→</kbd>), error log (<kbd>e</kbd>), `--size-unit`, `.npkillrc` | not available |
 | – | `delete PATH...`, `--min-size`, `--limit`, `--background`, git worktrees |

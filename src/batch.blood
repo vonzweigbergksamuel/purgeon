@@ -8,8 +8,9 @@ priv fn say(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(bytes)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Run a search to completion and return every hit that passes the filters, sorted and limited.
-/// With `--ndjson`, also write each hit as soon as its size is known.
+/// Run a search to completion and return every hit that passes the filters, sorted and limited. They
+/// can only be told at the end: until then, nobody knows whether a project has a newer file. With
+/// `--ndjson`, also write them.
 pub fn collect_all(o: Options) -> Collected
     needs {
         std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
@@ -18,20 +19,16 @@ pub fn collect_all(o: Options) -> Collected
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let scan = start_scan(o.scan, to)
-    let now = now_secs()
+    let found = Map.new<u64, Hit>()
     let measured: Vec<Measured> = []
     let c = Collected { hits: [], took_ms: 0, seen: 0, index: "off" }
     while true {
         match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
             .Index { how } => { c.index = how.clone() },
-            .Found { .. } => { c.seen += 1 },
-            .Known { id: _, path, sig, bytes, mtime } => {
-                measured.push(Measured { path: path.clone(), size: Size { sig, bytes } })
-                let hit = Hit { path: path.clone(), bytes, mtime, risk: risk_reason(text(path), o.home) }
-                if !o.passes(bytes, mtime, now) { continue }
-                if hit.risk is .Some(_) && !o.scan.what.include_sensitive { continue }
-                if o.format is .Ndjson { stream(hit, o.npkill, now) }
-                c.hits.push(move hit)
+            .Known { id, path, sig, bytes, mtime } => {
+                // the second time only the age is new
+                if !found.contains(id) { measured.push(Measured { path: path.clone(), size: Size { sig, bytes } }) }
+                found.insert(id, Hit { path: path.clone(), bytes, mtime, risk: risk_reason(text(path), o.home) })
             },
             .Done { ms } => { c.took_ms = ms; break },
             _ => (),
@@ -41,21 +38,27 @@ pub fn collect_all(o: Options) -> Collected
     std.sync.Sink.release(move to)
     std.sync.Channel.release(move events)
     if o.scan.uses_cache() { save_sizes(o.scan.cache, o.scan.root, measured) }
+    let now = now_secs()
+    c.seen = found.len()
+    c.hits = [h.clone() for h in found.values_view() if o.passes(h.bytes, h.mtime, now) && (o.scan.what.include_sensitive || h.risk is .None)]
     arrange(mut c.hits, o.sort, o.limit)
+    if o.format is .Ndjson { let _ = say(result_lines(c.hits, o.npkill, now)) }
     c
 }
 
-priv fn stream(h: Hit, npkill: bool, now: i64) needs { std.sys.Stdio } {
+priv fn result_lines(hits: Vec<Hit>, npkill: bool, now: i64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    if npkill {
-        out.push_str("{\"version\":1,\"result\":")
-        h.npkill(mut out, .NotTried)
-        out.push_str("}\n")
-    } else {
-        h.json(mut out, now, "{\"event\":\"result\",")
-        out.push_str("\n")
+    for h in hits {
+        if npkill {
+            out.push_str("{\"version\":1,\"result\":")
+            h.npkill(mut out, .NotTried)
+            out.push_str("}\n")
+        } else {
+            h.json(mut out, now, "{\"event\":\"result\",")
+            out.push_str("\n")
+        }
     }
-    let _ = say(out)
+    out
 }
 
 pub fn run_scan(o: Options) -> u8
@@ -307,9 +310,9 @@ pub fn run_delete(
         }
     }
     measure_each([ok[i].clone() for i in todo], o.scan) { k, bytes => sizes[todo[k]] = bytes }
-    let hits: Vec<Hit> = []
+    let hits: Vec<Hit> = [] // without an age: the projects are not searched for that
     for i in 0..ok.len() {
-        hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: project_mtime(ok[i]), risk: risk_reason(text(ok[i]), o.home) })
+        hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: .None, risk: risk_reason(text(ok[i]), o.home) })
     }
     delete_and_report(o, hits, refused, o.force, leave, busy)
 }

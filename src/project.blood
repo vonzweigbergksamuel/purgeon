@@ -25,13 +25,16 @@ pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
     newest
 }
 
-/// When projects were really changed. `project_mtime` only looks at a few files, which is cheap
-/// and what npkill's age is about, but it does not notice that somebody edited `src/main.rs`. The
-/// TUI promises not to touch projects in use, so it also asks: did the walk see a file below the
-/// project that was changed lately, and has anything happened in the git repository it belongs to?
+/// When projects were really changed. `project_mtime` only looks at a few files, which is cheap,
+/// but it does not notice that somebody edited `src/main.rs`. So this also asks: what is the newest
+/// file that the walk saw below the project, and has anything happened in the git repository it
+/// belongs to?
 pub struct Ages {
-    /// Folders in which a file was changed lately, sorted, and when.
+    priv root: Vec<u8>,
+    /// The folders with files in them, sorted.
     priv changed: Vec<Fresh>,
+    /// the repositories that the walk saw below the root
+    priv walked: Map<Vec<u8>, bool>,
     /// repository -> its last change
     priv repos: Map<Vec<u8>, i64>,
     /// folder -> the repository it is in
@@ -41,9 +44,13 @@ pub struct Ages {
 /// A folder, and when its newest file was changed.
 pub struct Fresh { path: Vec<u8>, newest: i64 }
 
-pub fn Ages.new(move changed: Vec<Fresh>) -> Ages needs { std.os.Libc } {
+pub fn Ages.new(root: [u8], move changed: Vec<Fresh>, repos: Vec<Vec<u8>>) -> Ages needs { std.os.Libc } {
     changed.sort_by { a, b => order(a.path, b.path) }
-    let a = Ages { changed: [], repos: Map.new<Vec<u8>, i64>(), repo_of: Map.new<Vec<u8>, Option<Vec<u8>>>() }
+    let a = Ages {
+        root: root.to_vec(), changed: [], walked: Map.new<Vec<u8>, bool>(),
+        repos: Map.new<Vec<u8>, i64>(), repo_of: Map.new<Vec<u8>, Option<Vec<u8>>>(),
+    }
+    for r in repos { a.walked.insert(r.clone(), true) }
     for f in changed { if a.repo(f.path) is .Some(r) { a.seen(r, f.newest) } }
     a.changed = move changed
     a
@@ -54,11 +61,19 @@ priv fn Ages.seen(mut a: Ages, repo: [u8], at: i64) {
     a.repos.insert(repo.to_vec(), std.num.max(before, at))
 }
 
+/// `dir` is a repository or worktree that the walk did not get to.
+pub fn Ages.add_repo(mut a: Ages, dir: [u8]) {
+    if a.walked.contains(dir.to_vec()) { return }
+    a.walked.insert(dir.to_vec(), true)
+    let _ = a.repo_of.remove(dir.to_vec())
+}
+
 /// The nearest folder with a `.git`, from `dir` upwards.
 priv fn Ages.repo(mut a: Ages, dir: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
     if a.repo_of.lookup(dir.to_vec()) is .Some(known) { return known }
     let found: Option<Vec<u8>> = .None
-    if there(join(dir, ".git")) {
+    // The walk has seen everything below the root already: no need to look again.
+    if a.walked.contains(dir.to_vec()) || (!within(dir, a.root) && there(join(dir, ".git"))) {
         a.seen(dir, git_activity(dir) ?? 0i64)
         found = .Some(dir.to_vec())
     } else if parent(dir) is .Some(up) {

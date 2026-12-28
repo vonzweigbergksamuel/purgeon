@@ -30,6 +30,6 @@ varney is purgeon 0.1.1, rewritten in Blood. It follows the same rules, and it s
 
 ## When a project counts as changed
 
-*Safe* in the TUI keeps projects changed in the last 7 days, or in the `--older-than` period. A project counts as changed when any file in it was (outside the build folders, and outside folders a scan skips), or when something was committed, staged or checked out in its git repository.
+*Safe* in the TUI keeps projects changed in the last 7 days. `--older-than`, `age_days` and the TUI all use the same age. A project counts as changed when any file in it was (outside the build folders, and outside folders a scan skips), or when something was committed, staged or checked out in its git repository.
 
-`--older-than` on the command line looks at the project folder itself, its lockfiles and its `package.json`, not at the newest file in the whole project.
+This is only known when the whole tree has been searched, so `--ndjson` prints its lines at the end of a scan. `delete PATH` does not search the project, and gives no age (`null`).

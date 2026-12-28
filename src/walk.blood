@@ -17,7 +17,7 @@ priv struct Job {
 priv enum Work {
     /// look for target folders in it
     Search
-    /// only see whether a file in it was changed lately
+    /// only see when its newest file was changed
     Look
     /// it is part of a target folder: add up its files
     Measure(std.sync.Shared<Found>)
@@ -40,8 +40,8 @@ pub struct Search {
     no_size: bool,
     /// report folders with a `.git` in them, and folders that may not be opened
     repos: bool,
-    /// report folders with a file that was changed after this time
-    changed_since: Option<i64>,
+    /// report when the newest file of each folder was changed
+    times: bool,
 }
 
 /// Where a search starts.
@@ -206,7 +206,7 @@ priv fn Crew.run(
             let want = match job.work {
                 .Measure(_) => Want.Sum,
                 .Look => Want.Times,
-                .Search => if what.changed_since is .Some(_) { Want.Times } else { Want.Folders },
+                .Search => if what.times { Want.Times } else { Want.Folders },
             }
             // After an error, go on with what was read.
             let _ = try { list.read(dir, want)?; true } catch { std.os.Errno { .. } => false }
@@ -216,7 +216,7 @@ priv fn Crew.run(
                 .Search => c.look_through(job, dir, list, what, sizes, out, mut found),
                 .Look => (),
             }
-            if !(job.work is .Measure(_)) && what.changed_since is .Some(since) && list.newest >= since {
+            if !(job.work is .Measure(_)) && what.times && list.newest > 0 {
                 tell(out, .Changed { path: job.path.view_range(0, job.path.len() - 1).to_vec(), newest: list.newest })
             }
             let n = found.len_linear()

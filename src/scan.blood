@@ -11,8 +11,8 @@ pub struct Scan {
     no_cache: bool,
     /// always walk the whole tree, ignore the change journal
     no_index: bool,
-    /// also look for files changed in this many last seconds (TUI only)
-    recent: Option<u64>,
+    /// also find out when the files outside the build folders were changed (see `Ages`)
+    ages: bool,
     /// also look for git worktrees (TUI only)
     worktrees: bool,
 }
@@ -48,7 +48,7 @@ pub fn wait_for(move t: Option<std.sys.Thread<()>>) { match move t { .Some(one) 
 priv struct ScanThread { s: Scan, out: std.sync.Sink<Event> }
 
 /// Search `s.root` for target folders. Sends `Index` first, then `Found` and `Known` per folder
-/// (never `Sized`), then `Done`. With `recent`, `Known` comes again for a project that turns out to
+/// (never `Sized`), then `Done`. With `ages`, `Known` comes again for a project that turns out to
 /// be younger.
 pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
@@ -64,16 +64,18 @@ priv fn ScanThread.run(move t: ScanThread)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     let ScanThread { s, out } = move t
     let from = std.perf.now_ns()
-    s.what.repos = s.worktrees
-    if s.recent is .Some(secs) { s.what.changed_since = .Some(now_secs() - secs.to_i64()) }
+    s.what.repos = s.worktrees || s.ages
+    s.what.times = s.ages
     // Captured before the walk: whatever changes from here on is replayed next time.
     let stamp: Option<Stamp> = if s.uses_index() { journal_now(s.root) } else { .None }
     let planned: Option<Planned> = match stamp { .Some(now) => s.plan(now), .None => .None }
     tell(out, .Index { how: if planned is .Some(_) { "incremental" } else if stamp is .Some(_) { "full" } else { "off" } })
     let repos = Map.new<Vec<u8>, bool>()
+    let changed: Vec<Fresh> = []
     let (start, walked) = match planned {
         .Some(p) => {
             for r in p.plan.repos { repos.insert(r.clone(), true) }
+            changed = p.changed.clone()
             (Start.Changes(p.plan.clone()), p.walked)
         },
         .None => (Start.Tree(s.root.clone()), now_secs()),
@@ -86,7 +88,6 @@ priv fn ScanThread.run(move t: ScanThread)
     let next_id: u64 = 0
     let hits = Map.new<Vec<u8>, Entry>()
     let ids: Vec<u64> = [] // of `hits`, in the same order
-    let changed: Vec<Fresh> = []
     while true {
         let ev = try { inner.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move ev {
@@ -119,13 +120,12 @@ priv fn ScanThread.run(move t: ScanThread)
     std.sync.Channel.release(move inner)
     // Written before `Done` is passed on: the caller may exit right after.
     repos.retain({ dir, _ => there(join(dir, ".git")) })
+    let checkouts = sorted_paths(repos)
     if stamp is .Some(at) && s.index_file() is .Some(file) {
-        let folders = [f.path.clone() for f in changed]
-        folders.sort_by { a, b => order(a, b) }
-        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: hits.clone(), repos: sorted_paths(repos), changed: folders })
+        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: hits.clone(), repos: checkouts.clone(), changed: changed.clone() })
     }
-    let ages = Ages.new(move changed)
-    if s.recent is .Some(_) {
+    let ages = Ages.new(s.root, move changed, checkouts)
+    if s.ages {
         let paths = hits.keys_view()
         for i in 0..paths.len() {
             let (e, dir) = match (hits.lookup(paths[i]), parent(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
@@ -133,7 +133,7 @@ priv fn ScanThread.run(move t: ScanThread)
             if mtime != e.mtime { tell(out, .Known { id: ids[i], path: paths[i].clone(), sig: e.sig, bytes: e.bytes, mtime }) }
         }
     }
-    if s.worktrees { report_worktrees(s, sorted_paths(repos), mut ages, next_id, out) }
+    if s.worktrees { report_worktrees(s, checkouts, mut ages, next_id, out) }
     tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
     std.sync.Sink.release(move out)
 }

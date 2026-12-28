@@ -19,7 +19,7 @@ pub struct Plan {
     deep: Vec<Vec<u8>>,
     /// folders that have, or had, a `.git` in them
     repos: Vec<Vec<u8>>,
-    /// folders that may hold a file that was changed lately
+    /// folders to ask again for their newest file
     look: Vec<Vec<u8>>,
 }
 
@@ -70,6 +70,24 @@ pub fn touched(hits: Map<Vec<u8>, Entry>, root: [u8], changes: Vec<Change>) -> M
         let dir = c.path.view_of()[0..up_from(c.path, c.path.len())]
         if out.index_of_slice_opt(dir) is .Some(_) || nearest(hits, root, dir) is .Some(_) { continue }
         out.insert(dir.to_vec(), true)
+    }
+    out
+}
+
+/// What the index knows about the newest file of each folder, without what may no longer hold: the
+/// folders that `plan` walks or looks at are asked again, and the others are gone. `known` is sorted.
+pub fn still_known(known: Vec<Fresh>, plan: Plan, changes: Vec<Change>) -> Vec<Fresh> {
+    let look = Map.new<Vec<u8>, bool>()
+    for d in plan.look { look.insert(d.clone(), true) }
+    let stale = [c.path.clone() for c in changes if c.flags & GONE != 0]
+    for list in [plan.deep.clone(), plan.new_hits.clone()] { for p in list { stale.push(p.clone()) } }
+    let tops = topmost(move stale)
+    let out: Vec<Fresh> = []
+    let at: u64 = 0 // of the first of `tops` that is not before the folder
+    for f in known {
+        while at < tops.len() && order(tops[at], f.path) is .Less && !within(f.path, tops[at]) { at += 1 }
+        let below_one = at < tops.len() && within(f.path, tops[at])
+        if !below_one && !look.contains(f.path) { out.push(f.clone()) }
     }
     out
 }

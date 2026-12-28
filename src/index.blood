@@ -4,8 +4,9 @@
 /// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the volume's
 /// journal UUID, the journal event id captured *before* the walk, the time of the last full walk
 /// and the root; then one `mount \t path` line per mount point below the root and one
-/// `bytes \t mtime \t signature \t path` line per folder. Scans that look for git worktrees also
-/// remember where the repositories are, and scans for the TUI where files were changed lately.
+/// `bytes \t mtime \t signature \t path` line per folder. For the ages of projects it also
+/// remembers where the repositories are (`repo \t path`), and when the newest file of each folder
+/// was changed (`changed \t mtime \t path`).
 /// It is used only when the UUID and the mount points match, the last full walk is less than 3
 /// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
 /// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
@@ -13,7 +14,7 @@
 namespace varney
 
 priv const MAX_AGE_SECS: i64 = 259_200
-priv const MAGIC: str = "purgeon-index\t3"
+priv const MAGIC: str = "purgeon-index\t4"
 
 pub struct Index {
     stamp: Stamp,
@@ -22,8 +23,8 @@ pub struct Index {
     root: Vec<u8>,
     hits: Map<Vec<u8>, Entry>,
     repos: Vec<Vec<u8>>,
-    /// folders with a file that was changed lately
-    changed: Vec<Vec<u8>>,
+    /// the folders with files in them, sorted
+    changed: Vec<Fresh>,
 }
 
 pub fn Scan.uses_index(s: Scan) -> bool {
@@ -47,7 +48,7 @@ priv fn Scan.fingerprint(s: Scan) -> u64 {
     for e in s.what.excludes { h = mix_bytes(h, "-E $e") }
     for e in s.what.ignored { h = mix_bytes(h, "-I $e") }
     h = mix_bytes(h, "${s.what.exclude_hidden} ${s.what.include_sensitive} ${s.what.home_library}")
-    mix_bytes(h, "${s.worktrees} ${s.recent ?? 0}")
+    mix_bytes(h, "${s.worktrees} ${s.ages}")
 }
 
 pub fn Scan.index_file(s: Scan) -> Option<Vec<u8>> {
@@ -72,13 +73,13 @@ pub fn load_index(file: [u8]) -> Option<Index> needs { std.os.Libc } {
 /// False: it is no line of an index.
 priv fn Index.take_line(mut x: Index, line: [u8]) -> bool {
     let f = fields(line, 4)
-    if f.len() >= 2 && one_of(f[0], ["mount", "repo", "changed"]) {
-        let path = line[f[0].len() + 1..].to_vec()
-        match text(f[0]) {
-            "mount" => x.stamp.mounts.push(path),
-            "repo" => x.repos.push(path),
-            _ => x.changed.push(path),
-        }
+    if f.len() == 3 && same(f[0], "changed") {
+        let .Some(newest) = decimal(f[1]) else { return false }
+        x.changed.push(Fresh { path: f[2].clone(), newest: newest.to_i64() })
+        return true
+    }
+    if f.len() == 2 && one_of(f[0], ["mount", "repo"]) {
+        if same(f[0], "mount") { x.stamp.mounts.push(f[1].clone()) } else { x.repos.push(f[1].clone()) }
         return true
     }
     if f.len() != 4 { return false }
@@ -101,7 +102,7 @@ pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
     out.push_bytes(x.root)
     out.push_str("\n")
     let fits = true
-    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone()), ("changed", x.changed.clone())] {
+    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone())] {
         for p in list {
             // a mount point that does not fit never matches: a full walk
             if kind != "mount" && !fits_a_field(p) { fits = false }
@@ -109,6 +110,11 @@ pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
             out.push_bytes(p)
             out.push_str("\n")
         }
+    }
+    for f in writable(x.changed) {
+        out.push_str("changed\t${f.newest}\t")
+        out.push_bytes(f.path)
+        out.push_str("\n")
     }
     for p in x.hits.keys_view() {
         let .Some(e) = x.hits.lookup(p) else { continue }
@@ -122,7 +128,27 @@ pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
     let _ = try { write_whole(file, out)?; true } catch { std.os.Errno { .. } => false }
 }
 
-pub struct Planned { plan: Plan, walked: i64 }
+/// `changed`, sorted, with only paths that can be read back the same. Any folder can be in it, so
+/// one odd name must not cost the whole index: what is in it counts for the folder above. That is
+/// still in the same project, as the paths of all of those can be written.
+priv fn writable(changed: Vec<Fresh>) -> Vec<Fresh> {
+    let all: Vec<Fresh> = []
+    for f in changed {
+        let path = f.path.clone()
+        while !fits_a_field(path) { path = parent(path) ?? [] }
+        all.push(Fresh { path, newest: f.newest })
+    }
+    all.sort_by { a, b => order(a.path, b.path) }
+    let out: Vec<Fresh> = []
+    for f in all {
+        let n = out.len()
+        if n > 0 && same(out[n - 1].path, f.path) { out[n - 1].newest = std.num.max(out[n - 1].newest, f.newest) } else { out.push(f.clone()) }
+    }
+    out
+}
+
+/// `changed`: what the index knows about the files where nothing has changed.
+pub struct Planned { plan: Plan, changed: Vec<Fresh>, walked: i64 }
 
 /// Load the index, replay the journal since it was written, and plan the scan. None: do a full walk.
 pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
@@ -141,20 +167,17 @@ pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
         && within(library, s.root) && !same(library, s.root) { exclude.push(library.clone()) }
     let .Some(events) = replay(s.root, x.stamp.event_id, exclude, cache) else { return .None }
     let repos: Vec<Vec<u8>> = []
-    if s.worktrees {
+    if s.worktrees || s.ages {
         let all = Map.new<Vec<u8>, bool>()
         for r in x.repos { all.insert(r.clone(), true) }
         for r in changed_repos(x.hits, s.root, events) { all.insert(r.clone(), true) }
         repos = sorted_paths(all)
     }
     let look: Vec<Vec<u8>> = []
-    if s.recent is .Some(_) {
-        let all = touched(x.hits, s.root, events)
-        for d in x.changed { all.insert(d.clone(), true) }
-        for d in sorted_paths(all) { if searched(s.what, s.root, d) { look.push(d.clone()) } }
-    }
+    if s.ages { look = [d.clone() for d in sorted_paths(touched(x.hits, s.root, events)) if searched(s.what, s.root, d)] }
     let .Some(plan) = plan_from(s.what, s.root, std.mem.take(mut x.hits), events, now.mounts) else { return .None }
     plan.repos = move repos
     plan.look = move look
-    .Some(Planned { plan: move plan, walked: x.walked })
+    let changed = still_known(x.changed, plan, events)
+    .Some(Planned { plan: move plan, changed: move changed, walked: x.walked })
 }

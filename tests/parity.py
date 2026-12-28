@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parity tests: npkill 1.0 is the oracle. Each test builds a fixture, runs npkill and varney
-on it, and compares what they report and delete. The same tests as purgeon's tests/parity.rs.
+on it, and compares what they report and delete. Most tests come from purgeon's tests/parity.rs.
 
 usage: tests/parity.py PROGRAM [TEST_NAME...]
 npkill is taken from $PURGEON_NPKILL or PATH; without it the tests fail."""
@@ -96,6 +96,15 @@ class Parity(Case):
                  "n/.pytest_cache/x")
         self.assertEqual(len(self.compare("-p", "all")), 26)
         self.assertEqual(len(self.compare("-p", "python,rust")), 5)
+
+    def test_older_than_spares_projects_with_edited_files(self):
+        for p in ("active", "old"):
+            self.project(p)
+            self.file(f"{p}/src/deep/main.ts", 10)
+        self.fixture.age()
+        self.file("active/src/deep/main.ts", 11)
+        self.assertEqual(len(self.compare("-t", "node_modules")), 2)
+        self.assertEqual(list(self.compare("-t", "node_modules", "--older-than", "90")), [self.p("old/node_modules")])
 
     def test_default_ignored_and_excludes(self):
         self.project("a")

@@ -134,7 +134,7 @@ test "a repository inside a worktree counts as unsaved work" {
         s.worktrees = true
         let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
         let to = events.sink()
-        let ages = Ages.new([])
+        let ages = Ages.new(bytes(t.dir), [], [])
         report_worktrees(s, [t.b("main")], mut ages, 0, to)
         std.sync.Sink.release(move to)
         let paths = Map.new<u64, str>()

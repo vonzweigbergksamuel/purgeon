@@ -12,7 +12,7 @@ pub enum Event {
     Repo { path: Vec<u8> }
     /// A folder that may not be opened (only with `Search.repos`).
     Closed
-    /// The newest file in this folder, when it was changed lately (see `Search.changed_since`).
+    /// When the newest file in this folder was changed (only with `Search.times`).
     Changed { path: Vec<u8>, newest: i64 }
     /// A git worktree was found. `Known` and `Checked` follow.
     Worktree { id: u64, tree: Worktree }

@@ -69,14 +69,15 @@ WHAT TO FIND
   -s, --sort size|path|age|none
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
-      --older-than DAYS     Only folders whose project was last touched DAYS+ ago
+      --older-than DAYS     Only folders whose project was last changed DAYS+ ago: any
+                            file outside the build folders, or its git repository
       --limit N             Only the first N results (after sorting; not in the TUI)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
                             16 to delete, on macOS 4)
 
 OUTPUT
       --json                One JSON document (scan / delete / delete-all)
-      --ndjson              Stream one JSON event per line while scanning
+      --ndjson              One JSON event per line and folder
       --npkill-format       With --json/--ndjson: emit npkill 1.0's JSON schema
       --list                Plain text (default when not a TTY)
 
@@ -223,13 +224,13 @@ pub fn defaults(at: Setting) -> Options {
                 home_library: std.path.join(at.home, "Library"),
                 no_size: false,
                 repos: false,
-                changed_since: .None,
+                times: false,
             },
             threads: std.num.min(at.cpus, 6u64),
             cache: cache.clone(),
             no_cache: false,
             no_index: false,
-            recent: .None,
+            ages: false,
             worktrees: false,
         },
         paths: [],
@@ -345,9 +346,9 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
         o.scan.no_cache = true
     }
     if o.mode is .Tui && !at.interactive { o.mode = .Scan }
+    o.scan.ages = o.mode is .Tui | .Scan | .DeleteAll
     if o.mode is .Tui {
         if o.limit is .Some(_) { fail Usage { message: "--limit works with scan and delete-all, not in the TUI" } }
-        o.scan.recent = .Some(std.num.max(std.num.min(o.older_than_days ?? 0, MOST_DAYS) * 86400, RECENT_SECS))
         if o.targets_from is .Default {
             // The first step of the TUI shows everything there is, and starts with the default.
             o.scan.what.targets = profile_targets("all")
@@ -370,8 +371,6 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
 
 /// More threads than this do not help anywhere.
 priv const MOST_THREADS: u64 = 256
-/// Older than the clock itself; keeps the seconds within a number.
-pub const MOST_DAYS: u64 = 100_000_000
 
 pub fn target_names(targets: Vec<Target>) -> str { std.text.join([t.name.clone() for t in targets], ",") }
 

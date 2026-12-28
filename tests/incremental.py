@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Incremental rescans through the real macOS change journal (FSEvents): after each kind of
 change, a rescan that uses the index must give exactly what a fresh `--no-cache` walk gives.
-macOS only: Linux has no journal, and the index is off there. The same tests as purgeon's
+macOS only: Linux has no journal, and the index is off there. Most come from purgeon's
 tests/incremental.rs.
 
 usage: tests/incremental.py PROGRAM [TEST_NAME...]"""
@@ -277,6 +277,48 @@ class Incremental(Case):
         safe("✓ rescanned in", "in 1 of 1 folder will be deleted")
         # both are in the index now
         safe("✓ rescanned in", "in 1 of 1 folder will be deleted")
+
+    def test_ages_come_from_the_index_and_from_edited_files(self):
+        fx = self.fx("inc-ages")
+        for p in ("a", "b", "c", "moved", "repo/d"):
+            fx.project(p)
+            fx.file(f"{p}/src/deep/x.js", 10)
+        fx.git("repo", "init", "-q")
+        fx.age()
+        fx.file("a/src/deep/x.js", 11)
+        fx.file("moved/src/deep/x.js", 11)
+
+        def young(index):
+            j, _ = fx.json("scan", "-s", "path")
+            self.assertEqual(j["index"], index)
+            return [os.path.relpath(r["path"], fx.work).removesuffix("/node_modules")
+                    for r in j["results"] if r["age_days"] == 0]
+
+        self.assertEqual(young("full"), ["a", "moved"])
+        self.assertEqual(young("incremental"), ["a", "moved"])  # from the index
+        fx.file("b/src/deep/x.js", 11)
+        os.rename(fx.p("moved"), fx.p("new-name"))
+        fx.file("repo/.git/logs/HEAD")
+        for _ in range(2):  # from the journal, then from the index
+            self.assertEqual(young("incremental"), ["a", "b", "new-name", "repo/d"])
+        os.remove(fx.p("b/src/deep/x.js"))
+        os.utime(fx.p("b/src/deep"), (0, 0))
+        self.assertEqual(young("incremental"), ["a", "new-name", "repo/d"])
+
+    def test_an_index_of_an_older_varney_is_ignored(self):
+        fx = self.base("inc-format")
+        fx.age()
+        self.prime(fx)
+        file, = index_files(fx)
+        head, body = read_index(file)
+        self.assertEqual(head[:2], ["purgeon-index", "4"])
+        # Version 3 named the folders with lately changed files, without the time.
+        head[1] = "3"
+        write_index(file, head, body + f"changed\t{fx.work}/a\n")
+        self.assertEqual(self.scan(fx)["index"], "full")
+        self.assertEqual(read_index(file)[0][1], "4")
+        write_index(file, read_index(file)[0], body + f"changed\t{fx.work}/a\n")  # not a line of version 4
+        self.assertEqual(self.scan(fx)["index"], "full")
 
 
 if __name__ == "__main__":

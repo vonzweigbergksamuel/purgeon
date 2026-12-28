@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box tests of the program: the command line, the JSON, every rule for deleting, the
-background process, Ctrl-C and the TUI. The same tests as purgeon's tests/cli.rs.
+background process, Ctrl-C and the TUI. Most tests come from purgeon's tests/cli.rs.
 
 usage: tests/cli.py PROGRAM [TEST_NAME...]"""
 import os, shlex, shutil, signal, subprocess, tempfile, time, unittest
@@ -215,6 +215,40 @@ class Cli(Case):
         j, _ = fx.json("scan", "-t", "node_modules", "-s", "age")
         self.assertEqual(order(j)[0], old)
 
+    def test_an_edited_source_file_makes_a_project_young(self):
+        fx = self.fx("age-edited")
+        active, old = fx.project("active"), fx.project("old")
+        fx.file("active/src/deep/main.ts", 10)
+        fx.age()
+        j, _ = fx.json("scan")
+        self.assertEqual([r["age_days"] > 2000 for r in j["results"]], [True, True])
+        fx.file("active/src/deep/main.ts", 11)  # the times of its folders stay as they were
+        j, _ = fx.json("scan", "-s", "path")
+        self.assertEqual(order(j), [active, old])
+        self.number(j["results"][0]["age_days"], 0)
+        self.assertGreater(j["results"][1]["age_days"], 2000)
+        filter_ = "--older-than", "90"
+        j, _ = fx.json("scan", *filter_)
+        self.assertEqual(paths(j["results"]), [old])
+        out = fx.run("scan", "--ndjson", *filter_).stdout
+        self.assertEqual([parse(line).get("path") for line in out.splitlines()], [old, None])
+        j, _ = fx.json("delete-all", "-y", *filter_)
+        self.assertEqual(paths(j["deleted"]), [old])
+        self.assertTrue(exists(active))
+
+    def test_activity_in_the_repository_makes_its_projects_young(self):
+        fx = self.fx("age-git")
+        fx.project("repo/packages/a")
+        old = fx.project("other")
+        fx.git(fx.dir("repo"), "init", "-q")
+        fx.age()
+        fx.file("repo/.git/logs/HEAD")
+        j, _ = fx.json("scan", "--older-than", "90")
+        self.assertEqual(paths(j["results"]), [old])
+        # also when the search starts below the repository
+        j, _ = fx.json("scan", fx.p("repo/packages"), "--older-than", "90")
+        self.assertEqual(j["results"], [])
+
     def test_json_schema_scan(self):
         fx = self.fx("schema")
         fx.project("a", 1, 1)
@@ -230,14 +264,14 @@ class Cli(Case):
             self.assertIn(k, r)
         self.assertEqual(r["target"], "node_modules")
 
-    def test_ndjson_streams_one_valid_object_per_line(self):
+    def test_ndjson_prints_one_valid_object_per_line(self):
         fx = self.fx("ndjson")
-        for i in range(5):
-            fx.project(f"p{i}", 1, 1)
-        out = fx.run("scan", "-t", "node_modules", "--ndjson")
+        want = [fx.project(f"p{i}", 1, 1) for i in range(5)]
+        out = fx.run("scan", "-t", "node_modules", "--ndjson", "-s", "path", "--limit", "4")
         lines = [parse(line) for line in out.stdout.splitlines()]
-        self.assertEqual([line["event"] for line in lines], ["result"] * 5 + ["done"])
-        self.number(lines[5]["count"], 5)
+        self.assertEqual([line["event"] for line in lines], ["result"] * 4 + ["done"])
+        self.assertEqual([line["path"] for line in lines[:4]], want[:4])
+        self.number(lines[4]["count"], 4)
 
     def test_text_output_when_not_a_tty(self):
         fx = self.fx("text")
@@ -284,6 +318,7 @@ class Cli(Case):
         self.assertTrue(exists(b) and exists(fx.p("a/package.json")))
         self.number(j["freed_bytes"], size)
         self.assertEqual(paths(j["deleted"]), [a])
+        self.assertIsNone(j["deleted"][0]["age_days"])  # the project is not searched
 
     def test_delete_accepts_relative_paths(self):
         fx = self.fx("rel")
