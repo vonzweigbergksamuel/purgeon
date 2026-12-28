@@ -259,7 +259,8 @@ pub fn tidy(at: Place, path: [u8]) needs { std.os.Libc, BulkSys } {
 }
 
 /// Delete `list` (entries of trash folders), big files first, unlocking read-only folders when
-/// needed, and say how far each got. With `count`, reports `Freed`.
+/// needed, and say how far each got. With `count`, reports `Freed`. When the user leaves, nothing
+/// has failed: a later pass might have managed, so whatever is not gone is `Open`.
 pub fn free(
     list: Vec<Doomed>, count: bool, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
@@ -278,6 +279,7 @@ pub fn free(
         let now = remove(todo, how, turns, leave, out)
         for k in 0..left.len() { states[left[k]] = now[k].clone() }
     }
+    if leave.with({ l => l.load(.SeqCst) }) { for i in 0..states.len() { if !(states[i] is .Gone) { states[i] = .Open } } }
     states
 }
 
