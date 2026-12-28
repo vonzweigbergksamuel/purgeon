@@ -1,0 +1,404 @@
+/// The TUI, without a terminal: what it shows, and what it would delete.
+namespace varney
+
+priv const NOW: i64 = 1_800_000_000
+priv const DAY: i64 = 86_400
+priv const GIB: u64 = 1_073_741_824
+priv const MIB: u64 = 1_048_576
+
+/// A TUI that has found nothing yet in /work.
+priv fn empty_tui(args: Vec<str>) -> Tui fails { Usage, Info } {
+    let at = Tree { dir: "/work/me" }.setting()
+    at.interactive = true
+    let o = parse([bytes(a) for a in args], at)?
+    o.scan.root = bytes("/work")
+    Tui.new(o, bytes("/work/me"), true, NOW)
+}
+
+/// What a scan sends for one folder.
+priv fn Tui.find(mut t: Tui, path: str, size: u64, mtime: Option<i64>) {
+    let id = t.items.len()
+    let _ = t.apply(.Found { id, path: bytes(path), sig: 0 })
+    let _ = t.apply(.Known { id, path: bytes(path), sig: 0, bytes: size, mtime })
+}
+
+/// The list over folders that do not exist: paths below /work, and their sizes.
+priv fn tui(found: Vec<(str, u64)>) -> Tui fails { Usage, Info } {
+    let t = empty_tui([])?
+    t.step = .List
+    for (path, size) in found { t.find("/work/$path", size, .Some(NOW - 40 * DAY * t.items.len().to_i64())) }
+    for it in t.items { t.chosen[it.of] = true }
+    t.scanning = false
+    t.resort()
+    t
+}
+
+/// The folder with this number is a git worktree.
+priv fn Tui.make_tree(mut t: Tui, id: u64, work: Checked) {
+    let tree = Worktree { path: t.items[id].path.clone(), repo: bytes("/work/.git"), branch: .Some("fix/räk"), mtime: t.items[id].mtime }
+    let _ = t.apply(.Worktree { id, tree })
+    let _ = t.apply(.Checked { id, work: work.clone() })
+    t.chosen[t.items[id].of] = true
+    t.resort()
+}
+
+priv fn Tui.press(mut t: Tui, keys: str) { t.handle_keys(bytes(keys)) }
+
+/// A line without its styling, and whether only styling was in it.
+priv fn plain_line(line: str) -> (str, bool) {
+    let parts = std.text.split(line, "\u{1B}")
+    let (out, clean) = (parts[0].clone(), true)
+    for i in 1..parts.len() {
+        let end = parts[i].find("m") ?? 0
+        if !parts[i].starts_with("[") || end == 0 { clean = false; continue }
+        out = "$out${parts[i][end + 1..]}"
+    }
+    (out, clean)
+}
+
+/// Does it hold a control character?
+priv fn steers(s: str) -> bool {
+    for c in std.text.chars(s) { if c < 0x20 || (c >= 0x7f && c < 0xa0) { return true } }
+    false
+}
+
+priv fn Tui.screen(mut t: Tui, rows: u64, cols: u64) -> str {
+    std.text.join([plain_line(l).0.clone() for l in t.frame(rows, cols)], "\n")
+}
+
+priv fn Tui.under_cursor(t: Tui) -> str {
+    match t.current() { .Some(id) => text(below(t.items[id].path, "/work")), .None => "" }
+}
+
+priv fn in_order(move ids: Vec<u64>) -> Vec<u64> { ids.sort(); ids }
+
+/// What the question on screen is about.
+priv fn Tui.asked(t: Tui) -> Vec<u64> { if t.prompt is .Confirm(batch) { [r.id for r in batch] } else { [] } }
+
+/// The unsaved work that a yes would agree to lose.
+priv fn Tui.agreed(t: Tui) -> str {
+    if t.prompt is .Confirm(batch) && batch.len() == 1 && batch[0].grounds is .Worktree { agreed } { agreed.clone() ?? "nothing" } else { "no question" }
+}
+
+priv fn found() -> Vec<(str, u64)> { [
+    ("me/shop/node_modules", 3 * GIB),
+    ("räksmörgås/node_modules", 200 * MIB),
+    ("ra\u{308}ka/.next", 90 * MIB),
+    ("日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules", 7 * MIB),
+    ("evil\u{1B}[2J\u{202E}\n/node_modules", 5000),
+    ("node_modules", 10),
+    ("emoji 🎉🎉/storybook-static", 0),
+] }
+
+/// The TUI in one of many states.
+priv fn changed(n: u64) -> Tui fails { Usage, Info } {
+    let t = tui(found())?
+    t.make_tree(3, .Unsaved("git\u{1B}"))
+    match n {
+        1 => { t.step = .Types },
+        2 => { t.step = .Types; t.scanning = true },
+        3 => { t.step = .Types; t.at_type = .Group(1) },
+        4 => { t.step = .Amount },
+        5 => { t.step = .Amount; t.press("u") },
+        6 => t.press("tttt"),
+        7 => t.press("a "),
+        8 => t.press("?"),
+        9 => t.press("/räk"),
+        10 => t.press("/no such folder"),
+        11 => t.press("sG"),
+        12 => {
+            t.items[0].status = .Deleting
+            t.items[0].freed = GIB
+            t.items[1].status = .Deleted
+            t.items[2].status = .Pending
+            t.items[3].status = .Failed("Permission denied (os error 13)")
+            t.items[4].risk = .Some("for a test")
+        },
+        13 => { t.scanning = true; for i in 0..t.items.len() { t.items[i].bytes = .None } },
+        14 => { t.items = []; t.trees = []; t.resort() },
+        _ => (),
+    }
+    t
+}
+
+test "every screen fits every terminal" {
+    let widths: Vec<u64> = [20, 43, 44, 59, 60, 71, 72, 80, 99, 100, 130, 200]
+    for w in 1..14u64 { widths.push(w) }
+    for n in 0..15u64 {
+        let state = changed(n)?
+        for color in [true, false] {
+            for rows in [1u64, 2, 3, 5, 8, 12, 15, 16, 21, 22, 24, 40] {
+                for cols in widths {
+                    let t = state.clone()
+                    t.color = color
+                    let lines = t.frame(rows, cols)
+                    assert lines.len() <= rows
+                    for l in lines {
+                        let (shown, clean) = plain_line(l)
+                        assert clean && columns(shown) <= cols && !steers(shown)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the row under the cursor is always on screen" {
+    let many: Vec<(str, u64)> = [("p${i / 10}${i % 10}/target", 99 - i) for i in 0..50u64]
+    for rows in [5u64, 10, 24] {
+        let t = tui(many)?
+        for keys in ["G", "k", "u", "j", "g", "\u{4}", "\u{1B}[6~", "\u{1B}[5~", "\u{1B}[F", "\u{1B}[H"] {
+            let _ = t.screen(rows, 80)
+            t.press(keys)
+            let row = ""
+            for l in std.text.split(t.screen(rows, 80), "\n") { if l.starts_with("▸") { row = l.clone() } }
+            assert row.contains(t.under_cursor().replace("/target", ""))
+        }
+    }
+}
+
+test "the screen says what space will do" {
+    let t = tui(found())?
+    let s = t.screen(24, 100)
+    assert s.contains("space delete this") && s.contains("~/shop/node_modules")
+    t.press("tt")
+    let s = t.screen(24, 100)
+    assert s.contains("space delete 2 selected") && s.contains("● 2 selected, 3.2 GB")
+    t.press(" ")
+    let s = t.screen(24, 100)
+    assert s.contains("Delete 2 folders (3.2 GB)?") && s.contains("shop") && s.contains("räksmörgås")
+    assert !s.contains("storybook") // only what will be deleted
+    t.press("n")
+    assert t.orders.is_empty() && !t.items.any({ i => !(i.status is .Idle) })
+    assert t.selected_ids().len() == 2 // cancelling keeps the selection
+
+    let t = tui([("p${i / 10}${i % 10}/target", MIB) for i in 0..50u64])?
+    t.press("a ")
+    let s = t.screen(24, 80)
+    let listed: u64 = 0
+    for l in std.text.split(s, "\n") { if l.contains(" target ") { listed += 1 } }
+    assert listed > 5 && s.contains("… and ${50 - listed} more, ${50 - listed}.0 MB")
+}
+
+test "while searching the cursor stays with its folder" {
+    let t = empty_tui(["--dry-run"])?
+    t.step = .List
+    for (path, size) in [("small/target", 1u64), ("big/target", 100u64), ("huge/target", 1000u64)] {
+        t.find("/work/$path", size, .None)
+        t.chosen[t.items[0].of] = true
+        t.resort()
+        assert t.under_cursor() == "small/target"
+    }
+    // So space deletes what it was aimed at, however the list moves meanwhile.
+    t.press(" ")
+    assert [i.status is .Deleting for i in t.items] == [true, false, false]
+    assert t.orders.len() == 1 && t.orders[0].requests.len() == 1 && t.orders[0].sizes == [1]
+}
+
+test "the filter takes any letter and the arrows still move" {
+    let t = tui(found())?
+    t.press("/RÄKx\u{7F}")
+    assert t.filter == "RÄK" && t.under_cursor() == "räksmörgås/node_modules"
+    t.press("\u{7F}\u{7F}\u{7F}node\u{1B}[B")
+    assert t.prompt is .Filter(_)
+    assert t.under_cursor() == "日本語プロジェクト/a/very/long/way/down/to/the/日本語/node_modules"
+    t.press("\r")
+    assert t.prompt is .None && t.order.len() == 5
+    t.press("\u{1B}")
+    assert t.filter.is_empty() && t.step is .List
+    t.press("\u{1B}")
+    assert t.step is .Amount
+}
+
+/// The row under the cursor, with its styling.
+priv fn Tui.cursor_row(mut t: Tui) -> str {
+    for l in t.frame(24, 100) { if l.contains("▸") { return l.clone() } }
+    ""
+}
+
+test "the bar keeps its color under the cursor" {
+    let t = tui(found())?
+    assert t.cursor_row().contains("\u{1B}[45;7m█")
+    t.items[0].status = .Deleting
+    t.items[0].freed = 2 * GIB
+    assert t.cursor_row().contains("\u{1B}[42;7m█")
+    t.items[0].status = .Idle
+    t.step = .Types
+    t.at_type = .One(t.type_number(.Named("node_modules")))
+    assert t.cursor_row().contains("\u{1B}[45;7m█")
+    t.press(" ")
+    assert t.cursor_row().contains("\u{1B}[100;7m█") // not chosen
+    t.color = false
+    t.press(" ")
+    assert t.cursor_row().contains("\u{1B}[7m█") // NO_COLOR
+}
+
+test "text is cut by columns" {
+    assert columns("a\u{308}日🎉") == 5
+    assert cut_left("abc日本", 5) == "…日本" && cut_left("abc日本", 4) == "…本"
+    assert cut_right("日本abc", 4) == "日…" && cut_right("abc", 0) == ""
+    for (part, whole, full, rest) in [(1u64, 1_000_000u64, "▏", 3u64), (9u64, 9u64, "████", 0u64), (0u64, 0u64, "", 4u64)] {
+        let b = bar(part, whole, 4)
+        assert b.full == full && b.rest == rest
+    }
+    let said = [age_text(NOW - d * DAY, NOW) for d in [0i64, 1, 59, 60, 729, 730]]
+    assert said == ["today", "1 day", "59 days", "2 months", "24 months", "2 years"]
+}
+
+test "one read may hold many keys" {
+    assert parse_keys(bytes("/zz-\r \u{1B}[A\u{1B}OB\u{1B}[3~é")) == [
+        .Char('/'), .Char('z'), .Char('z'), .Char('-'), .Char('\r'), .Char(' '), .Up, .Down, .Delete, .Char('é'),
+    ]
+    assert parse_keys([0x1b]) == [.Esc] && parse_keys(bytes("\u{1B}[99;5u")).is_empty()
+}
+
+test "step 1 starts with the default chosen" {
+    let t = empty_tui([])?
+    t.scanning = false
+    for (path, size) in [("/a/node_modules", 100u64), ("/a/.next", 200u64), ("/b/target", 400u64)] { t.find(path, size, .None) }
+    let s = t.screen(24, 100)
+    for row in [
+        "▼ ● Default ", "├─ ● .next ", "└─ ● node_modules ", "○ Worktrees ", "▼ ○ Other languages", "└─ ○ target ",
+        "300 B in 2 folders chosen", "enter next",
+    ] { assert s.contains(row) }
+    t.press("j jjj ") // one type less, and one from outside the default
+    let s = t.screen(24, 100)
+    for row in ["▼ ◐ Default ", "├─ ○ .next ", "● Other languages", "500 B in 2 folders chosen"] { assert s.contains(row) }
+    t.press("\u{1B}[D") // folded, the group still counts
+    let s = t.screen(24, 100)
+    assert s.contains("▶ ● Other languages") && !s.contains(" target ")
+    t.press("aa")
+    assert !t.any_chosen()
+    t.press("\r")
+    assert t.step is .Types // nothing chosen: nowhere to go
+    t.press("a\r")
+    assert t.step is .Amount
+    t.press("\u{1B}")
+    assert t.step is .Types && !t.quitting
+}
+
+test "enter enter asks about exactly the safe folders" {
+    let t = tui([
+        ("new/node_modules", 1), ("old/node_modules", 2), ("risky/node_modules", 4), ("saved", 8), ("saved/node_modules", 7),
+        ("unsaved", 16), ("unsaved/node_modules", 15), ("unchecked", 32), ("undated/node_modules", 64),
+    ])?
+    t.items[2].risk = .Some("for a test")
+    t.items[8].mtime = .None
+    t.make_tree(3, .Saved)
+    t.make_tree(5, .Unsaved("1 file not committed"))
+    t.make_tree(7, .Checking)
+    assert in_order(t.preset(.Safe)) == [1, 3, 6] && in_order(t.preset(.Unsafe)) == [0, 1, 3, 5, 7, 8]
+
+    t.step = .Types
+    t.scanning = true
+    t.press("\r\r")
+    assert t.step is .Amount // not before everything is found and checked
+    t.scanning = false
+    t.press("\r")
+    assert t.prompt is .None // first the checklist
+    assert in_order(t.selected_ids()) == [1, 3, 6] && in_order(t.order.clone()) == [1, 3, 6]
+    // largest first: unsaved/node_modules, saved, old/node_modules
+    t.press(" j ") // space only chooses
+    assert t.selected_ids() == [1]
+    t.press("k ") // and chooses again
+    assert in_order(t.selected_ids()) == [1, 6]
+    let s = t.screen(24, 100)
+    assert s.contains("17 B in 2 of 3 folders will be deleted") && s.contains("enter delete 2 ")
+    t.press("\r")
+    assert in_order(t.asked()) == [1, 6]
+    t.press("n")
+    assert in_order(t.selected_ids()) == [1, 6] // no: back to the checklist
+    t.press("aa\r")
+    assert t.prompt is .None && t.orders.is_empty() // nothing chosen
+
+    for keys in ["\u{1B}u\r", "\u{1B}", "u\r"] { t.press(keys) }
+    assert in_order(t.asked()[0..2].to_vec()) == [5, 7] // what loses work goes first
+    assert t.screen(24, 100).contains("2 folders have unsaved work") && t.screen(10, 40).contains("2 folders have unsaved work")
+    // Manual starts from nothing selected, or its space would delete all of these.
+    for keys in ["n", "\u{1B}", "m"] { t.press(keys) }
+    assert t.only is .None && t.order.len() == 8 && t.selected_ids().is_empty()
+}
+
+test "a yes only agrees to what the question said" {
+    let t = tui([("a", 1)])?
+    t.make_tree(0, .Checking)
+    t.press(" ")
+    assert t.agreed() == "nothing" // nobody knows yet what would be lost
+    assert t.screen(24, 100).contains("not checked yet, kept if there is any")
+    // git answers while the question is open: neither the question nor the yes changes
+    let _ = t.apply(.Checked { id: 0, work: .Unsaved("3 files not committed") })
+    assert t.agreed() == "nothing"
+    t.press("n ")
+    assert t.agreed() == "3 files not committed" && t.screen(24, 100).contains("Unsaved work: 3 files not committed.")
+    t.press("y")
+    assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: .Some("3 files not committed") }
+}
+
+test "a build folder with an unsaved worktree in it is asked about" {
+    let t = tui([("old", 1), ("app/build", 10), ("app/build/site", 4)])?
+    t.make_tree(2, .Unsaved("1 file not committed"))
+    assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 1] // the worktree goes along
+    t.press("g ")
+    assert t.asked() == [1] // one folder, but not without a question
+    assert t.screen(24, 100).contains("1 file not committed in worktree site")
+    t.press("n")
+    let _ = t.apply(.Checked { id: 2, work: .Saved })
+    assert t.preset(.Safe) == [1]
+    t.goes(1, .Deleted)
+    assert t.items[2].status is .GoneAlong
+}
+
+test "unsaved work is never deleted without a question" {
+    let t = tui([("tree", 10), ("tree/node_modules", 9)])?
+    t.make_tree(0, .Unsaved("x"))
+    for keys in ["g ", "gt "] {
+        t.press(keys)
+        assert t.asked() == [0]
+        t.press("n")
+    }
+    t.press("a ")
+    let s = t.screen(24, 100)
+    assert s.contains("Delete ") && s.contains("(10 B)?") // its node_modules goes along: counted once
+    t.press("n")
+    assert t.orders.is_empty()
+    t.goes(1, .Deleted)
+    assert t.items[0].bytes == .Some(1) // smaller without its node_modules
+    t.items[1].status = .Idle
+    t.goes(0, .Pending)
+    assert t.items[1].status is .GoneAlong
+}
+
+test "progress only counts what can still come" {
+    let t = tui([("a/target", 100), ("b/target", 1000), ("c", 50), ("c/x", 9)])?
+    t.make_tree(2, .Saved)
+    for i in 0..3u64 { t.items[i].status = .Deleting }
+    assert t.deleting() == 3 && t.freed() == 0 && t.goal() == 1150
+    let _ = t.apply(.Freed { id: 1, bytes: 10 })
+    let _ = t.apply(.Deleted { id: 1, trouble: .Some("Permission denied") })
+    assert t.deleting() == 2 && t.freed() == 10 && t.goal() == 160
+    let _ = t.apply(.Freed { id: 2, bytes: 60 }) // more than was measured
+    let _ = t.apply(.Deleted { id: 2, trouble: .None })
+    assert t.deleting() == 1 && t.freed() == 70 && t.goal() == 170
+    assert t.items[3].status is .GoneAlong
+}
+
+test "filters from the command line hold in the TUI" {
+    let t = empty_tui(["--min-size", "100", "--older-than", "30"])?
+    let ago = [30i64, 30, 29]
+    for i in 0..3u64 { t.find("/$i/node_modules", if i == 1 { 99 } else { 100 }, .Some(NOW - ago[i] * DAY)) }
+    t.find("/3/node_modules", 100, .None)
+    assert t.preset(.Unsafe) == [0]
+    t.goes(0, .Deleted)
+    t.items[0].mtime = .Some(NOW)
+    assert t.visible(0) // a deleted folder stays in the list
+}
+
+test "worktrees in hidden home folders are offered unless apps need them" {
+    for (path, worktree_too) in [
+        (".agents/worktrees/a", false), (".vscode/extensions/a", true), (".tool/lib/node_modules/a", true),
+        (".x/Some.app/a", true), (".config/a", true), ("Library/a", true),
+    ] {
+        assert risk_reason("/home/me/$path", "/home/me") is .Some(_)
+        assert worktree_risk("/home/me/$path", "/home/me") is .Some(_) == worktree_too
+    }
+}

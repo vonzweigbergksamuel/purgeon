@@ -173,3 +173,31 @@ test "the size cache keeps what other scans measured" {
         assert load_sizes(.None).len() == 0
     }
 }
+
+/// A tree of its own below this one.
+fn Tree.sub(t: Tree, name: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(t.p(name))?
+    Tree { dir: t.p(name) }
+}
+
+fn Tree.rename(t: Tree, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.rename(t.p(from), t.p(to))? }
+
+/// What a tree of `profiles` is searched for.
+fn Tree.what(t: Tree, profiles: str) -> Search fails { Usage, Info } { t.options(["-p", profiles.clone()])?.scan.what }
+
+/// Run a program that has to succeed.
+fn must(program: str, args: Vec<str>) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0 }
+}
+
+/// git without anything from the user's own configuration that a commit needs.
+fn Tree.git(t: Tree, rel: str, args: Vec<str>) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let all: Vec<str> = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-C", t.p(rel)]
+    for a in args { all.push(a.clone()) }
+    must("git", all)?
+}
+
+fn got<T: ?Discard>(move o: Option<T>) -> T fails { NotFound } { (move o).get()? }

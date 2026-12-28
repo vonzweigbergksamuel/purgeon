@@ -54,7 +54,7 @@ test "a trash folder swapped for a symlink redirects nothing" {
     }
 }
 
-priv fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
+fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     match check_deletable(targets, Request { id: 0, path: t.b(rel), grounds: grounds.clone() }) { .Ok(_) => .None, .Err(no) => .Some(no) }
 }
