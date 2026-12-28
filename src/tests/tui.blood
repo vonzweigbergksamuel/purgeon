@@ -18,7 +18,7 @@ priv fn empty_tui(args: Vec<str>) -> Tui fails { Usage, Info } {
 /// What a scan sends for one folder.
 priv fn Tui.find(mut t: Tui, path: str, size: u64, mtime: Option<i64>) {
     let id = t.items.len()
-    let _ = t.apply(.Found { id, path: bytes(path), sig: 0 })
+    let _ = t.apply(.Found { id, path: bytes(path), sig: 0, risk: place_risk(path, t.o.scan.what.home) })
     let _ = t.apply(.Known { id, path: bytes(path), sig: 0, bytes: size, mtime })
 }
 
@@ -277,6 +277,17 @@ test "step 1 starts with the default chosen" {
     assert t.step is .Types && !t.quitting
 }
 
+test "step 1 says which store and which bundle" {
+    let t = empty_tui([])?
+    t.find("/x/pnpm/store", 100, .None)
+    t.find("/x/vendor/bundle", 50, .None)
+    t.press("jj")
+    assert t.screen(24, 100).contains("the pnpm store")
+    t.press("j")
+    let s = t.screen(24, 100)
+    for row in ["○ Other languages", "○ pnpm/store ", "○ vendor/bundle ", " pnpm store ("] { assert s.contains(row) }
+}
+
 test "enter enter asks about exactly the safe folders" {
     let t = tui([
         ("new/node_modules", 1), ("old/node_modules", 2), ("risky/node_modules", 4), ("saved", 8), ("saved/node_modules", 7),
@@ -398,7 +409,7 @@ test "worktrees in hidden home folders are offered unless apps need them" {
         (".agents/worktrees/a", false), (".vscode/extensions/a", true), (".tool/lib/node_modules/a", true),
         (".x/Some.app/a", true), (".config/a", true), ("Library/a", true),
     ] {
-        assert risk_reason("/home/me/$path", "/home/me") is .Some(_)
+        assert place_risk("/home/me/$path", "/home/me") is .Some(_)
         assert worktree_risk("/home/me/$path", "/home/me") is .Some(_) == worktree_too
     }
 }

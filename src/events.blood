@@ -2,8 +2,9 @@
 namespace varney
 
 pub enum Event {
-    /// A folder was found: its number, path and size-cache signature. Its size follows.
-    Found { id: u64, path: Vec<u8>, sig: u64 }
+    /// A folder was found: its number, path, size-cache signature, and why deleting it is a risk.
+    /// Its size follows.
+    Found { id: u64, path: Vec<u8>, sig: u64, risk: Option<str> }
     /// The size of a found folder (from the walker; a scan turns it into `Known`).
     Sized { id: u64, bytes: u64 }
     /// Everything about a found folder. `mtime`: when its project was last touched.

@@ -201,11 +201,32 @@ priv fn Changes.need(mut c: Changes, p: [u8], size_too: bool) {
     c.checks.insert(p.to_vec(), before || size_too)
 }
 
+/// How many folders above a change may have a rule that looks at it: next to the folder or in it, or
+/// deeper, as in a pnpm store.
+priv fn reach_of(targets: Vec<Target>) -> u64 {
+    let deeper = targets.any({ t => t.rules.any({ r => !r.lacks.is_empty() || r.contains.any({ c => c.contains("/") }) }) })
+    if deeper { 3 } else { 2 }
+}
+
+/// The folders whose children have a rule about `../name`, where `name` is what changed in `dir`: a
+/// `vendor/bundle` belongs to a Gemfile.
+priv fn further(targets: Vec<Target>, dir: [u8], name: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for t in targets {
+        for r in t.rules {
+            let .Some(inside) = r.inside else { continue }
+            if r.next_to.any({ n => n.starts_with("../") && same(n[3..], name) }) { out.push(join(dir, inside)) }
+        }
+    }
+    out
+}
+
 /// None: do a full walk.
-priv fn changes_of(root: [u8], hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>) -> Option<Changes> {
+priv fn changes_of(targets: Vec<Target>, root: [u8], hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>) -> Option<Changes> {
     let c = Changes { checks: Map.new<Vec<u8>, bool>(), deep: [], shallow: Map.new<Vec<u8>, bool>() }
     let gone = Map.new<Vec<u8>, bool>()
     let known = hits.keys_view()
+    let reach = reach_of(targets)
     for e in events {
         let f = e.flags
         // macOS may report a mount late, after a scan that already knew the disk. It says nothing
@@ -222,7 +243,8 @@ priv fn changes_of(root: [u8], hits: Map<Vec<u8>, Entry>, events: Vec<Change>, m
         // A folder's rules look at its siblings and its children: look at the parent and
         // grandparent of every change again.
         let up = up_from(e.path, e.path.len())
-        for _ in 0..2 {
+        for dir in further(targets, e.path.view_of()[0..up], leaf(e.path) ?? []) { c.shallow.insert(dir.clone(), true) }
+        for _ in 0..reach {
             let dir = e.path.view_of()[0..up]
             if !within(dir, root) { break }
             if c.shallow.index_of_slice_opt(dir) is .None { c.shallow.insert(dir.to_vec(), true) }
@@ -253,7 +275,7 @@ priv fn topmost(move dirs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 pub fn plan_from(
     what: Search, root: [u8], move hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>,
 ) -> Option<Plan> needs { std.os.Libc, BulkSys } {
-    let .Some(c) = changes_of(root, hits, events, mounts) else { return .None }
+    let .Some(c) = changes_of(what.targets, root, hits, events, mounts) else { return .None }
     for m in mounts {
         if nearest(hits, root, m) is .Some(i) { c.need(hits.keys_view()[i], true); continue }
         hits.retain({ h, _ => !within(h, m) })

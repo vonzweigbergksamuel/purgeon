@@ -153,15 +153,17 @@ pub fn Tui.type_number(mut t: Tui, of: FolderType) -> u64 {
 /// Take in what the scan, a delete or the keyboard has to say.
 pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
     match ev {
-        .Found { id, path, sig } => {
-            let of = t.type_number(.Named(text(leaf(path) ?? [])))
-            t.add(id, of, path, risk_reason(text(path), t.o.home))
+        .Found { id, path, sig, risk } => {
+            let name = text(leaf(path) ?? [])
+            for target in t.o.scan.what.targets { if target.name == name { name = target.label(); break } }
+            let of = t.type_number(.Named(name))
+            t.add(id, of, path, risk)
             t.items[id].sig = sig
             Redraw { now: false, sort: true }
         },
         .Worktree { id, tree } => {
             let of = t.type_number(.Worktrees)
-            t.add(id, of, tree.path, worktree_risk(text(tree.path), t.o.home))
+            t.add(id, of, tree.path, worktree_risk(text(tree.path), t.o.scan.what.home))
             t.items[id].mtime = tree.mtime
             if t.items[id].tree is .None { t.trees.push(id) }
             t.items[id].tree = .Some(ItemTree { branch: tree.branch.clone(), work: .Checking })

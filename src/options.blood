@@ -47,8 +47,9 @@ USAGE
 
 WHAT TO FIND
   -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
-                            elixir, dart, haskell, zig, terraform, ... or all
-                            (default: node). `-p` alone lists them.
+                            ruby, elixir, dart, haskell, zig, terraform, xcode,
+                            expo, astro, pnpm, all (default: node).
+                            `-p` alone lists them.
   -t, --targets A,B         Exact folder names instead of profiles,
                             e.g. -t node_modules  or  -t .turbo,.next
       --node-modules        Shortcut for -t node_modules
@@ -172,7 +173,6 @@ pub struct Options {
     /// of `delete`
     paths: Vec<Vec<u8>>,
     at: Place,
-    home: str,
     targets_from: TargetsFrom,
     world: World,
     format: Format,
@@ -221,6 +221,7 @@ pub fn defaults(at: Setting) -> Options {
                 ignored: [i.clone() for i in IGNORED],
                 exclude_hidden: false,
                 include_sensitive: false,
+                home: at.home.clone(),
                 home_library: std.path.join(at.home, "Library"),
                 no_size: false,
                 repos: false,
@@ -235,7 +236,6 @@ pub fn defaults(at: Setting) -> Options {
         },
         paths: [],
         at: Place { cache: move cache, exe: at.exe.clone(), threads: .None },
-        home: at.home.clone(),
         targets_from: .Default,
         world: .Disk,
         format: .Text,

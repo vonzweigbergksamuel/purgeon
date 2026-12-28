@@ -35,6 +35,8 @@ pub struct Search {
     ignored: Vec<str>,
     exclude_hidden: bool,
     include_sensitive: bool,
+    /// `$HOME`, for what is risky there
+    home: str,
     /// `~/Library`, which is not entered without `include_sensitive`
     home_library: str,
     no_size: bool,
@@ -95,7 +97,7 @@ priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, S
     needs { std.os.Libc, BulkSys } {
     for k in plan.known {
         let id = c.next_id.fetch_add(1, .SeqCst)
-        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig })
+        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig, risk: risk_reason(k.path, what.home) })
         tell(out, .Known { id, path: k.path.clone(), sig: k.entry.sig, bytes: k.entry.bytes, mtime: k.entry.mtime })
     }
     // Something changed inside these: measure again, never from the size cache.
@@ -276,7 +278,7 @@ priv fn report_found(
     id: u64, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
 ) -> bool needs { std.os.Libc, BulkSys } {
     let sig: u64 = if what.no_size { 0 } else { signature(path) }
-    tell(out, .Found { id, path: path.to_vec(), sig })
+    tell(out, .Found { id, path: path.to_vec(), sig, risk: risk_reason(path, what.home) })
     let known: Option<u64> = .None
     if what.no_size { known = .Some(0) }
     if sig != 0 && sizes is .Some(all) {
@@ -318,7 +320,7 @@ pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Clas
     // A target whose rules fail is a normal folder. So is a git checkout with the name of a
     // build folder: it is somebody's work.
     for t in what.targets {
-        if same(name, t.name) && t.holds(dir) && !t.is_checkout(dir) { return .Found }
+        if same(name, t.name) && t.holds(dir, path) && !t.is_checkout(dir) { return .Found }
     }
     let hidden = what.exclude_hidden && name.len() > 0 && name[0] == '.'
     if hidden || one_of(name, what.ignored) { return .Skip }
@@ -327,14 +329,15 @@ pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Clas
     if app && !what.include_sensitive { .Skip } else { .Enter }
 }
 
-/// Do the rules hold for the folder with this name in `dir`?
-pub fn Target.holds(t: Target, dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+/// Do the rules hold for the folder with this name in `dir`? `path` is its whole path.
+pub fn Target.holds(t: Target, dir: std.os.DirFd, path: [u8]) -> bool needs { std.os.Libc } {
     if t.rules.is_empty() { return true }
     for r in t.rules {
         let ok = true
         for n in r.next_to { if !exists(dir, n) { ok = false } }
         for c in r.contains { if !exists(dir, "${t.name}/$c") { ok = false } }
-        if ok { return true }
+        if r.inside is .Some(up) && !(parent(path) is .Some(p) && leaf(p) is .Some(n) && same(n, up)) { ok = false }
+        if ok && (r.lacks.is_empty() || lacks(dir, t.name, r.lacks)) { return true }
     }
     false
 }
@@ -348,6 +351,27 @@ priv fn exists(dir: std.os.DirFd, rel: str) -> bool needs { std.os.Libc } {
         true
     } catch { std.os.Errno { .. } => false }
 }
+
+/// Does nothing in the folder `name` of `dir` have one of `names` in it? What cannot be read may.
+priv fn lacks(dir: std.os.DirFd, name: str, names: Vec<str>) -> bool needs { std.os.Libc } {
+    let fd = try { dir.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.zeroed(SMALL_LIST)
+    let at = std.os.DirCursor.new()
+    while true {
+        let next = try { at.next(fd, mut buf, SMALL_LIST)? } catch { std.os.Errno { .. } => return false }
+        let .Some(e) = next else { return true }
+        for n in names {
+            let inner = join(buf.view_range(e.name_off, e.name_off + e.name_len), n)
+            let gone = try { let _ = fd.fstatat_bytes(inner, std.os.AT_SYMLINK_NOFOLLOW)?; false }
+                catch { std.os.Errno { code } => code == std.os.ENOENT || code == std.os.ENOTDIR }
+            if !gone { return false }
+        }
+    }
+    false
+}
+
+priv const SMALL_LIST: u64 = 32_768
 
 pub fn one_of(name: [u8], names: Vec<str>) -> bool {
     for n in names { if same(name, n) { return true } }

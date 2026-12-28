@@ -76,7 +76,7 @@ priv fn not_built(targets: Vec<Target>, path: [u8]) -> Option<NotDeletable> need
     defer std.os.DirFd.close_quiet(move dir)
     for t in targets {
         if !same(name, t.name) { continue }
-        if !t.holds(dir) { return .Some(.RulesFail(t.describe())) }
+        if !t.holds(dir, path) { return .Some(.RulesFail(t.describe())) }
         return if t.is_checkout(dir) { .Some(.Checkout) } else { .None }
     }
     .Some(.NotTarget)

@@ -200,6 +200,41 @@ test "a rescan checks the rules of a target again" {
     }
 }
 
+test "a Gemfile two folders up makes a bundle" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = t.what("ruby")?
+        t.file("r/vendor/bundle/ruby/x.rb", 10)?
+        t.file("r/Gemfile", 10)?
+        let plan = t.replayed(what, Map.new<Vec<u8>, Entry>(), [t.ev("r/Gemfile", CREATED | A_FILE)], [])?
+        assert t.names(plan.new_hits) == "r/vendor/bundle"
+        let hits = t.index_of(what)
+        let events = t.remove("r/Gemfile")?
+        assert t.replayed(what, hits, events, [])?.known.is_empty()
+    }
+}
+
+test "a rescan sees that a pnpm store is one, or is linked to" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = t.what("pnpm")?
+        t.file("pnpm/store/v10/index/x", 10)?
+        t.file("pnpm/store/v10/files/ab/x", 10)?
+        let plan = t.replayed(what, Map.new<Vec<u8>, Entry>(), [t.ev("pnpm/store/v10/files", CREATED | IS_DIR)], [])?
+        assert t.names(plan.new_hits) == "pnpm/store"
+        let hits = t.index_of(what)
+        t.file("pnpm/store/v11/links/tool/x", 10)?
+        assert t.replayed(what, hits, t.events_of("pnpm/store/v11", CREATED), [])?.known.is_empty()
+        assert t.full(what).is_empty()
+        let events = t.remove("pnpm/store/v11/links")?
+        assert t.names(t.replayed(what, Map.new<Vec<u8>, Entry>(), events, [])?.new_hits) == "pnpm/store"
+    }
+}
+
 test "a rescan knows what a full walk leaves out" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?

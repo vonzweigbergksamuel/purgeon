@@ -20,9 +20,9 @@ pub enum TypeRow { Group(u64), One(u64) }
 /// The groups of step 1. The first one is chosen from the start.
 pub fn Tui.make_groups(mut t: Tui) {
     let all: Vec<u64> = []
-    for target in t.o.scan.what.targets.clone() { all.push(t.type_number(.Named(target.name.clone()))) }
+    for target in t.o.scan.what.targets.clone() { all.push(t.type_number(.Named(target.label()))) }
     if t.o.targets_from is .Default {
-        let default = [d.name.clone() for d in profile_targets("node")]
+        let default = [d.label() for d in profile_targets("node")]
         let node: Vec<u64> = []
         let more: Vec<u64> = []
         for k in all { if default.contains(t.types[k].name()) { node.push(k) } else { more.push(k) } }
@@ -37,7 +37,7 @@ pub fn Tui.make_groups(mut t: Tui) {
             })
         }
         t.groups.push(TypeGroup {
-            name: "Other languages", about: "Build and cache folders of Python, Rust, Java, Swift and others",
+            name: "Other languages", about: "Build and cache folders of Python, Rust, Java, Swift and others, and the pnpm store",
             types: more, open: true, solo: false, always: false,
         })
     } else {
@@ -52,7 +52,7 @@ pub fn Tui.make_groups(mut t: Tui) {
 priv fn about_type(name: str) -> str {
     let of: Vec<str> = []
     for p in profiles() {
-        if !profile_targets(p.name).any({ t => t.name == name }) { continue }
+        if !profile_targets(p.name).any({ t => t.label() == name }) { continue }
         of.push(if p.about.ends_with(" (default)") { p.about[0..p.about.len() - 10].clone() } else { p.about.clone() })
     }
     std.text.join(of, ", ")

@@ -9,8 +9,10 @@ priv const FILES: [str; 6] = [
 ]
 
 /// When the project that owns the build folder `path` was last touched, in seconds since 1970:
-/// the newest of the project folder itself, its package.json and its lockfiles.
-pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
+/// the newest of the project folder itself, its package.json and its lockfiles. A pnpm store belongs
+/// to no project: when something was last added to it.
+pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc, BulkSys } {
+    if is_pnpm_store(path) { return store_mtime(path) }
     let end = path.len()
     while end > 0 && path[end - 1] != '/' { end -= 1 }
     let newest = mtime(path[0..end])
@@ -21,6 +23,19 @@ pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
         let .Some(t) = mtime(file) else { continue }
         if newest is .Some(n) && n >= t { continue }
         newest = .Some(t)
+    }
+    newest
+}
+
+/// pnpm adds files to `v10/files/<2 letters>`: the times of the folders down to there tell.
+priv fn store_mtime(store: [u8]) -> Option<i64> needs { std.os.Libc, BulkSys } {
+    let newest: Option<i64> = .None
+    for version in paths_in(store) {
+        for part in paths_in(version) {
+            let below = paths_in(part)
+            below.push(part.clone())
+            for p in below { if lstat(p) is .Some(st) { newest = later(newest, .Some(std.sys.stat_mtime(st).sec)) } }
+        }
     }
     newest
 }

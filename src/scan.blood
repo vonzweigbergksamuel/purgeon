@@ -72,18 +72,20 @@ priv fn ScanThread.run(move t: ScanThread)
     tell(out, .Index { how: if planned is .Some(_) { "incremental" } else if stamp is .Some(_) { "full" } else { "off" } })
     let repos = Map.new<Vec<u8>, bool>()
     let changed: Vec<Fresh> = []
-    let (start, walked) = match planned {
+    let (plan, walked) = match planned {
         .Some(p) => {
             for r in p.plan.repos { repos.insert(r.clone(), true) }
             changed = p.changed.clone()
-            (Start.Changes(p.plan.clone()), p.walked)
+            (p.plan.clone(), p.walked)
         },
-        .None => (Start.Tree(s.root.clone()), now_secs()),
+        .None => (Plan { known: [], resize: [], new_hits: [], deep: [s.root.clone()], repos: [], look: [] }, now_secs()),
     }
+    let store = library_store(s.what, s.root)
+    if store is .Some(path) { plan.new_hits.push(path.clone()) }
     let sizes = if s.uses_cache() { load_sizes(s.cache) } else { Map.new<Vec<u8>, Size>() }
     let inner: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = inner.sink()
-    let walker = start_search(move start, s.what.clone(), move sizes, s.threads, to)
+    let walker = start_search(.Changes(move plan), s.what.clone(), move sizes, s.threads, to)
     let waiting = Map.new<u64, Pending>()
     let next_id: u64 = 0
     let hits = Map.new<Vec<u8>, Entry>()
@@ -93,10 +95,10 @@ priv fn ScanThread.run(move t: ScanThread)
         match move ev {
             .Changed { path, newest } => changed.push(Fresh { path, newest }),
             .Repo { path } => repos.insert(path, true),
-            .Found { id, path, sig } => {
+            .Found { id, path, sig, risk } => {
                 next_id = std.num.max(next_id, id + 1)
                 waiting.insert(id, Pending { path: path.clone(), sig })
-                tell(out, .Found { id, path: move path, sig })
+                tell(out, .Found { id, path: move path, sig, risk })
             },
             .Sized { id, bytes } => {
                 let .Some(p) = waiting.remove(id) else { continue }
@@ -122,13 +124,17 @@ priv fn ScanThread.run(move t: ScanThread)
     repos.retain({ dir, _ => there(join(dir, ".git")) })
     let checkouts = sorted_paths(repos)
     if stamp is .Some(at) && s.index_file() is .Some(file) {
-        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: hits.clone(), repos: checkouts.clone(), changed: changed.clone() })
+        let known = hits.clone()
+        // The journal is not asked about ~/Library: that store is measured every time.
+        if store is .Some(path) { let _ = known.shift_remove(path) }
+        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: move known, repos: checkouts.clone(), changed: changed.clone() })
     }
     let ages = Ages.new(s.root, move changed, checkouts)
     if s.ages {
         let paths = hits.keys_view()
         for i in 0..paths.len() {
             let (e, dir) = match (hits.lookup(paths[i]), parent(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
+            if is_pnpm_store(paths[i]) { continue } // it belongs to no project
             let mtime = ages.of(dir, e.mtime)
             if mtime != e.mtime { tell(out, .Known { id: ids[i], path: paths[i].clone(), sig: e.sig, bytes: e.bytes, mtime }) }
         }

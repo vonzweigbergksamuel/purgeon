@@ -84,7 +84,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
     } {
     busy.with { b => b.store(true, .SeqCst) } // a signal leaves like `q` does
     let demo = o.world is .Demo
-    let home: Vec<u8> = if demo { bytes(DEMO_HOME) } else { try { real(bytes(o.home))? } catch { std.os.Errno { .. } => [] } }
+    let home: Vec<u8> = if demo { bytes(DEMO_HOME) } else { try { real(bytes(o.scan.what.home))? } catch { std.os.Errno { .. } => [] } }
     let t = Tui.new(o, home, std.sys.Env.var_non_empty("NO_COLOR") is .None, now_secs())
     let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()

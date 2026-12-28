@@ -41,7 +41,7 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), writ
 ## Features
 
 - **Fast scans, faster rescans.** Folders are walked in parallel and sizes are cached. On macOS, a rescan only looks at what changed since the last one.
-- **More than `node_modules`.** Profiles for Python, Rust, Java, Swift, .NET, PHP and more. A folder must look the part: `target` only counts next to a `Cargo.toml` or `pom.xml`, for example.
+- **More than `node_modules`.** Profiles for Python, Rust, Java, Swift, .NET, PHP, Ruby, Xcode and more, and the pnpm store. A folder must look the part: `target` only counts next to a `Cargo.toml` or `pom.xml`, for example.
 - **Keeps what you are working on.** The *Safe* choice skips projects changed in the last 7 days.
 - **Cleans up git worktrees**, and warns you when one holds work that is saved nowhere else.
 - **Tells the truth about space.** A delete is done when the disk space is really free, not when the folder is out of sight.
@@ -182,7 +182,7 @@ The name comes from *Varney the Vampire*, a Victorian penny dreadful. This one o
 
 ## Coming from npkill
 
-The profiles and most options are the same, and the *Manual* list works like npkill's. What differs:
+npkill's profiles and most options are the same (varney adds `ruby`, `xcode`, `expo`, `astro` and `pnpm`, also to `-p all`), and the *Manual* list works like npkill's. What differs:
 
 | npkill 1.0 | varney |
 |---|---|

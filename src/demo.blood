@@ -84,7 +84,7 @@ priv fn DemoScan.run(move d: DemoScan) needs { std.sys.Clock } {
         if !targets.any({ t => same(name, t.name) }) { continue }
         nap(25)
         let whole = join(DEMO_ROOT, path)
-        tell(out, .Found { id, path: whole.clone(), sig: 0 })
+        tell(out, .Found { id, path: whole.clone(), sig: 0, risk: place_risk(text(whole), DEMO_HOME) })
         tell(out, .Known { id, path: whole, sig: 0, bytes: mb * MB, mtime: .Some(now - days.to_i64() * 86400) })
         id += 1
     }

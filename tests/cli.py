@@ -322,6 +322,115 @@ class Cli(Case):
 
     # ───────────── deleting ─────────────
 
+    def test_every_profile_in_the_help_exists(self):
+        fx = self.fx("help")
+        listed = fx.run("--help").stdout.decode().split("Presets: ")[1].split(" (default")[0]
+        names = [n.strip() for n in listed.split(",")]
+        self.assertTrue({"ruby", "all"} < set(names), names)
+        for name in names:
+            self.assertEqual(fx.run("scan", "-p", name).returncode, 0, name)
+        everything = fx.run("-p").stdout.decode()
+        for name in names:
+            self.assertIn(f"\n  {name} ", everything)
+
+    def test_types_that_npkill_does_not_know(self):
+        fx = self.fx("more-types")
+        for f in (
+            "gem/Gemfile", "gem/vendor/bundle/ruby/3.4.0/x.rb",
+            "ios/Podfile", "ios/Pods/Manifest.lock", "ios/DerivedData/ModuleCache.noindex/x",
+            "expo/package.json", "expo/.expo/x",
+            "astro/package.json", "astro/.astro/x",
+            # not these
+            "a/vendor/bundle/ruby/x", "gem/lib/bundle/ruby/x.rb", "b/Pods/x", "c/DerivedData/x", "d/.expo/x", "e/.astro/x",
+        ):
+            fx.file(f, 10)
+
+        def found(profile):
+            return paths(fx.json("scan", "-p", profile)[0]["results"])
+
+        self.assertEqual(found("ruby"), [fx.p("gem/vendor/bundle")])
+        self.assertEqual(found("xcode"), [fx.p("ios/DerivedData"), fx.p("ios/Pods")])
+        self.assertEqual(found("expo"), [fx.p("expo/.expo")])
+        self.assertEqual(found("astro"), [fx.p("astro/.astro")])
+        self.assertEqual(len(found("all")), 5)
+        self.assertEqual(found("node"), [])  # the default is what npkill has
+        j, code = fx.json("delete", "-p", "ruby", fx.p("gem/lib/bundle"), fx.p("gem/vendor/bundle"))
+        self.assertEqual((code, paths(j["deleted"])), (1, [fx.p("gem/vendor/bundle")]))
+        self.assertTrue(exists(fx.p("gem/lib/bundle/ruby/x.rb")))
+
+    def store(self, fx, place):
+        """A pnpm store in `place`, below the home folder of the fixture."""
+        store = f"{fx.home}/{place}"
+        fx.file(f"{store}/v10/files/ab/cdef", 9000)
+        return store
+
+    def test_the_pnpm_store_is_found_unless_something_links_into_it(self):
+        fx = self.fx("pnpm-store")
+        elsewhere = [self.store(fx, ".local/share/pnpm/store"), self.store(fx, ".pnpm-store")]
+        library = self.store(fx, "Library/pnpm/store")
+        # not places where pnpm puts it
+        for place in ".config/pnpm/store", "Library/other/store", "Library/x/pnpm/store":
+            self.store(fx, place)
+        if not MACOS:
+            shutil.rmtree(library)
+
+        def found(*args):
+            j, _ = fx.json("scan", fx.home, "-p", "pnpm", *args)
+            for r in j["results"]:
+                self.number(r["age_days"], 0)  # used just now
+                self.assertGreaterEqual(r["bytes"], 9000)
+                self.assertIs(r["risky"], False)
+            return paths(j["results"])
+
+        if MACOS:
+            for _ in range(2):  # the second time with an index
+                self.assertEqual(found(), sorted([*elsewhere, library]))
+            # measured again, although the journal is not asked about ~/Library
+            fx.file(f"{library}/v10/files/ab/more", 90_000)
+            self.assertEqual(found("--min-size", "80KB"), [library])
+            self.assertEqual(found("-E", "Library"), sorted(elsewhere))
+            fx.dir(f"{library}/v11/links/@/tool")
+            self.assertNotIn(library, found())
+            j, code = fx.json("delete", "-p", "pnpm", library)
+            self.assertEqual((code, paths(j["refused"])), (1, [library]))
+        self.assertEqual(found(), sorted(elsewhere))
+        self.assertEqual(fx.json("scan", fx.home)[0]["count"], 0)  # not in the default
+        # global tools of pnpm 11 are links into `links`
+        used, free = elsewhere
+        fx.dir(f"{used}/v11/links/@/tool")
+        self.assertEqual(found(), [free])
+        for args in ["-p", "pnpm"], ["-p", "all"], ["-t", "store,.pnpm-store"]:
+            j, code = fx.json("delete", *args, "--dry-run", used, free)
+            self.assertEqual((code, paths(j["would_delete"]), paths(j["refused"])), (1, [free], [used]), args)
+        j, code = fx.json("delete", "-p", "pnpm", used, free)
+        self.assertEqual((code, paths(j["deleted"]), paths(j["refused"])), (1, [free], [used]))
+        self.assertTrue(exists(used))
+        self.assertFalse(exists(free))
+
+    def test_only_a_pnpm_store_is_an_exception_among_risky_paths(self):
+        fx = self.fx("pnpm-narrow")
+        store = self.store(fx, ".local/share/pnpm/store")
+        elsewhere = [self.store(fx, p) for p in (".local/share/other/pnpm/store", ".local/share/pnpm/store/x/pnpm/store")]
+        neighbour = fx.dir(f"{fx.home}/.local/share/pnpm/global/node_modules")
+        # named like one, but it is something else
+        plain = fx.dir(f"{fx.home}/.pnpm-store")
+        for p in [*elsewhere, neighbour, plain]:
+            j, code = fx.json("delete", "-t", "store,.pnpm-store,node_modules", "--dry-run", p)
+            self.assertEqual(code, 1, p)
+            self.assertIn("risky location", j["refused"][0]["reason"])
+        # nor when nobody can tell whether something links into it
+        fx.file(f"{store}/v11/files/ab/x")
+        locked = f"{store}/v10"
+        os.chmod(locked, 0)
+        try:
+            if os.geteuid() != 0:
+                j, code = fx.json("delete", "-p", "pnpm", "--dry-run", store)
+                self.assertEqual((code, paths(j["refused"])), (1, [store]))
+        finally:
+            os.chmod(locked, 0o755)
+        j, code = fx.json("delete", "-p", "pnpm", "--dry-run", store)
+        self.assertEqual((code, paths(j["would_delete"])), (0, [store]))
+
     def test_delete_removes_exactly_the_given_folder(self):
         fx = self.fx("del")
         a = fx.project("a", 3, 3)
