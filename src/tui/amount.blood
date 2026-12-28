@@ -12,7 +12,8 @@ pub fn Tui.preset(t: Tui, how: Amount) -> Vec<u64> {
     for i in t.chosen_ids() {
         let it = t.items[i]
         let old = it.mtime is .Some(m) && t.now - m >= RECENT_SECS.to_i64()
-        if how is .Unsafe || (it.risk is .None && old && t.unsaved(i) is .None) { ids.push(i) }
+        if t.kept_for(i) is .Some(_) { continue }
+        if how is .Unsafe || (it.risk is .None && old && it.unsaved() is .None) { ids.push(i) }
     }
     t.outermost(ids)
 }
@@ -57,7 +58,7 @@ pub fn Tui.back_to_amount(mut t: Tui) {
 
 pub fn Tui.amount_body(t: Tui, h: u64, cols: u64) -> Vec<str> {
     let unsaved: u64 = 0
-    for i in t.chosen_ids() { if t.unsaved(i) is .Some(_) { unsaved += 1 } }
+    for i in t.chosen_ids() { if t.items[i].unsaved() is .Some(_) { unsaved += 1 } }
     let trees = false
     for k in 0..t.types.len() { if t.chosen[k] && t.types[k] is .Worktrees { trees = true } }
     let lines: Vec<str> = []

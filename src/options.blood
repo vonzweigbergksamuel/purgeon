@@ -87,7 +87,8 @@ DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
       --force               delete: allow paths not named TARGET or flagged risky, and
-                            worktrees (-p worktrees) with unsaved work
+                            worktrees (-p worktrees) with unsaved work, also
+                            those inside a build folder
       --background          Return as soon as the folders are out of the projects
                             and free the space in the background. Default: wait
                             and show progress until the space is free (Ctrl-C

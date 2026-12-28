@@ -92,6 +92,31 @@ test "knows what a worktree would lose" {
     }
 }
 
+test "a build folder stays for the worktrees in it" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["main/build/deep/w", "other/build/v"])?
+        let around = t.b("main/build")
+        let other = t.b("other/build")
+        // Those of the repository around a folder are known, those of another one only from the scan.
+        let near = worktrees_near([around.clone()], [], [])
+        assert near == [t.b("main/build/deep/w"), t.b("other/build/v")] && worktrees_near([other.clone()], [], []).is_empty()
+        assert worktrees_near([other.clone()], [t.b("main")], []) == near && worktrees_near([], [], near) == near
+        // saved work goes along
+        assert kept_for_worktree(around, near) is .None && kept_for_worktree(other, near) is .None
+        t.text("main/build/deep/w/idea", "x")?
+        assert kept_for_worktree(around, near) is .Some(why) && why == "holds a worktree with unsaved work: ${t.p("main/build/deep/w")}"
+        assert kept_for_worktree(other, near) is .None && kept_for_worktree(t.b("main/build/deep/w/build"), near) is .None
+        t.git("main", ["worktree", "lock", t.p("other/build/v")])?
+        assert kept_for_worktree(other, near) is .Some(why) && why.contains("locked")
+        // and one whose repository is gone
+        t.rename("main", "moved")?
+        assert kept_for_worktree(other, near) is .Some(_)
+    }
+}
+
 test "looking at a worktree runs no command from its repository" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?

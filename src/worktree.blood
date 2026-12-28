@@ -100,9 +100,8 @@ priv fn linked(git: [u8]) -> Vec<Linked> needs { std.os.Libc, BulkSys, PathSys }
     out
 }
 
-/// The worktrees below the root that belong to `repos` (folders with a `.git` in them).
-pub fn find_worktrees(what: Search, root: [u8], repos: Vec<Vec<u8>>) -> Vec<Worktree>
-    needs { std.os.Libc, BulkSys, PathSys } {
+/// All worktrees of `repos` (folders with a `.git` in them), also locked ones.
+priv fn worktrees_of(repos: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys, PathSys } {
     let gits = Map.new<Vec<u8>, bool>()
     for dir in repos {
         let .Some(git) = real_opt(.Some(git_folder(dir))) else { continue }
@@ -112,17 +111,59 @@ pub fn find_worktrees(what: Search, root: [u8], repos: Vec<Vec<u8>>) -> Vec<Work
         gits.insert(git, true)
     }
     let found = Map.new<Vec<u8>, bool>()
+    for git in gits.keys_view() { for l in linked(git) { found.insert(l.dir.clone(), true) } }
+    sorted_paths(found)
+}
+
+/// The worktrees below the root that belong to `repos` and may be deleted.
+pub fn find_worktrees(what: Search, root: [u8], repos: Vec<Vec<u8>>) -> Vec<Worktree>
+    needs { std.os.Libc, BulkSys, PathSys } {
     let out: Vec<Worktree> = []
-    for git in sorted_paths(gits) {
-        for l in linked(git) {
-            if !what.wants(root, l.dir) || found.contains(l.dir) { continue }
-            let .Some(w) = worktree_at(l.dir) else { continue }
-            found.insert(l.dir.clone(), true)
-            out.push(w)
+    for dir in worktrees_of(repos) {
+        if !what.wants(root, dir) { continue }
+        if worktree_at(dir) is .Some(w) { out.push(w) }
+    }
+    out
+}
+
+/// Does the `.git` in `dir` say that it is a linked worktree?
+pub fn is_linked(dir: [u8]) -> bool needs { std.os.Libc } {
+    pointer(join(dir, ".git"), "gitdir: ") is .Some(admin) && parent(admin) is .Some(all)
+        && leaf(all) is .Some(n) && same(n, "worktrees")
+}
+
+/// The worktrees that may be in one of `folders`, also locked ones. The folders are not searched for
+/// them, which would take as long as measuring. Known are those of the repositories around them, of
+/// `repos`, which the scan has found, and `nested`, which it has seen in a build folder.
+pub fn worktrees_near(folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>) -> Vec<Vec<u8>>
+    needs { std.os.Libc, BulkSys, PathSys } {
+    let all = Map.new<Vec<u8>, bool>() // folder -> is it a repository?
+    for r in repos { all.insert(r.clone(), true) }
+    for f in folders {
+        let at = parent(f)
+        while at is .Some(up) {
+            if !all.contains(up) { all.insert(up.clone(), there(join(up, ".git"))) }
+            at = parent(up)
         }
     }
-    out.sort_by { a, b => order(a.path, b.path) }
+    all.retain({ _, is_repo => is_repo })
+    let out = worktrees_of(all.keys())
+    for w in nested { out.push(w.clone()) }
     out
+}
+
+/// Why the build folder `dir` must stay: one of `trees` is in it, and is locked or would lose work.
+pub fn kept_for_worktree(dir: [u8], trees: Vec<Vec<u8>>) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    for path in trees {
+        if !within(path, dir) || !is_linked(path) { continue }
+        let why: Option<str> = match worktree_at(path) {
+            .Some(w) => if unsaved(w) is .Some(_) { .Some("with unsaved work") } else { .None },
+            .None => .Some("that is locked or that git cannot check"),
+        }
+        if why is .Some(what) { return .Some("holds a worktree $what: ${text(path)}") }
+    }
+    .None
 }
 
 /// Is `dir` below the root, and not below a folder that is left out by name?
@@ -343,7 +384,7 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
     if s.what.no_size {
         for i in 0..found.len() { found[i].tell_size(first_id + i, 0, out) }
     } else {
-        measure_each([w.path.clone() for w in found], s) { i, bytes => found[i].tell_size(first_id + i, bytes, out) }
+        let _ = measure_each([w.path.clone() for w in found], s) { i, bytes => found[i].tell_size(first_id + i, bytes, out) }
     }
     threads.drain_with { move t => wait_for(move t) }
     std.sync.Shared.release_atomic(move next)

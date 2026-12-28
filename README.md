@@ -161,7 +161,7 @@ Results depend on the disk and the system. varney was as fast as purgeon 0.1.1 h
 - **No half-deleted projects.** Each folder is first moved out of the project in one step, and then its space is freed. If you interrupt that, the next varney command finishes the job.
 - **Folders that apps need are left out**, such as those inside `~/Library`, `.app` bundles and editor extensions.
 - **A git checkout is never taken for a build folder**, whatever its name is.
-- **Worktrees with unsaved work** are never picked by *Safe*. *Unsafe* and *Manual* ask first. On the command line, `delete` refuses them without `--force`, and `delete-all` always keeps them.
+- **Worktrees with unsaved work** are never picked by *Safe*. *Unsafe* and *Manual* ask first. On the command line, `delete` refuses them without `--force`, and `delete-all` always keeps them. A build folder with such a worktree in it is kept too.
 
 > [!NOTE]
 > If no trash folder can be used on a disk, the folder is deleted in place. Interrupting that can leave half a folder, which is then reported as failed.

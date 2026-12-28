@@ -48,8 +48,9 @@ pub fn wait_for(move t: Option<std.sys.Thread<()>>) { match move t { .Some(one) 
 priv struct ScanThread { s: Scan, out: std.sync.Sink<Event> }
 
 /// Search `s.root` for target folders. Sends `Index` first, then `Found` and `Known` per folder
-/// (never `Sized`), then `Done`. With `ages`, `Known` comes again for a project that turns out to
-/// be younger.
+/// (never `Sized`), with a `Nested` for each worktree in it before its `Known`, and `Repo` for each
+/// repository. `Done` comes last. With `ages`, `Known` comes again for a project that turns out to be
+/// younger, or of an unknown age.
 pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     match std.sys.Thread.spawn(ScanThread { s: s.clone(), out: out.share() }, { move t => t.run() }) {
@@ -73,9 +74,15 @@ priv fn ScanThread.run(move t: ScanThread)
     let repos = Map.new<Vec<u8>, bool>()
     let changed: Vec<Fresh> = []
     let closed = Map.new<Vec<u8>, bool>()
+    let nested = Map.new<Vec<u8>, bool>()
     let (plan, walked) = match planned {
         .Some(p) => {
-            for r in p.plan.repos { repos.insert(r.clone(), true) }
+            for r in p.plan.repos { repos.insert(r.clone(), true); tell(out, .Repo { path: r.clone() }) }
+            for w in p.nested {
+                if !is_linked(w) { continue }
+                nested.insert(w.clone(), true)
+                tell(out, .Nested { path: w.clone() })
+            }
             changed = p.changed.clone()
             (p.plan.clone(), p.walked)
         },
@@ -95,8 +102,12 @@ priv fn ScanThread.run(move t: ScanThread)
         let ev = try { inner.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move ev {
             .Changed { path, newest } => changed.push(Fresh { path, newest }),
-            .Repo { path } => repos.insert(path, true),
+            .Repo { path } => {
+                if !repos.contains(path) { tell(out, .Repo { path: path.clone() }) }
+                repos.insert(path, true)
+            },
             .Closed { path } => closed.insert(path, true),
+            .Nested { path } => { nested.insert(path.clone(), true); tell(out, .Nested { path }) },
             .Found { id, path, sig, risk } => {
                 next_id = std.num.max(next_id, id + 1)
                 waiting.insert(id, Pending { path: path.clone(), sig })
@@ -132,7 +143,7 @@ priv fn ScanThread.run(move t: ScanThread)
         if store is .Some(path) { let _ = known.shift_remove(path) }
         save_index(file, Index {
             stamp: at, walked, root: s.root.clone(), hits: move known, repos: checkouts.clone(), closed: unread.clone(),
-            changed: changed.clone(),
+            nested: sorted_paths(nested), changed: changed.clone(),
         })
     }
     let ages = Ages.new(s.root, move changed, checkouts, unread)
@@ -150,16 +161,19 @@ priv fn ScanThread.run(move t: ScanThread)
     std.sync.Sink.release(move out)
 }
 
-/// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are done.
-pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size })
+/// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are
+/// done, with the git worktrees that are in them.
+pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size }) -> Vec<Vec<u8>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
-    if paths.is_empty() { return }
+    let nested: Vec<Vec<u8>> = []
+    if paths.is_empty() { return nested }
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let walker = start_search(.Folders(paths.clone()), s.what.clone(), Map.new<Vec<u8>, Size>(), s.threads, to)
     while true {
         match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
             .Sized { id, bytes } => on_size(id, bytes),
+            .Nested { path } => nested.push(path.clone()),
             .Done { .. } => break,
             _ => (),
         }
@@ -167,4 +181,5 @@ pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from
     wait_for(move walker)
     std.sync.Sink.release(move to)
     std.sync.Channel.release(move events)
+    nested
 }

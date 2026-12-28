@@ -631,6 +631,103 @@ class Cli(Case):
         for d in unsaved, inside:
             self.assertTrue(exists(f"{d}/idea.txt"), d)
 
+    def test_a_build_folder_with_work_in_it_is_kept(self):
+        fx = self.fx("wt-inside")
+        build = fx.dir("proj/build")
+        fx.file("proj/build.gradle")
+        fx.file("proj/build/out.bin")
+        inside, = self.repository(fx, "proj/build/deep/tree")
+        idea = fx.file("proj/build/deep/tree/idea.txt")
+        args = "-p", "java"
+        everything = "delete-all", "-y", "--force"
+
+        def kept(*command, why, key="refused", p=args):
+            j, code = fx.json(*command, *p)
+            self.assertEqual((code, paths(j[key])), (1, [build]), command)
+            self.assertIn(why, j[key][0]["reason" if key == "refused" else "error"])
+            self.assertTrue(exists(idea))
+
+        for state in "with unsaved work", "locked":
+            # the repository is outside the folder that is searched, or known to the scan
+            for where in fx.p("proj"), fx.work:
+                for _ in range(2):  # the second time with an index
+                    kept(*everything, where, why=state)
+                    kept(*everything, where, "--dry-run", why=state)
+            for more in ["-E", "tree"], ["-E", "deep"], ["--no-size"], ["--no-cache"]:
+                kept(*everything, *more, why=state)
+            kept("delete", build, why=state)
+            kept("delete", build, "--dry-run", why=state)
+            j, code = fx.json(*everything, "-p", "java,worktrees")
+            self.assertEqual(code, 1)
+            self.assertIn(build, paths(j["refused"]))
+            t = Term(fx, *args)
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("Project last changed")
+            t.press(" ")
+            t.wait_for("1 failed: holds a worktree")
+            t.press("q")
+            t.wait()
+            self.assertTrue(exists(idea))
+            if state != "locked":
+                fx.git("main", "worktree", "lock", inside)
+        # whoever names it may lose it
+        j, code = fx.json("delete", "--force", build)
+        self.assertEqual((code, paths(j["deleted"])), (0, [build]))
+        # saved work goes along
+        fx.git("main", "worktree", "unlock", inside)
+        fx.git("main", "worktree", "prune")
+        fx.git("main", "worktree", "add", "-q", inside, "tree")
+        j, code = fx.json(*everything, *args)
+        self.assertEqual((code, paths(j["deleted"])), (0, [build]))
+
+    def test_the_size_cache_hides_no_worktree(self):
+        fx = self.fx("wt-cached")
+        modules = fx.project("a")
+        self.repository(fx, "a/node_modules/pkg0/lib/tree")
+        idea = fx.file("a/node_modules/pkg0/lib/tree/idea.txt")
+        for extra in [], ["--no-index"]:
+            for _ in range(3):  # what one run remembers must not mislead the next
+                fx.json("scan", fx.p("a"), *extra)
+                j, _ = fx.json("delete-all", "-y", fx.p("a"), *extra)
+                self.assertEqual(paths(j["refused"]), [modules], extra)
+                j, _ = fx.json("delete", modules, *extra)
+                self.assertEqual(paths(j["refused"]), [modules], extra)
+        self.assertTrue(exists(idea))
+
+    def test_work_that_appears_during_a_delete_all_is_kept(self):
+        for nth in 2, 3:
+            fx = self.fx(f"wt-race-{nth}")
+            fx.file("proj/build.gradle")
+            fx.file("proj/build/out.bin")
+            tree, = self.repository(fx, "proj/build/tree")
+            # somebody writes a file right before git is asked for the nth time
+            git = f"{fx.root}/bin/git"
+            fx.file(git)
+            count = f"{fx.root}/count"
+            write(git, f"""#!/bin/sh
+case "$*" in *"{tree}"*status*) echo >> "{count}"; [ $(wc -l < "{count}") -ge {nth} ] && echo x > "{tree}/idea.txt";; esac
+exec "{shutil.which("git")}" "$@"
+""")
+            os.chmod(git, 0o755)
+            j, code = fx.json("delete-all", "-y", "-p", "java,worktrees", env={"PATH": f"{fx.root}/bin:{os.environ['PATH']}"})
+            self.assertTrue(exists(f"{tree}/idea.txt"), nth)
+            self.assertEqual((code, j["deleted"]), (1, []), nth)
+
+    def test_a_store_that_gets_links_after_the_scan_is_kept(self):
+        fx = self.fx("tui-store")
+        store = self.store(fx, ".pnpm-store")
+        t = Term(fx, fx.home, "-t", ".pnpm-store")
+        t.wait_for("scanned in")
+        t.press("m")
+        t.wait_for("Project last changed")
+        fx.dir(f"{store}/v11/links/@/tool")  # `pnpm add -g` meanwhile
+        t.press(" ")
+        t.wait_for("1 failed: apps may need it now")
+        t.press("q")
+        t.wait()
+        self.assertTrue(exists(store))
+
     def test_worktrees_that_apps_need_are_risky(self):
         fx = self.fx("wt-risky")
         self.repository(fx)

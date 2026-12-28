@@ -113,8 +113,9 @@ pub fn load_sizes(cache: Option<Vec<u8>>) -> Map<Vec<u8>, Size> needs { std.os.L
 
 pub struct Measured { path: Vec<u8>, size: Size }
 
-/// Replace everything we knew below `root` with what this run measured.
-pub fn save_sizes(cache: Option<Vec<u8>>, root: [u8], measured: Vec<Measured>) needs { std.os.Libc } {
+/// Replace everything we knew below `root` with what this run measured. A folder with one of `nested`
+/// in it, the git worktrees seen while measuring, is measured every time: that is how they are found.
+pub fn save_sizes(cache: Option<Vec<u8>>, root: [u8], measured: Vec<Measured>, nested: Vec<Vec<u8>>) needs { std.os.Libc } {
     let .Some(dir) = cache else { return }
     let out = std.bytes.Bytes.new()
     let old = load_sizes(cache)
@@ -122,7 +123,7 @@ pub fn save_sizes(cache: Option<Vec<u8>>, root: [u8], measured: Vec<Measured>) n
         if within(path, root) { continue }
         if old.get_view(path) is .Some(s) { put_size(mut out, path, s) }
     }
-    for m in measured { if m.size.sig != 0 { put_size(mut out, m.path, m.size) } }
+    for m in measured { if m.size.sig != 0 && !nested.any({ w => within(w, m.path) }) { put_size(mut out, m.path, m.size) } }
     let _ = try { write_whole(sizes_file(dir), out)?; true } catch { std.os.Errno { .. } => false }
 }
 

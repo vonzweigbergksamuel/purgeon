@@ -98,7 +98,7 @@ priv fn Tui.row(t: Tui, id: u64, cursor: bool, c: Columns, cols: u64) -> str {
         l.put(if gone { "2" } else { "" }, "  $short${spaces(less(c.folder, columns(short)))}")
     }
     l.put("", "  ")
-    if it.risk is .Some(_) || (!gone && t.unsaved(id) is .Some(_)) { l.put("1;33", "⚠ ") }
+    if it.risk is .Some(_) || (!gone && (it.unsaved() is .Some(_) || t.kept_for(id) is .Some(_))) { l.put("1;33", "⚠ ") }
     // The project's own name carries the row; the folders above it step back.
     let whole = c.folder == 0 || it.tree is .Some(_)
     let shown = if whole { t.short_path(it.path) } else { t.short_path(project_of(it.path) ?? it.path) }
@@ -199,7 +199,7 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
         let lost: Vec<str> = []
         for r in batch {
             // For a worktree, exactly what a yes agrees to.
-            let what: Option<str> = if r.grounds is .Worktree { agreed: .Some(agreed) } { .Some(agreed.clone()) } else { t.unsaved(r.id) }
+            let what: Option<str> = if r.grounds is .Worktree { agreed: .Some(agreed) } { .Some(agreed.clone()) } else { t.items[r.id].unsaved() }
             if what is .Some(w) { lost.push(w) }
         }
         if lost.len() == 1 { b.put("1;31", " ⚠ Unsaved work: ${lost[0]}.") }
@@ -220,10 +220,11 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
             if it.tree is .Some(tree) {
                 b.put("2", match tree.branch { .Some(name) => ", on branch $name", .None => ", on no branch" })
             }
-            match t.unsaved(id) {
+            match it.unsaved() {
                 .Some(what) => b.put("33", " ⚠ Unsaved work: $what"),
                 .None => if it.tree is .Some(_) { b.put("32", ", all work is saved") },
             }
+            if t.kept_for(id) is .Some(what) { b.put("33", " ⚠ Kept: $what") }
             if it.risk is .Some(why) { b.put("33", " ⚠ Apps may need this: $why") }
         },
         .Deleting => b.put("33", " Freeing its space: ${human(it.freed)} of ${human(std.num.max(it.bytes ?? 0, it.freed))}"),

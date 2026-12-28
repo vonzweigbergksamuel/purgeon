@@ -7,7 +7,7 @@
 /// `bytes \t mtime \t signature \t path` line per folder. For the ages of projects it also
 /// remembers where the repositories are (`repo \t path`), when the newest file of each folder was
 /// changed (`changed \t mtime \t path`), and which folders could not be read (`closed \t path`):
-/// those are walked again every time.
+/// those are walked again every time. `nested \t path` is a git worktree in one of the found folders.
 /// It is used only when the UUID and the mount points match, the last full walk is less than 3
 /// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
 /// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
@@ -26,6 +26,8 @@ pub struct Index {
     repos: Vec<Vec<u8>>,
     /// the folders that could not be read
     closed: Vec<Vec<u8>>,
+    /// the git worktrees in `hits`
+    nested: Vec<Vec<u8>>,
     /// the folders with files in them, sorted
     changed: Vec<Fresh>,
 }
@@ -67,7 +69,7 @@ pub fn load_index(file: [u8]) -> Option<Index> needs { std.os.Libc } {
     let (event_id, walked) = match (decimal(head[3]), decimal(head[4])) { (.Some(e), .Some(w)) => (e, w), _ => return .None }
     let x = Index {
         stamp: Stamp { uuid: text(head[2]), event_id, mounts: [] }, walked: walked.to_i64(), root: head[5].clone(),
-        hits: Map.new<Vec<u8>, Entry>(), repos: [], closed: [], changed: [],
+        hits: Map.new<Vec<u8>, Entry>(), repos: [], closed: [], nested: [], changed: [],
     }
     for i in 1..lines.len() { if !x.take_line(content.view_of()[lines[i].0..lines[i].1]) { return .None } }
     .Some(x)
@@ -86,6 +88,7 @@ priv fn Index.take_line(mut x: Index, line: [u8]) -> bool {
             "mount" => x.stamp.mounts.push(f[1].clone()),
             "repo" => x.repos.push(f[1].clone()),
             "closed" => x.closed.push(f[1].clone()),
+            "nested" => x.nested.push(f[1].clone()),
             _ => return false,
         }
         return true
@@ -110,7 +113,7 @@ pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
     out.push_bytes(x.root)
     out.push_str("\n")
     let fits = true
-    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone()), ("closed", x.closed.clone())] {
+    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone()), ("closed", x.closed.clone()), ("nested", x.nested.clone())] {
         for p in list {
             // a mount point that does not fit never matches: a full walk
             if kind != "mount" && !fits_a_field(p) { fits = false }
@@ -156,7 +159,7 @@ priv fn writable(changed: Vec<Fresh>) -> Vec<Fresh> {
 }
 
 /// `changed`: what the index knows about the files where nothing has changed.
-pub struct Planned { plan: Plan, changed: Vec<Fresh>, walked: i64 }
+pub struct Planned { plan: Plan, nested: Vec<Vec<u8>>, changed: Vec<Fresh>, walked: i64 }
 
 /// Load the index, replay the journal since it was written, and plan the scan. None: do a full walk.
 pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
@@ -189,5 +192,5 @@ pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
     plan.repos = move repos
     plan.look = move look
     let changed = still_known(x.changed, plan, events)
-    .Some(Planned { plan: move plan, changed: move changed, walked: x.walked })
+    .Some(Planned { plan: move plan, nested: x.nested.clone(), changed: move changed, walked: x.walked })
 }

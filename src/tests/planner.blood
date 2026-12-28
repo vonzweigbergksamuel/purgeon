@@ -346,7 +346,7 @@ test "the index comes back as it was written" {
         assert leaf(file) is .Some(name) && text(name).starts_with("index-") && within(file, t.b("cache"))
         let stamp = Stamp { uuid: "ABC-123", event_id: 42, mounts: [bytes("/x/disk")] }
         let hits = t.index_of(o.scan.what)
-        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], closed: [t.b("c")], changed: [
+        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], closed: [t.b("c")], nested: [t.b("a/node_modules/w")], changed: [
             Fresh { path: t.b("a/src"), newest: 98 },
             // an odd name counts for the folder above, and does not cost the index
             Fresh { path: t.b("b/src/new\nline"), newest: 99 },
@@ -356,7 +356,7 @@ test "the index comes back as it was written" {
         save_index(file, x)
         let back = got(load_index(file))?
         assert back.stamp == x.stamp && same(back.root, x.root) && back.walked == 1234
-        assert back.repos == x.repos && t.fresh(back.changed) == "a/src 98 b/src 99 b/src-2 97" && back.hits.len() == 4
+        assert back.repos == x.repos && back.closed == x.closed && back.nested == x.nested && t.fresh(back.changed) == "a/src 98 b/src 99 b/src-2 97" && back.hits.len() == 4
         for p in x.hits.keys_view() { assert back.hits.lookup(p) == x.hits.lookup(p) }
     }
 }

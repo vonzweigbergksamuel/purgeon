@@ -214,7 +214,11 @@ priv fn Crew.run(
             try { list.read(dir, want)? } catch { std.os.Errno { code } => job.tell_closed(code, what, out) }
             let found = Vec.new_linear<Job>()
             match job.work {
-                .Measure(f) => measure(job, f, list, mut found),
+                .Measure(f) => {
+                    measure(job, f, list, mut found)
+                    let at = job.path.view_range(0, job.path.len() - 1)
+                    if list.git && is_linked(at) { tell(out, .Nested { path: at.to_vec() }) }
+                },
                 .Search => c.look_through(job, dir, list, what, sizes, out, mut found),
                 .Look => (),
             }

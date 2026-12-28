@@ -54,9 +54,12 @@ test "a trash folder swapped for a symlink redirects nothing" {
     }
 }
 
+/// For a last check that only goes by these.
+fn only(targets: Vec<Target>) -> LastCheck { LastCheck { targets: targets.clone(), home: "", trees: [] } }
+
 fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    match check_deletable(targets, Request { id: 0, path: t.b(rel), grounds: grounds.clone() }) { .Ok(_) => .None, .Err(no) => .Some(no) }
+    match check_deletable(only(targets), Request { id: 0, path: t.b(rel), grounds: grounds.clone(), risky: false }) { .Ok(_) => .None, .Err(no) => .Some(no) }
 }
 
 test "folders are checked again right before deleting" {
@@ -109,11 +112,57 @@ test "a background process that cannot start is reported" {
         let modules = t.project("a", 2)?
         let at = Place { cache: .Some(t.b("cache")), exe: .Some(t.p("no-such-program")), threads: .None }
         let turns = std.sync.Shared.new(Turns.new(2))
-        let how = Deleting { targets: [], at, background: true, stop_in_place: true }
-        let said = delete_in(how, [Request { id: 0, path: modules.clone(), grounds: .AnyFolder }], turns)
+        let how = Deleting { by: only([]), at, background: true, stop_in_place: true }
+        let said = delete_in(how, [Request { id: 0, path: modules.clone(), grounds: .AnyFolder, risky: false }], turns)
         std.sync.Shared.release(move turns)
         assert said.len() == 1 && said[0].contains("could not start")
         assert !there(modules)
+    }
+}
+
+test "nothing goes from around a folder that had to stay" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        for p in ["a", "b", "c", "a/node_modules/stays", "c/node_modules/stays"] { let _ = t.project(p, 1)? }
+        t.file("a/node_modules/stays/node_modules/.git", 1)? // a checkout by now
+        // this one can neither be moved nor be deleted in place
+        t.lock_folder("c/node_modules/stays")?
+        let root = try { t.file("c/node_modules/stays/new", 1)?; true } catch { std.sys.IoError { .. } | NotFound { .. } => false }
+        let requests: Vec<Request> = []
+        for p in ["a/node_modules/stays", "a", "c/node_modules/stays", "c", "b"] {
+            requests.push(Request { id: requests.len(), path: t.b("$p/node_modules"), grounds: .BuildFolder, risky: false })
+        }
+        let at = Place { cache: .Some(t.b("cache")), exe: .None, threads: .None }
+        let turns = std.sync.Shared.new(Turns.new(2))
+        let how = Deleting { by: only(profile_targets("node")), at, background: false, stop_in_place: true }
+        let said = delete_in(how, requests, turns)
+        std.sync.Shared.release(move turns)
+        if !root { must("chmod", ["755", t.p("c/node_modules/stays")])? }
+        assert t.has("a/node_modules/stays/node_modules/.git") && !t.has("b/node_modules")
+        assert said.any({ s => s.starts_with("1: ") && s.contains("holds a folder that was not deleted: ${t.p("a/node_modules/stays/node_modules")}") })
+        if !root {
+            assert t.has("c/node_modules/stays/package.json")
+            assert said.any({ s => s.starts_with("3: ") && s.contains("holds a folder that was not deleted") })
+        }
+    }
+}
+
+test "the last check asks again whether apps need the folder" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.file(".pnpm-store/v10/files/ab/x", 10)?
+        let by = only([Target.plain(".pnpm-store")])
+        by.home = t.dir.clone()
+        let store = Request { id: 0, path: t.b(".pnpm-store"), grounds: .BuildFolder, risky: false }
+        assert check_deletable(by, store) is .Ok(_)
+        t.file(".pnpm-store/v11/links/x", 10)? // a global tool, installed after the scan
+        assert check_deletable(by, store) is .Err(.Kept(why)) && why.starts_with("apps may need it now")
+        store.risky = true // `--force`: it was known
+        assert check_deletable(by, store) is .Ok(_)
     }
 }
 
@@ -123,11 +172,11 @@ test "a delete frees each folder and leaves the rest alone" {
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let requests: Vec<Request> = []
-        for i in 0..12u64 { requests.push(Request { id: i, path: t.project("p$i", 30)?, grounds: .BuildFolder }) }
-        requests.push(Request { id: 12, path: t.b("p0"), grounds: .BuildFolder })
+        for i in 0..12u64 { requests.push(Request { id: i, path: t.project("p$i", 30)?, grounds: .BuildFolder, risky: false }) }
+        requests.push(Request { id: 12, path: t.b("p0"), grounds: .BuildFolder, risky: false })
         for cache in [Option.Some(t.b("cache")), Option.None] { // through the trash, and in place
             let at = Place { cache: cache.clone(), exe: .None, threads: .None }
-            let how = Deleting { targets: profile_targets("node"), at, background: false, stop_in_place: true }
+            let how = Deleting { by: only(profile_targets("node")), at, background: false, stop_in_place: true }
             let turns = std.sync.Shared.new(Turns.new(3))
             let said = delete_in(how, requests, turns)
             std.sync.Shared.release(move turns)
@@ -147,7 +196,7 @@ test "leaving hands over a folder with a read-only subfolder, instead of calling
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let requests: Vec<Request> = []
-        for i in 0..3u64 { requests.push(Request { id: i, path: t.project("p$i", 1)?, grounds: .AnyFolder }) }
+        for i in 0..3u64 { requests.push(Request { id: i, path: t.project("p$i", 1)?, grounds: .AnyFolder, risky: false }) }
         t.lock_folder("p0/node_modules/pkg0")? // the first pass cannot empty it, a later one can
         let at = Place { cache: .Some(t.b("cache")), exe: .Some("/usr/bin/true"), threads: .None }
         // One thread deletes the folders in order, and it waits while two events are not read. So
@@ -157,7 +206,7 @@ test "leaving hands over a folder with a read-only subfolder, instead of calling
         let leave = std.sync.Shared.new_atomic<bool>(false)
         let events: std.sync.Channel<Event> = std.sync.Channel.new<Event>(1)
         let to = events.sink()
-        let deleter = start_delete(Deleting { targets: [], at, background: false, stop_in_place: true }, move requests, turns, leave, to)
+        let deleter = start_delete(Deleting { by: only([]), at, background: false, stop_in_place: true }, move requests, turns, leave, to)
         let said: Vec<str> = []
         while true {
             match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {

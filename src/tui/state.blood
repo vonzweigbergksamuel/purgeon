@@ -65,7 +65,7 @@ pub fn Item.request(it: Item, id: u64) -> Request {
         // Nobody can agree to what is not known yet: the last check decides.
         .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { .Some(what.clone()) } else { .None } },
     }
-    Request { id, path: it.path.clone(), grounds }
+    Request { id, path: it.path.clone(), grounds, risky: it.risk is .Some(_) }
 }
 
 /// Folders to delete, as they were when the user was asked, and how big they are.
@@ -92,6 +92,9 @@ pub struct Tui {
     items: Vec<Item>,
     /// the items that are worktrees
     trees: Vec<u64>,
+    /// folders with a `.git` in them, and git worktrees inside build folders
+    repos: Vec<Vec<u8>>,
+    nested: Vec<Vec<u8>>,
     /// visible items, sorted
     order: Vec<u64>,
     /// place in `order`
@@ -129,7 +132,7 @@ pub struct Tui {
 
 pub fn Tui.new(o: Options, home: [u8], color: bool, now: i64) -> Tui {
     let t = Tui {
-        o: o.clone(), items: [], trees: [], order: [], cursor: 0, scroll: 0, filter: "", prompt: .None,
+        o: o.clone(), items: [], trees: [], repos: [], nested: [], order: [], cursor: 0, scroll: 0, filter: "", prompt: .None,
         scanning: true, took_ms: 0, started: std.perf.now_ns(), quitting: false, journal: false, list_h: 1,
         step: if o.targets_from is .Names { .Amount } else { .Types }, // `-t` has answered step 1
         types: [], chosen: [], groups: [], at_type: .Group(0), amount: .Safe, only: .None,
@@ -198,8 +201,10 @@ pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
             }
             Redraw { now: true, sort: false }
         },
+        .Repo { path } => { t.repos.push(path.clone()); Redraw { now: false, sort: false } },
+        .Nested { path } => { t.nested.push(path.clone()); Redraw { now: false, sort: false } },
         // only between the walk and the scan
-        .Sized { .. } | .Repo { .. } | .Closed { .. } | .Changed { .. } => Redraw { now: false, sort: false },
+        .Sized { .. } | .Closed { .. } | .Changed { .. } => Redraw { now: false, sort: false },
     }
 }
 
@@ -234,10 +239,10 @@ pub fn Tui.visible(t: Tui, i: u64) -> bool {
     t.filter.is_empty() || std.text.lower(text(t.items[i].path)).contains(std.text.lower(t.filter))
 }
 
-/// What deleting it would lose, as far as we know: its own work, or that of a worktree somebody has
-/// put inside a build folder.
-pub fn Tui.unsaved(t: Tui, i: u64) -> Option<str> {
-    if t.items[i].tree is .Some(_) { return t.items[i].unsaved() }
+/// What a worktree would lose that somebody has put inside this build folder, as far as we know. The
+/// last check keeps such a folder, whatever the user says: the worktree has to go first.
+pub fn Tui.kept_for(t: Tui, i: u64) -> Option<str> {
+    if t.items[i].tree is .Some(_) { return .None }
     for k in t.trees {
         let tree = t.items[k]
         if !(tree.status is .Idle) || !within(tree.path, t.items[i].path) { continue }
@@ -319,7 +324,7 @@ pub fn Tui.request_delete(mut t: Tui) {
         if !t.is_idle(id) { return }
         ids.push(id)
     }
-    if ids.len() == 1 && t.unsaved(ids[0]) is .None { t.order_delete(t.batch(ids)) } else { t.ask(ids) }
+    if ids.len() == 1 && t.items[ids[0]].unsaved() is .None { t.order_delete(t.batch(ids)) } else { t.ask(ids) }
 }
 
 /// Choose or unchoose the row under the cursor.
@@ -349,7 +354,7 @@ pub fn Tui.ask(mut t: Tui, ids: Vec<u64>) {
     // What would lose work goes first, so it cannot hide below the end of the list.
     let batch: Vec<Request> = []
     let rest: Vec<Request> = []
-    for r in t.batch(ids) { if t.unsaved(r.id) is .Some(_) { batch.push(r.clone()) } else { rest.push(r.clone()) } }
+    for r in t.batch(ids) { if t.items[r.id].unsaved() is .Some(_) { batch.push(r.clone()) } else { rest.push(r.clone()) } }
     batch.append_move(move rest)
     t.prompt = .Confirm(batch)
 }

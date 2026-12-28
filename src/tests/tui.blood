@@ -356,14 +356,12 @@ test "a yes only agrees to what the question said" {
     assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: .Some("3 files not committed") }
 }
 
-test "a build folder with an unsaved worktree in it is asked about" {
+test "a build folder with an unsaved worktree in it is not offered" {
     let t = tui([("old", 1), ("app/build", 10), ("app/build/site", 4)])?
     t.make_tree(2, .Unsaved("1 file not committed"))
-    assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 1] // the worktree goes along
-    t.press("g ")
-    assert t.asked() == [1] // one folder, but not without a question
-    assert t.screen(24, 100).contains("1 file not committed in worktree site")
-    t.press("n")
+    assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 2] // only the worktree itself
+    t.press("g")
+    assert t.screen(24, 100).contains("Kept: 1 file not committed in worktree site")
     let _ = t.apply(.Checked { id: 2, work: .Saved })
     assert t.preset(.Safe) == [1]
     t.goes(1, .Deleted)

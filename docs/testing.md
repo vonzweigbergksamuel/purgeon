@@ -3,9 +3,9 @@
 ```bash
 ./ci.sh                        # exactly what CI runs: check, lint, unit tests, npm script types, all suites
 ./ci.sh PROGRAM                # only the tests of a built program
-blood test                     # 55 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
-tests/cli.py PROGRAM [TEST...] # 81 tests of the command line, deleting, the background process and the TUI
-tests/incremental.py PROGRAM   # 22 macOS tests against the real FSEvents journal
+blood test                     # 59 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
+tests/cli.py PROGRAM [TEST...] # 89 tests of the command line, deleting, the background process and the TUI
+tests/incremental.py PROGRAM   # 23 macOS tests against the real FSEvents journal
 tests/parity.py PROGRAM        # 10 parity tests against npkill 1.0.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: varney vs npkill vs rm -rf
 bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
@@ -19,6 +19,7 @@ bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a r
   - deletion never follows symlinks (content behind a symlink survives);
   - hard links survive;
   - deletion refuses non-targets, symlinks, files, sensitive paths and folders without their marker file;
+  - a build folder stays when a worktree in it is locked or has unsaved work, wherever its repository is, and so does everything around a folder that had to stay;
   - a dry run changes nothing, and the demo looks at no file;
   - the background process keeps symlink targets and hard links too, never touches a folder without a real marker file (or a symlinked one), unlocks read-only folders it owns, and resumes leftovers, also next to projects on other disks;
   - a trash folder that is swapped for a symlink while it is being emptied redirects nothing;

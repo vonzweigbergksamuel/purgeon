@@ -20,6 +20,16 @@ pub struct Request {
     id: u64,
     path: Vec<u8>,
     grounds: Grounds,
+    /// whoever asked knew that apps may need it
+    risky: bool,
+}
+
+/// What the last check goes by.
+pub struct LastCheck {
+    targets: Vec<Target>,
+    home: str,
+    /// see `worktrees_near`
+    trees: Vec<Vec<u8>>,
 }
 
 /// Why a folder may not be deleted.
@@ -32,7 +42,7 @@ pub enum NotDeletable {
     /// a target whose rules do not hold
     RulesFail(str)
     Checkout
-    /// a git worktree that must stay
+    /// it must stay: it would lose work, or apps may need it
     Kept(str)
 }
 
@@ -56,14 +66,18 @@ pub fn NotDeletable.changed(n: NotDeletable) -> str {
 /// The one check of what may be deleted: a real directory (never a symlink) whose grounds still
 /// hold. A worktree is returned, for git to be told that it is gone. To delete the folder, ask
 /// `cleared.check`, which asks this.
-pub fn check_deletable(targets: Vec<Target>, r: Request) -> Result<Option<Worktree>, NotDeletable>
+pub fn check_deletable(by: LastCheck, r: Request) -> Result<Option<Worktree>, NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let st = try { std.os.lstat_bytes(r.path)? } catch { std.os.Errno { code } => return .Err(.Missing(reason(code))) }
     if kind_of(st) is .Symlink { return .Err(.Symlink) }
     if !(kind_of(st) is .Folder) { return .Err(.NotFolder) }
     match r.grounds {
         .AnyFolder => .Ok(.None),
-        .BuildFolder => match not_built(targets, r.path) { .Some(no) => .Err(no), .None => .Ok(.None) },
+        .BuildFolder => {
+            if not_built(by.targets, r.path) is .Some(no) { return .Err(no) }
+            if !r.risky && risk_reason(r.path, by.home) is .Some(why) { return .Err(.Kept("apps may need it now: $why")) }
+            match kept_for_worktree(r.path, by.trees) { .Some(why) => .Err(.Kept(why)), .None => .Ok(.None) }
+        },
         .Worktree { agreed } => match check_worktree(r.path, agreed) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
     }
 }
@@ -83,7 +97,7 @@ priv fn not_built(targets: Vec<Target>, path: [u8]) -> Option<NotDeletable> need
 }
 
 pub struct Deleting {
-    targets: Vec<Target>,
+    by: LastCheck,
     at: Place,
     /// `--background`: return once the folders are out of the projects
     background: bool,
@@ -95,8 +109,8 @@ pub struct Deleting {
 /// Delete the folders of `requests`. Each folder is first renamed into a trash folder on the same
 /// disk: all or nothing, so a project never ends up with half a folder. Then its space is freed,
 /// here (reporting progress) or by a detached background process (`background`, or when the user
-/// leaves). Folders that cannot be moved are deleted in place. Reports any number of `Freed`,
-/// then one `Deleted` or `Pending` per request.
+/// leaves). Folders that cannot be moved are deleted in place. A folder around one that had to stay
+/// stays too. Reports any number of `Freed`, then one `Deleted` or `Pending` per request.
 pub fn delete_folders(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
@@ -105,12 +119,25 @@ pub fn delete_folders(
     let moved: Vec<Doomed> = []
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
     let batches = Vec.new_linear<Batch>()
+    let stays: Vec<Vec<u8>> = []
     for r in requests {
         if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
+        if in_place.any({ c => within(c.path, r.path) }) {
+            // Before the folder around it, or nobody would know whether it could be deleted.
+            stays.append_move(delete_in_place(how, in_place, turns, leave, out))
+            in_place = []
+        }
+        let inside = [p.clone() for p in stays if within(p, r.path)]
         // The results may be from a search that ran a while ago.
-        let ok = match varney.cleared.check(how.targets, r) {
+        let checked: Result<varney.cleared.Cleared, NotDeletable> = if inside.is_empty() { varney.cleared.check(how.by, r) }
+            else { .Err(.Kept("holds a folder that was not deleted: ${text(inside[0])}")) }
+        let ok = match checked {
             .Ok(c) => c,
-            .Err(why) => { fail_one(out, r.id, "${text(r.path)}: ${why.changed()}"); continue },
+            .Err(why) => {
+                fail_one(out, r.id, "${text(r.path)}: ${why.changed()}")
+                if there(r.path) { stays.push(r.path.clone()) }
+                continue
+            },
         }
         match try move_in(how.at, ok, mut batches) {
             .Ok(d) => {
@@ -144,14 +171,14 @@ pub fn delete_folders(
             }
         }
     }
-    delete_in_place(how, in_place, turns, leave, out)
-    for c in in_place { if c.tree is .Some(w) { forget_worktree(w) } }
+    let _ = delete_in_place(how, in_place, turns, leave, out)
 }
 
+/// Returns those that are still there.
 priv fn delete_in_place(
     how: Deleting, checked: Vec<varney.cleared.Cleared>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
-) needs { std.sys.Threads, std.os.Libc, BulkSys } {
+) -> Vec<Vec<u8>> needs { std.sys.Threads, std.os.Libc, BulkSys, std.sys.Process } {
     let list: Vec<Doomed> = []
     let which: Vec<u64> = []
     let folders = Vec.new_linear<std.os.DirFd>()
@@ -183,6 +210,8 @@ priv fn delete_in_place(
             .Open => fail_one(out, list[k].id, "$path: ${if started { "interrupted while deleting" } else { "interrupted, not deleted" }}"),
         }
     }
+    for c in checked { if c.tree is .Some(w) { forget_worktree(w) } }
+    [c.path.clone() for c in checked if there(c.path)]
 }
 
 pub fn left(leave: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { leave.with { l => l.load(.SeqCst) } }

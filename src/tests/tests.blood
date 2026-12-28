@@ -109,7 +109,7 @@ test "each size is told before the last folder is measured" {
         let early = false
         for _ in 0..10u64 {
             let sizes: Vec<u64> = [1 for _ in paths]
-            measure_each(paths, s) { id, bytes =>
+            let _ = measure_each(paths, s) { id, bytes =>
                 if id == 0 { let _ = try { t.rename("last", "gone")?; true } catch { std.sys.IoError { .. } => false } }
                 sizes[id] = bytes
             }
@@ -201,14 +201,15 @@ test "the size cache keeps what other scans measured" {
         defer std.r#test.TempDir.close(move tmp)?
         let cache: Option<Vec<u8>> = .Some(bytes(tmp.path()))
         let one: Vec<Measured> = [Measured { path: bytes("/a/x"), size: Size { sig: 7, bytes: 1 } }]
-        save_sizes(cache, bytes("/a"), one)
+        save_sizes(cache, bytes("/a"), one, [])
         save_sizes(cache, bytes("/b"), [
             Measured { path: bytes("/b/y"), size: Size { sig: 8, bytes: 2 } },
             Measured { path: bytes("/b/no-signature"), size: Size { sig: 0, bytes: 3 } },
             Measured { path: bytes("/b/tab\there"), size: Size { sig: 9, bytes: 4 } },
-        ])
+            Measured { path: bytes("/b/around"), size: Size { sig: 9, bytes: 5 } },
+        ], [bytes("/b/around/a/worktree")])
         assert load_sizes(cache).len() == 2
-        save_sizes(cache, bytes("/a"), [])
+        save_sizes(cache, bytes("/a"), [], [])
         let left = load_sizes(cache)
         assert left.len() == 1 && (left.lookup(bytes("/b/y")) is .Some(s) && s.sig == 8 && s.bytes == 2)
         assert load_sizes(.None).len() == 0
