@@ -90,6 +90,7 @@ pub shareable extern service JournalSys {
     priv fn dispatch_release(queue: u64) = "dispatch_release";
     @target(os: "macos")
     priv fn getfsstat(@ptr mut buf: Option<[u8]>, size: i32, flags: i32) -> i32 = "getfsstat";
+    priv fn syscall(number: i32, @ptr mut buf: [u8], size: i32, flags: i32) -> i32 = "syscall";
     @target(os: "macos")
     priv fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
     @target(os: "macos")
@@ -160,31 +161,33 @@ priv const WATCH_ROOT: u32 = 0x4
 priv const FILE_EVENTS: u32 = 0x10
 priv const MNT_NOWAIT: i32 = 2
 
-/// `struct statfs` (sys/mount.h): its size, and where the mount point is.
-@derive(Copy)
-priv struct Statfs { size: u64, mounted_on: u64, len: u64 }
-
-priv const STATFS: Statfs = Statfs { size: 2168, mounted_on: 88, len: 1024 }
-/// What the plain `getfsstat` of an Intel Mac fills in (32-bit inodes).
-priv const STATFS_INTEL: Statfs = Statfs { size: 336, mounted_on: 119, len: 90 }
+/// `struct statfs` (sys/mount.h): its size, and where the mount point is in it.
+priv const STATFS: u64 = 2168
+priv const MOUNTED_ON: u64 = 88
+priv const PATH_LEN: u64 = 1024
+/// The number of `getfsstat64` (sys/syscall.h).
+priv const GETFSSTAT64: i32 = 347
 
 /// The mount points below `root`, sorted. None if they cannot be read.
 priv fn mounts_below(root: [u8]) -> Option<Vec<Vec<u8>>> needs { JournalSys } {
     let n = JournalSys.getfsstat(mut Option<[u8]>.None, 0, MNT_NOWAIT)
     if n < 0 { return .None }
-    let all = std.bytes.Bytes.zeroed((n.to_u64() + 16) * STATFS.size)
+    let all = std.bytes.Bytes.zeroed((n.to_u64() + 16) * STATFS)
     let size = all.len()
     let got = JournalSys.getfsstat(mut .Some(all.slice_mut(0, size)), size.to_i32(), MNT_NOWAIT)
-    if got < 0 { return .None }
-    // The first one is always `/`, so it tells which of the two it is.
-    let layout = if all.byte(STATFS.mounted_on) == '/' { STATFS } else { STATFS_INTEL }
-    if all.byte(layout.mounted_on) != '/' { return .None }
+    // The first one is always `/`. On an Intel Mac the plain call fills in an older struct, which
+    // cuts paths off after 90 bytes. The newer call has a name there that no other Mac has, so it
+    // is called by its number.
+    if got > 0 && all.byte(MOUNTED_ON) != '/' {
+        got = JournalSys.syscall(GETFSSTAT64, mut all.slice_mut(0, size), size.to_i32(), MNT_NOWAIT)
+    }
+    if got <= 0 || all.byte(MOUNTED_ON) != '/' { return .None }
     let out: Vec<Vec<u8>> = []
-    for i in 0..std.num.min(got.to_u64(), size / layout.size) {
-        let from = i * layout.size + layout.mounted_on
+    for i in 0..std.num.min(got.to_u64(), size / STATFS) {
+        let from = i * STATFS + MOUNTED_ON
         let len: u64 = 0
-        while len < layout.len && all.byte(from + len) != 0 { len += 1 }
-        if len + 1 >= layout.len { return .None } // cut off
+        while len < PATH_LEN && all.byte(from + len) != 0 { len += 1 }
+        if len + 1 >= PATH_LEN { return .None } // cut off
         let path = all.view_range(from, from + len)
         if within(path, root) && !same(path, root) { out.push(path.to_vec()) }
     }

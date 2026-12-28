@@ -3,7 +3,7 @@ in a pseudo terminal, and the runner.
 
 The program deletes folders. So everything a test does happens in a fresh temporary folder of
 its own, with HOME, the cache and TMPDIR inside it."""
-import io, json, os, pty, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, pty, re, shutil, signal, subprocess, sys, tempfile, termios, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 
 if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
@@ -230,12 +230,24 @@ class Term:
         self.keys, tty = pty.openpty()
         try:
             self.child = fx.start(*args, stdin=tty, stdout=tty, stderr=tty)
-        finally:
+        except BaseException:
             os.close(tty)
+            raise
         self.screen = bytearray()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
+        threading.Thread(target=self.end, args=(tty,), daemon=True).start()
         fx.terms.append(self)
+
+    def end(self, tty):
+        """Close the program's side when everything it wrote is read: macOS throws away what is
+        left a second after the last one closes it, which a slow machine needs longer for."""
+        self.child.wait()
+        try:
+            termios.tcdrain(tty)
+        except (OSError, termios.error):  # the terminal is closed already
+            pass
+        os.close(tty)
 
     def read(self):
         try:
