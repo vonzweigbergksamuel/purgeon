@@ -1,0 +1,350 @@
+/// macOS keeps a journal of what has changed on a disk (FSEvents). This reads the part since an
+/// earlier scan. Other systems have no such journal, and always get a full walk.
+namespace varney
+
+// FSEvents event flags (FSEvents.h). The planner itself does not depend on the system.
+pub const MUST_SCAN_SUB_DIRS: u32 = 0x1
+pub const USER_DROPPED: u32 = 0x2
+pub const KERNEL_DROPPED: u32 = 0x4
+pub const IDS_WRAPPED: u32 = 0x8
+pub const HISTORY_DONE: u32 = 0x10
+pub const ROOT_CHANGED: u32 = 0x20
+pub const MOUNT: u32 = 0x40
+pub const UNMOUNT: u32 = 0x80
+pub const CREATED: u32 = 0x100
+pub const REMOVED: u32 = 0x200
+pub const RENAMED: u32 = 0x800
+pub const IS_DIR: u32 = 0x20000
+
+/// Everything on the data volume also has a path without this prefix, and the journal may use either.
+pub const DATA_VOLUME: str = "/System/Volumes/Data"
+
+/// One event of the journal.
+pub struct Change { path: Vec<u8>, flags: u32 }
+
+/// Journal position: which journal, and where in it. And the mount points below the root, which
+/// that journal does not cover.
+@derive(Eq)
+pub struct Stamp { uuid: str, event_id: u64, mounts: Vec<Vec<u8>> }
+
+/// `FSEventStreamContext`. `info` is the end of the pipe that `journal_event` writes to.
+@derive(Copy)
+@repr(C)
+priv struct StreamContext {
+    priv version: i64,
+    priv info: u64,
+    priv retain: u64,
+    priv release: u64,
+    priv copy_description: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct PollOne { priv fd: i32, priv events: i16, priv revents: i16 }
+
+priv const POLLIN: i16 = 1
+
+/// CoreFoundation, FSEvents and libdispatch. Their objects are addresses here.
+pub shareable extern service JournalSys {
+    @target(os: "macos")
+    @c_symbol("kCFTypeArrayCallBacks")
+    priv fn array_callbacks() -> std.ffi.Ptr<u8>
+    @target(os: "macos")
+    priv fn CFStringCreateWithCString(alloc: u64, s: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos")
+    priv fn CFArrayCreate(alloc: u64, @ptr values: [u64], n: i64, callbacks: std.ffi.Ptr<u8>) -> u64 = "CFArrayCreate";
+    @target(os: "macos")
+    priv fn CFRelease(x: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn CFUUIDCreateString(alloc: u64, uuid: u64) -> u64 = "CFUUIDCreateString";
+    @target(os: "macos")
+    priv fn CFStringGetCString(s: u64, @ptr mut buf: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos")
+    priv fn FSEventsGetCurrentEventId() -> u64 = "FSEventsGetCurrentEventId";
+    @target(os: "macos")
+    priv fn FSEventsCopyUUIDForDevice(device: i32) -> u64 = "FSEventsCopyUUIDForDevice";
+    @target(os: "macos")
+    priv fn FSEventStreamCreate(
+        alloc: u64, on_events: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>, mut context: StreamContext, paths: u64, since: u64,
+        latency: f64, flags: u32,
+    ) -> u64 = "FSEventStreamCreate";
+    @target(os: "macos")
+    priv fn FSEventStreamSetDispatchQueue(s: u64, queue: u64) = "FSEventStreamSetDispatchQueue";
+    @target(os: "macos")
+    priv fn FSEventStreamSetExclusionPaths(s: u64, paths: u64) -> u8 = "FSEventStreamSetExclusionPaths";
+    @target(os: "macos")
+    priv fn FSEventStreamStart(s: u64) -> u8 = "FSEventStreamStart";
+    @target(os: "macos")
+    priv fn FSEventStreamFlushAsync(s: u64) -> u64 = "FSEventStreamFlushAsync";
+    @target(os: "macos")
+    priv fn FSEventStreamStop(s: u64) = "FSEventStreamStop";
+    @target(os: "macos")
+    priv fn FSEventStreamInvalidate(s: u64) = "FSEventStreamInvalidate";
+    @target(os: "macos")
+    priv fn FSEventStreamRelease(s: u64) = "FSEventStreamRelease";
+    @target(os: "macos")
+    priv fn dispatch_queue_create(label: std.ffi.CStr, attributes: u64) -> u64 = "dispatch_queue_create";
+    @target(os: "macos")
+    priv fn dispatch_sync_f(queue: u64, context: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_sync_f";
+    @target(os: "macos")
+    priv fn dispatch_release(queue: u64) = "dispatch_release";
+    @target(os: "macos")
+    priv fn getfsstat(@ptr mut buf: Option<[u8]>, size: i32, flags: i32) -> i32 = "getfsstat";
+    @target(os: "macos")
+    priv fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    @target(os: "macos")
+    priv fn read(fd: i32, mut into: [u8]) -> i64 = "read";
+    @target(os: "macos")
+    priv fn poll(mut one: PollOne, n: u32, timeout_ms: i32) -> i32 = "poll";
+    @target(os: "macos")
+    @c_symbol("varney_journal_event")
+    priv fn on_events() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
+    @target(os: "macos")
+    @c_symbol("varney_nothing")
+    priv fn nothing() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// What the callback uses: it runs on a thread of the system.
+pub shareable extern service CallbackSys {
+    @target(os: "macos")
+    priv fn strlen(s: u64) -> u64 = "strlen";
+    @target(os: "macos")
+    priv fn memcpy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    @target(os: "macos")
+    priv fn write(fd: i32, from: [u8]) -> i64 = "write";
+}
+
+/// Pass the events on through the pipe `info`: flags, length of the path, path. When the other end
+/// is closed, nobody needs them any more.
+@target(os: "macos")
+@c_fn("varney_journal_event")
+fn journal_event(_stream: u64, info: u64, n: u64, paths: u64, flags: u64, _ids: u64) {
+    provide { CallbackSys, std.Unsafe } {
+        let out = std.bytes.Bytes.new()
+        for i in 0..n {
+            let path = std.ffi.Ptr.from_raw<u64>(paths).read_at(i)
+            let len = CallbackSys.strlen(path)
+            out.push_u32_le(std.ffi.Ptr.from_raw<u32>(flags).read_at(i))
+            out.push_u32_le(len.to_u32())
+            let at = out.len()
+            out.resize(at + len, 0u8)
+            let _ = CallbackSys.memcpy(mut out.slice_mut(at, at + len), path, len)
+        }
+        let at: u64 = 0
+        while at < out.len() {
+            let done = CallbackSys.write(info.to_i32(), out.view_range(at, out.len()))
+            if done <= 0 { return }
+            at += done.to_u64()
+        }
+    }
+}
+
+@target(os: "macos")
+@c_fn("varney_nothing")
+fn journal_idle(_context: u64) { }
+
+/// Where the journal of the disk of `root` is now. None: it has none, or this is not macOS.
+pub fn journal_now(root: [u8]) -> Option<Stamp> needs { std.os.Libc, JournalSys } {
+    if std.os.target() is .MacOs { stamp_of(root) } else { .None }
+}
+
+/// Every event below `root` since `since`, without those in `exclude`. None: they are not all known.
+pub fn replay(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8]) -> Option<Vec<Change>>
+    needs { std.os.Libc, JournalSys, PathSys, std.sys.Clock } {
+    if std.os.target() is .MacOs { replay_journal(root, since, exclude, cache) } else { .None }
+}
+
+priv const UTF8: u32 = 0x0800_0100
+priv const NO_DEFER: u32 = 0x2
+priv const WATCH_ROOT: u32 = 0x4
+priv const FILE_EVENTS: u32 = 0x10
+priv const MNT_NOWAIT: i32 = 2
+
+/// `struct statfs` (sys/mount.h): its size, and where the mount point is.
+@derive(Copy)
+priv struct Statfs { size: u64, mounted_on: u64, len: u64 }
+
+priv const STATFS: Statfs = Statfs { size: 2168, mounted_on: 88, len: 1024 }
+/// What the plain `getfsstat` of an Intel Mac fills in (32-bit inodes).
+priv const STATFS_INTEL: Statfs = Statfs { size: 336, mounted_on: 119, len: 90 }
+
+/// The mount points below `root`, sorted. None if they cannot be read.
+priv fn mounts_below(root: [u8]) -> Option<Vec<Vec<u8>>> needs { JournalSys } {
+    let n = JournalSys.getfsstat(mut Option<[u8]>.None, 0, MNT_NOWAIT)
+    if n < 0 { return .None }
+    let all = std.bytes.Bytes.zeroed((n.to_u64() + 16) * STATFS.size)
+    let size = all.len()
+    let got = JournalSys.getfsstat(mut .Some(all.slice_mut(0, size)), size.to_i32(), MNT_NOWAIT)
+    if got < 0 { return .None }
+    // The first one is always `/`, so it tells which of the two it is.
+    let layout = if all.byte(STATFS.mounted_on) == '/' { STATFS } else { STATFS_INTEL }
+    if all.byte(layout.mounted_on) != '/' { return .None }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..std.num.min(got.to_u64(), size / layout.size) {
+        let from = i * layout.size + layout.mounted_on
+        let len: u64 = 0
+        while len < layout.len && all.byte(from + len) != 0 { len += 1 }
+        if len + 1 >= layout.len { return .None } // cut off
+        let path = all.view_range(from, from + len)
+        if within(path, root) && !same(path, root) { out.push(path.to_vec()) }
+    }
+    out.sort_by { a, b => order(a, b) }
+    .Some(out)
+}
+
+priv fn stamp_of(root: [u8]) -> Option<Stamp> needs { std.os.Libc, JournalSys } {
+    let .Some(st) = lstat(root) else { return .None }
+    let event_id = JournalSys.FSEventsGetCurrentEventId()
+    let .Some(mounts) = mounts_below(root) else { return .None }
+    let uuid = JournalSys.FSEventsCopyUUIDForDevice(std.sys.stat_dev(st).to_i32())
+    if uuid == 0 { return .None } // this volume keeps no journal
+    let name = JournalSys.CFUUIDCreateString(0, uuid)
+    JournalSys.CFRelease(uuid)
+    if name == 0 { return .None }
+    let buf = std.bytes.Bytes.zeroed(64)
+    let ok = JournalSys.CFStringGetCString(name, mut buf.slice_mut(0, 64), 64, UTF8) != 0
+    JournalSys.CFRelease(name)
+    let len: u64 = 0
+    while len < 64 && buf.byte(len) != 0 { len += 1 }
+    if !ok || len == 0 { return .None }
+    .Some(Stamp { uuid: text(buf.view_range(0, len)), event_id, mounts })
+}
+
+/// A CFArray of CFStrings. 0: it could not be made.
+priv fn path_array(paths: Vec<Vec<u8>>) -> u64 needs { JournalSys } {
+    let strings: Vec<u64> = []
+    provide { std.mem.Arena } {
+        for p in paths {
+            let c = try { std.ffi.CStr.from_bytes(p)? } catch { std.Malformed { .. } => continue }
+            let s = JournalSys.CFStringCreateWithCString(0, c, UTF8)
+            if s != 0 { strings.push(s) }
+        }
+    }
+    let array = JournalSys.CFArrayCreate(0, strings, strings.len().to_i64(), JournalSys.array_callbacks())
+    for s in strings { JournalSys.CFRelease(s) }
+    array
+}
+
+/// Most events one replay may collect before giving up (memory bound).
+priv const MOST_EVENTS: u64 = 500_000
+
+/// What has come through the pipe.
+priv struct Heard {
+    from: i32,
+    bytes: std.bytes.Bytes,
+    changes: Vec<Change>,
+    /// how the path of the barrier file ends
+    barrier: Vec<u8>,
+    history_done: bool,
+    /// the barrier has come, after the history
+    synced: bool,
+    overflow: bool,
+}
+
+/// Wait for events, at most until `until` (as in `now_ns`). False: it got too late.
+priv fn Heard.more(mut h: Heard, until: u64) -> bool needs { std.os.Libc, JournalSys } {
+    let now = std.perf.now_ns()
+    if now >= until { return false }
+    let one = PollOne { fd: h.from, events: POLLIN, revents: 0 }
+    let ready = JournalSys.poll(mut one, 1, ((until - now) / 1_000_000 + 1).to_i32())
+    if ready < 0 { return true } // interrupted: try again
+    if ready == 0 { return false }
+    let at = h.bytes.len()
+    h.bytes.resize(at + 65_536, 0u8)
+    let n = JournalSys.read(h.from, mut h.bytes.slice_mut(at, at + 65_536))
+    h.bytes.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+    if n <= 0 { return false }
+    h.take()
+    true
+}
+
+/// Take the whole records out of `bytes`.
+priv fn Heard.take(mut h: Heard) {
+    let at: u64 = 0
+    while at + 8 <= h.bytes.len() {
+        let flags = std.bytes.load_u32_le(h.bytes, at)
+        let end = at + 8 + std.bytes.load_u32_le(h.bytes, at + 4).to_u64()
+        if end > h.bytes.len() { break }
+        let path = h.bytes.view_range(at + 8, end)
+        at = end
+        if flags & HISTORY_DONE != 0 { h.history_done = true; continue }
+        if path.len() >= h.barrier.len() && same(path[path.len() - h.barrier.len()..], h.barrier) {
+            h.synced = h.history_done
+            continue
+        }
+        if h.changes.len() >= MOST_EVENTS { h.overflow = true; continue }
+        h.changes.push(Change { path: plain(path), flags })
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(h.bytes.view_range(at, h.bytes.len()))
+    h.bytes = move rest
+}
+
+/// The journal may name paths through the data volume; map them back.
+priv fn plain(p: [u8]) -> Vec<u8> {
+    if within(p, DATA_VOLUME) && p.len() > DATA_VOLUME.len() + 1 { p[DATA_VOLUME.len()..].to_vec() } else { p.to_vec() }
+}
+
+/// It ends with a barrier: a file created in varney's cache folder after the history is done. Its
+/// event comes after every change made before this call, so none of those can be missed.
+priv fn replay_journal(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8]) -> Option<Vec<Change>>
+    needs { std.os.Libc, JournalSys, PathSys, std.sys.Clock } {
+    let folder: Option<Vec<u8>> = try { make_folders(cache)?; .Some(real(cache)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(sync_folder) = folder else { return .None }
+    let name = ".journal-sync-${std.os.current_pid()}-${std.sys.Clock.wall().ns}"
+    let ends: [i32; 2] = [0, 0]
+    if JournalSys.pipe(mut ends) != 0 { return .None }
+    let h = Heard {
+        from: ends[0], bytes: std.bytes.Bytes.new(), changes: [], barrier: join("/", name),
+        history_done: false, synced: false, overflow: false,
+    }
+    let context = StreamContext { version: 0, info: ends[1].to_u64(), retain: 0, release: 0, copy_description: 0 }
+    let watch = path_array([root.to_vec(), sync_folder.clone()])
+    let stream: u64 = 0
+    if watch != 0 {
+        let how = NO_DEFER | WATCH_ROOT | FILE_EVENTS
+        stream = JournalSys.FSEventStreamCreate(0, JournalSys.on_events(), mut context, watch, since, 0.01, how)
+        JournalSys.CFRelease(watch)
+    }
+    let ok = false
+    if stream != 0 {
+        if !exclude.is_empty() {
+            let array = path_array(exclude[0..std.num.min(exclude.len(), 8u64)].to_vec())
+            if array != 0 {
+                let _ = JournalSys.FSEventStreamSetExclusionPaths(stream, array)
+                JournalSys.CFRelease(array)
+            }
+        }
+        let queue = JournalSys.dispatch_queue_create(c"varney.fsevents", 0)
+        JournalSys.FSEventStreamSetDispatchQueue(stream, queue)
+        let started = JournalSys.FSEventStreamStart(stream) != 0
+        ok = started && h.listen(stream, join(sync_folder, name))
+        // A callback that waits for room in the pipe stops waiting now.
+        close_raw(ends[0])
+        if started { JournalSys.FSEventStreamStop(stream) }
+        JournalSys.FSEventStreamInvalidate(stream)
+        JournalSys.FSEventStreamRelease(stream)
+        // Wait for a callback that may still be running before its end of the pipe goes away.
+        JournalSys.dispatch_sync_f(queue, 0, JournalSys.nothing())
+        JournalSys.dispatch_release(queue)
+    } else {
+        close_raw(ends[0])
+    }
+    close_raw(ends[1])
+    if ok && !h.overflow { .Some(std.mem.take(mut h.changes)) } else { .None }
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd)) }
+
+/// The history, and then what comes before the barrier. False: something is missing.
+priv fn Heard.listen(mut h: Heard, stream: u64, barrier: [u8]) -> bool needs { std.os.Libc, JournalSys } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    while !h.history_done && !h.overflow { if !h.more(until) { return false } }
+    let made = try { write_whole(barrier, "")?; true } catch { std.os.Errno { .. } => false }
+    if !made { return false }
+    defer std.os.unlink_bytes_quiet(barrier)
+    let _ = JournalSys.FSEventStreamFlushAsync(stream)
+    until = std.perf.now_ns() + 5_000_000_000
+    while !h.synced && !h.overflow { if !h.more(until) { return false } }
+    true
+}

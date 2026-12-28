@@ -48,9 +48,10 @@ pub fn wait_for(move t: Option<std.sys.Thread<()>>) { match move t { .Some(one) 
 priv struct ScanThread { s: Scan, out: std.sync.Sink<Event> }
 
 /// Search `s.root` for target folders. Sends `Index` first, then `Found` and `Known` per folder
-/// (never `Sized`), then `Done`.
+/// (never `Sized`), then `Done`. With `recent`, `Known` comes again for a project that turns out to
+/// be younger.
 pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
-    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     match std.sys.Thread.spawn(ScanThread { s: s.clone(), out: out.share() }, { move t => t.run() }) {
         .Ok(t) => .Some(move t),
         .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run(); .None },
@@ -59,26 +60,55 @@ pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<(
 
 priv struct Pending { path: Vec<u8>, sig: u64 }
 
-priv fn ScanThread.run(move t: ScanThread) needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+priv fn ScanThread.run(move t: ScanThread)
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     let ScanThread { s, out } = move t
     let from = std.perf.now_ns()
-    tell(out, .Index { how: "off" })
+    s.what.repos = s.worktrees
+    if s.recent is .Some(secs) { s.what.changed_since = .Some(now_secs() - secs.to_i64()) }
+    // Captured before the walk: whatever changes from here on is replayed next time.
+    let stamp: Option<Stamp> = if s.uses_index() { journal_now(s.root) } else { .None }
+    let planned: Option<Planned> = match stamp { .Some(now) => s.plan(now), .None => .None }
+    tell(out, .Index { how: if planned is .Some(_) { "incremental" } else if stamp is .Some(_) { "full" } else { "off" } })
+    let repos = Map.new<Vec<u8>, bool>()
+    let (start, walked) = match planned {
+        .Some(p) => {
+            for r in p.plan.repos { repos.insert(r.clone(), true) }
+            (Start.Changes(p.plan.clone()), p.walked)
+        },
+        .None => (Start.Tree(s.root.clone()), now_secs()),
+    }
     let sizes = if s.uses_cache() { load_sizes(s.cache) } else { Map.new<Vec<u8>, Size>() }
     let inner: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = inner.sink()
-    let walker = start_search(.Tree(s.root.clone()), s.what.clone(), move sizes, s.threads, to)
+    let walker = start_search(move start, s.what.clone(), move sizes, s.threads, to)
     let waiting = Map.new<u64, Pending>()
+    let next_id: u64 = 0
+    let hits = Map.new<Vec<u8>, Entry>()
+    let ids: Vec<u64> = [] // of `hits`, in the same order
+    let changed: Vec<Fresh> = []
     while true {
         let ev = try { inner.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move ev {
+            .Changed { path, newest } => changed.push(Fresh { path, newest }),
+            .Repo { path } => repos.insert(path, true),
             .Found { id, path, sig } => {
+                next_id = std.num.max(next_id, id + 1)
                 waiting.insert(id, Pending { path: path.clone(), sig })
                 tell(out, .Found { id, path: move path, sig })
             },
             .Sized { id, bytes } => {
                 let .Some(p) = waiting.remove(id) else { continue }
                 let mtime = project_mtime(p.path)
+                hits.insert(p.path.clone(), Entry { bytes, mtime, sig: p.sig })
+                ids.push(id)
                 tell(out, .Known { id, path: p.path.clone(), sig: p.sig, bytes, mtime })
+            },
+            .Known { id, path, sig, bytes, mtime } => {
+                let _ = waiting.remove(id)
+                hits.insert(path.clone(), Entry { bytes, mtime, sig })
+                ids.push(id)
+                tell(out, .Known { id, path, sig, bytes, mtime })
             },
             .Done { .. } => break,
             other => tell(out, move other),
@@ -87,6 +117,23 @@ priv fn ScanThread.run(move t: ScanThread) needs { std.sys.Threads, std.tasks.Ta
     wait_for(move walker)
     std.sync.Sink.release(move to)
     std.sync.Channel.release(move inner)
+    // Written before `Done` is passed on: the caller may exit right after.
+    repos.retain({ dir, _ => there(join(dir, ".git")) })
+    if stamp is .Some(at) && s.index_file() is .Some(file) {
+        let folders = [f.path.clone() for f in changed]
+        folders.sort_by { a, b => order(a, b) }
+        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: hits.clone(), repos: sorted_paths(repos), changed: folders })
+    }
+    let ages = Ages.new(move changed)
+    if s.recent is .Some(_) {
+        let paths = hits.keys_view()
+        for i in 0..paths.len() {
+            let (e, dir) = match (hits.lookup(paths[i]), parent(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
+            let mtime = ages.of(dir, e.mtime)
+            if mtime != e.mtime { tell(out, .Known { id: ids[i], path: paths[i].clone(), sig: e.sig, bytes: e.bytes, mtime }) }
+        }
+    }
+    if s.worktrees { report_worktrees(s, sorted_paths(repos), mut ages, next_id, out) }
     tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
     std.sync.Sink.release(move out)
 }

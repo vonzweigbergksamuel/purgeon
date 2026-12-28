@@ -2,12 +2,15 @@
 namespace varney
 
 /// Why a folder may be deleted, and so what must still hold right before it goes.
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Grounds {
     /// a build folder: named like a target whose rules hold, and not a git checkout
     BuildFolder
     /// `delete --force`: any real directory
     AnyFolder
+    /// A linked git worktree. `agreed`: the unsaved work that the user was told about, and agreed to
+    /// lose. Any other unsaved work keeps it.
+    Worktree { agreed: Option<str> }
 }
 
 /// A folder to delete. It carries its own grounds, so no caller can forget to check it.
@@ -28,6 +31,8 @@ pub enum NotDeletable {
     /// a target whose rules do not hold
     RulesFail(str)
     Checkout
+    /// a git worktree that must stay
+    Kept(str)
 }
 
 pub fn NotDeletable.why(n: NotDeletable) -> str {
@@ -38,6 +43,7 @@ pub fn NotDeletable.why(n: NotDeletable) -> str {
         .NotTarget => "not one of the targets",
         .RulesFail(needs_) => "does not look like a build folder: needs $needs_",
         .Checkout => "is a git checkout, not a build folder",
+        .Kept(why) => why.clone(),
     }
 }
 
@@ -47,14 +53,23 @@ pub fn NotDeletable.changed(n: NotDeletable) -> str {
 }
 
 /// The one check of what may be deleted: a real directory (never a symlink) whose grounds still
-/// hold. None: it may go.
-pub fn check_deletable(targets: Vec<Target>, r: Request) -> Option<NotDeletable> needs { std.os.Libc } {
-    let st = try { std.os.lstat_bytes(r.path)? } catch { std.os.Errno { code } => return .Some(.Missing(reason(code))) }
-    if kind_of(st) is .Symlink { return .Some(.Symlink) }
-    if !(kind_of(st) is .Folder) { return .Some(.NotFolder) }
-    if r.grounds is .AnyFolder { return .None }
-    let .Some(name) = leaf(r.path) else { return .Some(.NotTarget) }
-    let up = parent(r.path) ?? bytes(".")
+/// hold. A worktree is returned, for git to be told that it is gone.
+pub fn check_deletable(targets: Vec<Target>, r: Request) -> Result<Option<Worktree>, NotDeletable>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let st = try { std.os.lstat_bytes(r.path)? } catch { std.os.Errno { code } => return .Err(.Missing(reason(code))) }
+    if kind_of(st) is .Symlink { return .Err(.Symlink) }
+    if !(kind_of(st) is .Folder) { return .Err(.NotFolder) }
+    match r.grounds {
+        .AnyFolder => .Ok(.None),
+        .BuildFolder => match not_built(targets, r.path) { .Some(no) => .Err(no), .None => .Ok(.None) },
+        .Worktree { agreed } => match check_worktree(targets, r.path, agreed) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
+    }
+}
+
+/// Why the folder `path` is no build folder. None: it is one.
+priv fn not_built(targets: Vec<Target>, path: [u8]) -> Option<NotDeletable> needs { std.os.Libc } {
+    let .Some(name) = leaf(path) else { return .Some(.NotTarget) }
+    let up = parent(path) ?? bytes(".")
     let dir = try { std.os.DirFd.open_dir_bytes(up)? } catch { std.os.Errno { code } => return .Some(.Missing(reason(code))) }
     defer std.os.DirFd.close_quiet(move dir)
     for t in targets {
@@ -83,23 +98,29 @@ pub struct Deleting {
 pub fn delete_folders(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
-) needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+) needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     let in_place: Vec<Request> = []
+    let slow_trees: Vec<Worktree> = []
     let moved: Vec<Doomed> = []
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
     let batches: Vec<Batch> = []
     for r in requests {
-        let no: Option<str> = .None
-        if left(leave) {
-            no = .Some("interrupted, not deleted")
-        } else if check_deletable(how.targets, r) is .Some(why) {
-            // The results may be from a search that ran a while ago.
-            no = .Some(why.changed())
+        if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
+        // The results may be from a search that ran a while ago.
+        let tree = match check_deletable(how.targets, r) {
+            .Ok(t) => t,
+            .Err(why) => { fail_one(out, r.id, "${text(r.path)}: ${why.changed()}"); continue },
         }
-        if no is .Some(why) { fail_one(out, r.id, "${text(r.path)}: $why"); continue }
         match try move_in(how.at, r.path, r.id, mut batches) {
-            .Ok(d) => { moved.push(move d); from.push(r.path.clone()) },
-            .Err(_) => in_place.push(r.clone()),
+            .Ok(d) => {
+                moved.push(move d)
+                from.push(r.path.clone())
+                if tree is .Some(w) { forget_worktree(w) }
+            },
+            .Err(_) => {
+                in_place.push(r.clone())
+                if tree is .Some(w) { slow_trees.push(w) }
+            },
         }
     }
     let trashes = [b.trash.clone() for b in batches]
@@ -126,6 +147,7 @@ pub fn delete_folders(
         }
     }
     delete_in_place(how, in_place, turns, leave, out)
+    for w in slow_trees { forget_worktree(w) }
 }
 
 priv fn delete_in_place(
@@ -181,7 +203,7 @@ pub fn start_delete(
     move how: Deleting, move requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) -> Option<std.sys.Thread<()>>
-    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     let all = DeleteThread { how: move how, requests: move requests, turns: turns.share(), leave: leave.share(), out: out.share() }
     match std.sys.Thread.spawn(move all, { move d => delete_all_of(move d) }) {
         .Ok(t) => .Some(move t),
@@ -190,7 +212,7 @@ pub fn start_delete(
 }
 
 priv fn delete_all_of(move d: DeleteThread)
-    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     let DeleteThread { how, requests, turns, leave, out } = move d
     let from = std.perf.now_ns()
     delete_folders(how, requests, turns, leave, out)

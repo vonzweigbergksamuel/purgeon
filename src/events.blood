@@ -14,6 +14,10 @@ pub enum Event {
     Closed
     /// The newest file in this folder, when it was changed lately (see `Search.changed_since`).
     Changed { path: Vec<u8>, newest: i64 }
+    /// A git worktree was found. `Known` and `Checked` follow.
+    Worktree { id: u64, tree: Worktree }
+    /// Whether deleting this worktree would lose work.
+    Checked { id: u64, work: Checked }
     /// How the scan is done: "incremental" (change journal), "full" or "off".
     Index { how: str }
     /// Some of a folder that is being deleted is gone.

@@ -4,11 +4,12 @@ namespace varney
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Process = std.sys.SystemProcess, std.sys.Signals.Live,
-        std.os.Libc, BulkSys, ModeSys, PathSys, SignalSys,
+        std.os.Libc, BulkSys, ModeSys, PathSys, SignalSys, JournalSys, EnvSys,
         std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         ignore_closed_pipes()
         raise_file_limit()
+        prepare_for_git()
         let leave = std.sync.Shared.new_atomic<bool>(false)
         let busy = std.sync.Shared.new_atomic<bool>(false)
         // Before any other thread starts, so that no other thread gets the signals.
@@ -23,7 +24,7 @@ pub fn main() -> u8 {
 priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
     needs {
         std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
-        std.os.Libc, BulkSys, ModeSys, PathSys,
+        std.os.Libc, BulkSys, ModeSys, PathSys, JournalSys,
     } {
     let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
     let at = Setting {

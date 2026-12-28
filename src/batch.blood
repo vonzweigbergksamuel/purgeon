@@ -11,7 +11,10 @@ priv fn say(bytes: [u8]) -> bool needs { std.sys.Stdio } {
 /// Run a search to completion and return every hit that passes the filters, sorted and limited.
 /// With `--ndjson`, also write each hit as soon as its size is known.
 pub fn collect_all(o: Options) -> Collected
-    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock, std.sys.Stdio } {
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let scan = start_scan(o.scan, to)
@@ -56,7 +59,10 @@ priv fn stream(h: Hit, npkill: bool, now: i64) needs { std.sys.Stdio } {
 }
 
 pub fn run_scan(o: Options) -> u8
-    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock, std.sys.Stdio } {
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
     let c = collect_all(o)
     if o.npkill && !(o.format is .Text) {
         if o.format is .Ndjson { return 0 }
@@ -99,12 +105,13 @@ struct Refused { path: Vec<u8>, why: str }
 priv const RISKY: str = "risky location (use --force)"
 
 /// Why a path must not be deleted. None: it may.
-priv fn refuse_reason(o: Options, path: [u8]) -> Option<str> needs { std.os.Libc } {
+priv fn refuse_reason(o: Options, path: [u8]) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let r = Request { id: 0, path: path.to_vec(), grounds: grounds(o.force) }
     match check_deletable(o.scan.what.targets, r) {
-        .Some(.NotTarget) => .Some("not one of the targets ${target_names(o.scan.what.targets)} (use --force or -t)"),
-        .Some(e) => .Some(if e is .RulesFail(_) | .Checkout { "${e.why()} (use --force)" } else { e.why() }),
-        .None => if !o.force && risk_reason(text(path), o.home) is .Some(_) { .Some(RISKY) } else { .None },
+        .Err(.NotTarget) => .Some("not one of the targets ${target_names(o.scan.what.targets)} (use --force or -t)"),
+        .Err(e) => .Some(if e is .RulesFail(_) | .Checkout { "${e.why()} (use --force)" } else { e.why() }),
+        .Ok(_) => if !o.force && risk_reason(text(path), o.home) is .Some(_) { .Some(RISKY) } else { .None },
     }
 }
 
@@ -145,7 +152,7 @@ struct Outcome {
 priv fn delete_now(
     o: Options, candidates: Vec<Hit>, any_folder: bool, leave: std.sync.Shared<std.sync.Atomic<bool>>, from: u64,
 ) -> Outcome
-    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let would = total_of(candidates)
     let done = Outcome {
         gone: [false for _ in candidates], trouble: [Option.None for _ in candidates],
@@ -204,7 +211,10 @@ priv fn delete_and_report(
     o: Options, candidates: Vec<Hit>, refused: Vec<Refused>, any_folder: bool,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
-    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
     let from = std.perf.now_ns()
     let would = total_of(candidates)
     let dry_run = !(o.world is .Disk)
@@ -294,8 +304,8 @@ pub fn run_delete(
     o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
     needs {
-        std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process,
-        std.sys.Stdio,
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
     } {
     let ok: Vec<Vec<u8>> = []
     let refused: Vec<Refused> = []
@@ -330,7 +340,8 @@ pub fn run_delete_all(
     o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
     needs {
-        std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
     }
     fails { Usage } {
     if !o.yes && o.world is .Disk { fail Usage { message: "delete-all needs -y (or --dry-run to preview)" } }

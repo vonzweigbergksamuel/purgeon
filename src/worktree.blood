@@ -1,0 +1,342 @@
+/// Linked git worktrees (`git worktree add`). Unlike a build folder, one can hold work that is
+/// nowhere else, so each is checked with git, and again right before it is deleted. Known by git's
+/// own link in both directions, never by name. The main checkout and locked worktrees are never
+/// offered.
+namespace varney
+
+@derive(Eq)
+pub struct Worktree {
+    path: Vec<u8>,
+    /// the repository it belongs to (its `.git` folder)
+    repo: Vec<u8>,
+    /// None: on no branch (detached)
+    branch: Option<str>,
+    /// when something was last committed, checked out or staged in it
+    mtime: Option<i64>,
+}
+
+/// Would deleting a worktree lose work?
+@derive(Eq)
+pub enum Checked {
+    Checking
+    /// `unsaved` has found nothing
+    Saved
+    /// what would be lost, or why nobody can tell
+    Unsaved(str)
+}
+
+/// The path in a file such as `.git` ("gitdir: PATH"), relative to that file.
+priv fn pointer(file: [u8], prefix: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !(lstat(file) is .Some(st) && kind_of(st) is .File) { return .None }
+    let .Some(content) = read_file(file) else { return .None }
+    if content.len() < prefix.len() || !same(content.view_of()[0..prefix.len()], prefix) { return .None }
+    let end = content.len()
+    if end > prefix.len() && content[end - 1] == '\n' { end -= 1 }
+    let path = content.view_of()[prefix.len()..end]
+    if path.len() > 0 && path[0] == '/' { return .Some(path.to_vec()) }
+    match parent(file) { .Some(up) => .Some(join(up, path)), .None => .None }
+}
+
+priv fn real_opt(p: Option<Vec<u8>>) -> Option<Vec<u8>> needs { std.os.Libc, PathSys } {
+    let .Some(path) = p else { return .None }
+    try { .Some(real(path)?) } catch { std.os.Errno { .. } => .None }
+}
+
+/// The git folder of the checkout in `dir`.
+priv fn git_folder(dir: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let git = join(dir, ".git")
+    pointer(git, "gitdir: ") ?? git
+}
+
+/// The linked worktree at `dir`, if it is one that may be deleted.
+pub fn worktree_at(dir: [u8]) -> Option<Worktree> needs { std.os.Libc, BulkSys, PathSys } {
+    if !(lstat(dir) is .Some(st) && kind_of(st) is .Folder) { return .None }
+    let link = join(dir, ".git")
+    let .Some(admin) = real_opt(pointer(link, "gitdir: ")) else { return .None }
+    let .Some(all) = parent(admin) else { return .None }
+    let (back, itself) = match (real_opt(pointer(join(admin, "gitdir"), "")), real_opt(.Some(link))) {
+        (.Some(b), .Some(l)) => (b, l),
+        _ => return .None,
+    }
+    if !(leaf(all) is .Some(n) && same(n, "worktrees")) || !same(back, itself) || there(join(admin, "locked")) { return .None }
+    let (repo, place) = match (parent(all), parent(back)) { (.Some(r), .Some(p)) => (r, p), _ => return .None }
+    // A locked one inside would go along.
+    for l in linked(repo) { if l.locked && !same(l.dir, place) && within(l.dir, place) { return .None } }
+    let .Some(head) = read_file(join(admin, "HEAD")) else { return .None }
+    let on = text(head).trim()
+    .Some(Worktree {
+        path: dir.to_vec(),
+        repo,
+        branch: if on.starts_with(ON_BRANCH) { .Some(on[ON_BRANCH.len()..].clone()) } else { .None },
+        mtime: later(mtime(dir), git_activity(dir)),
+    })
+}
+
+priv const ON_BRANCH: str = "ref: refs/heads/"
+
+/// When something was last committed, checked out or staged in the checkout at `dir`.
+pub fn git_activity(dir: [u8]) -> Option<i64> needs { std.os.Libc } {
+    let git = git_folder(dir)
+    let newest: Option<i64> = .None
+    for f in ["HEAD", "index", "logs/HEAD"] { newest = later(newest, mtime(join(git, f))) }
+    newest
+}
+
+/// A worktree as its repository knows it.
+priv struct Linked { dir: Vec<u8>, locked: bool }
+
+/// The worktrees of the repository `git` (its `.git` folder) that exist.
+priv fn linked(git: [u8]) -> Vec<Linked> needs { std.os.Libc, BulkSys, PathSys } {
+    let out: Vec<Linked> = []
+    for admin in paths_in(join(git, "worktrees")) {
+        let .Some(link) = pointer(join(admin, "gitdir"), "") else { continue }
+        let .Some(dir) = real_opt(parent(link)) else { continue }
+        out.push(Linked { dir, locked: there(join(admin, "locked")) })
+    }
+    out
+}
+
+/// The worktrees below the root that belong to `repos` (folders with a `.git` in them).
+pub fn find_worktrees(what: Search, root: [u8], repos: Vec<Vec<u8>>) -> Vec<Worktree>
+    needs { std.os.Libc, BulkSys, PathSys } {
+    let gits = Map.new<Vec<u8>, bool>()
+    for dir in repos {
+        let .Some(git) = real_opt(.Some(git_folder(dir))) else { continue }
+        if parent(git) is .Some(up) && leaf(up) is .Some(n) && same(n, "worktrees") {
+            git = parent(up) ?? up // `dir` is a worktree itself
+        }
+        gits.insert(git, true)
+    }
+    let found = Map.new<Vec<u8>, bool>()
+    let out: Vec<Worktree> = []
+    for git in sorted_paths(gits) {
+        for l in linked(git) {
+            if !what.wants(root, l.dir) || found.contains(l.dir) { continue }
+            let .Some(w) = worktree_at(l.dir) else { continue }
+            found.insert(l.dir.clone(), true)
+            out.push(w)
+        }
+    }
+    out.sort_by { a, b => order(a.path, b.path) }
+    out
+}
+
+/// Is `dir` below the root, and not below a folder that is left out by name?
+priv fn Search.wants(what: Search, root: [u8], dir: [u8]) -> bool {
+    if !within(dir, root) || same(dir, root) { return false }
+    let from = root.len()
+    for i in root.len() + 1..dir.len() + 1 {
+        if i < dir.len() && dir[i] != '/' { continue }
+        if dir[from] == '/' { from += 1 }
+        let name = dir[from..i]
+        from = i
+        if one_of(name, what.excludes) || (what.exclude_hidden && name.len() > 0 && name[0] == '.') { return false }
+    }
+    true
+}
+
+/// The environment that git inherits from this program.
+pub shareable extern service EnvSys {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+    priv fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+}
+
+/// Before any other thread starts: GIT_DIR and such may point at another repository, and looking
+/// must not write to a repository or fetch what a partial clone lacks.
+pub fn prepare_for_git() needs { std.sys.Env, EnvSys } {
+    provide { std.mem.Arena } {
+        for (name, _) in std.sys.Env.vars() {
+            if !name.starts_with("GIT_") { continue }
+            let c = try { std.ffi.CStr.from_bytes(bytes(name))? } catch { std.Malformed { .. } => continue }
+            let _ = EnvSys.unsetenv(c)
+        }
+    }
+    let _ = EnvSys.setenv(c"GIT_OPTIONAL_LOCKS", c"0", 1)
+    let _ = EnvSys.setenv(c"GIT_NO_LAZY_FETCH", c"1", 1)
+    let _ = EnvSys.setenv(c"GIT_ALLOW_PROTOCOL", c"none", 1)
+}
+
+/// Run git in `dir` and return what it prints. None: it failed.
+///
+/// It starts no helpers of the repository (see also `prepare_for_git` and `brings_commands`).
+priv fn git(dir: [u8], args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let place: Option<str> = try { .Some(std.text.from_utf8_slice(dir)?) } catch { std.Malformed { .. } => .None }
+    let .Some(at) = place else { return .None }
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", at, "-c", "core.fsmonitor=false"]
+    for a in args { cmd.args.push(a.clone()) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Does the repository's own configuration define filters? `git status` runs those, and the
+/// configuration may have come with an unpacked archive: looking at folders must not run commands
+/// from them. The user's own filters (git-lfs) are fine. None: cannot tell.
+priv fn brings_commands(dir: [u8]) -> Option<bool> needs { std.sys.Process } {
+    let .Some(all) = git(dir, ["config", "--show-scope", "-z", "--list"]) else { return .None }
+    let parts = std.text.split(all, "\0")
+    for i in 0..parts.len() / 2 {
+        let scope = parts[2 * i]
+        let key = std.text.split(parts[2 * i + 1], "\n")[0]
+        let runs = key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process")
+        if key.starts_with("filter.") && runs && scope != "system" && scope != "global" { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Other repositories and worktrees inside `w`. git says nothing about those in ignored folders,
+/// where agents like to put worktrees, so this looks everywhere, whatever the scan was told to
+/// leave out. Only build folders are skipped: some package managers keep checkouts in them.
+/// None: a folder cannot be read.
+priv fn repos_inside(targets: Vec<Target>, w: Worktree) -> Option<u64>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys } {
+    let .Some(dir) = real_opt(.Some(w.path.clone())) else { return .None }
+    let what = Search {
+        targets: targets.clone(), excludes: [], ignored: [], exclude_hidden: false, include_sensitive: true,
+        home_library: "", no_size: true, repos: true, changed_since: .None,
+    }
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let walker = start_search(.Tree(dir.clone()), move what, Map.new<Vec<u8>, Size>(), 2, to)
+    let found = Map.new<Vec<u8>, bool>()
+    for l in linked(w.repo) { if within(l.dir, dir) { found.insert(l.dir.clone(), true) } }
+    let closed = false
+    while true {
+        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+            .Repo { path } => found.insert(path, true),
+            .Closed => { closed = true },
+            .Done { .. } => break,
+            _ => (),
+        }
+    }
+    wait_for(move walker)
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+    let _ = found.remove(dir)
+    if closed { .None } else { .Some(found.len()) }
+}
+
+priv const BUSY: [str; 6] = [
+    "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+]
+
+priv fn say_count(mut lost: Vec<str>, n: u64, one: str, many: str) {
+    if n == 1 { lost.push("1 $one") } else if n > 1 { lost.push("$n $many") }
+}
+
+/// What deleting `w` would lose. Anything unclear counts. None: nothing. The scan and the last
+/// check both ask this, so they cannot disagree.
+pub fn unsaved(targets: Vec<Target>, w: Worktree) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let lost: Vec<str> = []
+    match repos_inside(targets, w) {
+        .Some(n) => say_count(mut lost, n, "other git repository inside", "other git repositories inside"),
+        .None => return .Some("a folder in it cannot be read"),
+    }
+    match brings_commands(w.path) {
+        .Some(false) => (),
+        .Some(true) => return .Some("not checked: its repository has filter commands of its own"),
+        .None => return .Some("git could not check it"),
+    }
+    // A submodule that is checked out was counted above. git would start another git in it, with
+    // the configuration found there.
+    let status = git(w.path, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=dirty"])
+    // A branch stays in the repository. Commits on no branch go with the worktree.
+    let alone = git(w.path, ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"])
+    let (changes, commits) = match (status, alone) {
+        (.Some(s), .Some(n)) => (lines_of(bytes(s)).len(), decimal(bytes(n.trim()))),
+        _ => return .Some("git could not check it"),
+    }
+    let .Some(n) = commits else { return .Some("git could not check it") }
+    say_count(mut lost, changes, "file not committed", "files not committed")
+    say_count(mut lost, n, "commit on no branch", "commits on no branch")
+    let admin = pointer(join(w.path, ".git"), "gitdir: ")
+    let busy = match admin { .Some(a) => BUSY.any({ f => there(join(a, f)) }), .None => true }
+    if busy { lost.push("in the middle of a merge or rebase") }
+    if lost.is_empty() { .None } else { .Some(std.text.join(lost, ", ")) }
+}
+
+/// The last check, right before the worktree at `dir` is deleted. `agreed`: see `Grounds.Worktree`.
+pub fn check_worktree(targets: Vec<Target>, dir: [u8], agreed: Option<str>) -> Result<Worktree, str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let .Some(w) = worktree_at(dir) else { return .Err("no longer a worktree that can be deleted") }
+    let now = unsaved(targets, w)
+    if now is .None || now == agreed { return .Ok(w) }
+    .Err("kept, it has unsaved work now: ${now ?? ""}")
+}
+
+/// Tell git that a deleted worktree is gone, so its branch can be checked out again. Not important
+/// when it fails: `git worktree prune` does the same.
+pub fn forget_worktree(w: Worktree) needs { std.os.Libc, std.sys.Process } {
+    if there(w.path) { return }
+    let path: Option<str> = try { .Some(std.text.from_utf8_slice(w.path)?) } catch { std.Malformed { .. } => .None }
+    if path is .Some(p) { let _ = git(w.repo, ["worktree", "remove", "--force", p]) }
+}
+
+/// One of the threads that check worktrees with git.
+priv struct CheckThread {
+    targets: Vec<Target>,
+    found: Vec<Worktree>,
+    first_id: u64,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
+    out: std.sync.Sink<Event>,
+}
+
+priv fn CheckThread.run(move t: CheckThread)
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let CheckThread { targets, found, first_id, next, out } = move t
+    while true {
+        let i = next.with { n => n.fetch_add(1, .SeqCst) }
+        if i >= found.len() { break }
+        let work = match unsaved(targets, found[i]) { .Some(what) => Checked.Unsaved(what), .None => Checked.Saved }
+        tell(out, .Checked { id: first_id + i, work })
+    }
+    std.sync.Shared.release_atomic(move next)
+    std.sync.Sink.release(move out)
+}
+
+/// Find, measure and check worktrees, with ids from `first_id`. Sends `Worktree`, then `Known` and
+/// `Checked` for each, and returns when all are done.
+pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: u64, out: std.sync.Sink<Event>)
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let found = find_worktrees(s.what, s.root, repos)
+    for i in 0..found.len() {
+        found[i].mtime = ages.of(found[i].path, found[i].mtime)
+        tell(out, .Worktree { id: first_id + i, tree: found[i].clone() })
+    }
+    if found.is_empty() { return }
+    let next = std.sync.Shared.new_atomic<u64>(0u64)
+    let threads = Vec.new_linear<Option<std.sys.Thread<()>>>()
+    for _ in 0..std.num.min(found.len(), 4u64) {
+        let t = CheckThread { targets: s.what.targets.clone(), found: found.clone(), first_id, next: next.share(), out: out.share() }
+        match std.sys.Thread.spawn(move t, { move t => t.run() }) {
+            .Ok(t) => threads.push_linear(.Some(move t)),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run() },
+        }
+    }
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    if s.what.no_size {
+        for i in 0..found.len() { tell(to, .Sized { id: i, bytes: 0 }) }
+        tell(to, .Done { ms: 0 })
+    } else {
+        let paths = [w.path.clone() for w in found]
+        wait_for(start_search(.Folders(paths), s.what.clone(), Map.new<Vec<u8>, Size>(), s.threads, to))
+    }
+    while true {
+        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+            .Sized { id, bytes } => {
+                let w = found[id]
+                tell(out, .Known { id: first_id + id, path: w.path.clone(), sig: 0, bytes, mtime: w.mtime })
+            },
+            .Done { .. } => break,
+            _ => (),
+        }
+    }
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+    threads.drain_with { move t => wait_for(move t) }
+    std.sync.Shared.release_atomic(move next)
+}

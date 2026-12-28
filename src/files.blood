@@ -75,8 +75,8 @@ priv const PATH_MAX: u64 = 4096
 struct Limit { cur: u64, max: u64 }
 
 pub shareable extern service PathSys {
-    /// `out` crosses as its address and its length; C ignores the length. It needs PATH_MAX bytes.
-    priv fn realpath(path: std.ffi.CStr, mut out: [u8]) -> u64 = "realpath";
+    /// `out` needs PATH_MAX bytes.
+    priv fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath";
     priv fn getrlimit(what: i32, mut to: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
     priv fn setrlimit(what: i32, mut to: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
 }

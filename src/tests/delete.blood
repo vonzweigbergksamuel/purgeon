@@ -4,7 +4,7 @@ namespace varney
 /// Everything that a delete says, and the threads and flags it needs.
 priv fn delete_in(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
-) -> Vec<str> needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+) -> Vec<str> needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let leave = std.sync.Shared.new_atomic<bool>(false)
@@ -24,7 +24,7 @@ priv fn delete_in(
 }
 
 test "a trash folder swapped for a symlink redirects nothing" {
-    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
@@ -54,12 +54,13 @@ test "a trash folder swapped for a symlink redirects nothing" {
     }
 }
 
-priv fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable> needs { std.os.Libc } {
-    check_deletable(targets, Request { id: 0, path: t.b(rel), grounds })
+priv fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match check_deletable(targets, Request { id: 0, path: t.b(rel), grounds: grounds.clone() }) { .Ok(_) => .None, .Err(no) => .Some(no) }
 }
 
 test "folders are checked again right before deleting" {
-    provide { std.sys.Host, std.os.Libc, BulkSys } {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
@@ -85,7 +86,7 @@ test "folders are checked again right before deleting" {
 
 test "opening a folder never follows a symlink" {
     // One system call decides, so there is no moment to swap in a symlink.
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
@@ -101,7 +102,7 @@ test "opening a folder never follows a symlink" {
 }
 
 test "a background process that cannot start is reported" {
-    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
@@ -117,7 +118,7 @@ test "a background process that cannot start is reported" {
 }
 
 test "a delete frees each folder and leaves the rest alone" {
-    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }

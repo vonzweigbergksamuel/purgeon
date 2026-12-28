@@ -97,20 +97,20 @@ priv fn TrashDir.set_note(t: TrashDir, note: str) needs { std.os.Libc } fails { 
 }
 
 /// One thing in a trash folder.
-priv struct Entry { name: Vec<u8>, is_dir: bool }
+priv struct Leftover { name: Vec<u8>, is_dir: bool }
 
 /// Everything in it but the marker, and but AppleDouble files unless `all`.
-priv fn TrashDir.entries(t: TrashDir, all: bool) -> Vec<Entry> needs { std.os.Libc, BulkSys } {
-    let out: Vec<Entry> = []
+priv fn TrashDir.entries(t: TrashDir, all: bool) -> Vec<Leftover> needs { std.os.Libc, BulkSys } {
+    let out: Vec<Leftover> = []
     // Opened anew: listing a directory moves the position of its fd.
     let dir = try { t.dir.open_dir_at_nofollow(".")? } catch { std.os.Errno { .. } => return out }
     defer std.os.DirFd.close_quiet(move dir)
     let l = Listing.new()
     let _ = try { l.read(dir, .Files)?; true } catch { std.os.Errno { .. } => false }
-    for n in l.dirs { if all || !apple_double(l.name(n)) { out.push(Entry { name: l.name(n).to_vec(), is_dir: true }) } }
+    for n in l.dirs { if all || !apple_double(l.name(n)) { out.push(Leftover { name: l.name(n).to_vec(), is_dir: true }) } }
     for n in l.files {
         if same(l.name(n), TRASH) || (!all && apple_double(l.name(n))) { continue }
-        out.push(Entry { name: l.name(n).to_vec(), is_dir: false })
+        out.push(Leftover { name: l.name(n).to_vec(), is_dir: false })
     }
     out
 }

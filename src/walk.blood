@@ -48,6 +48,8 @@ pub struct Search {
 pub enum Start {
     /// Look for target folders below this one.
     Tree(Vec<u8>)
+    /// Report what the change journal says is unchanged, and walk only what changed.
+    Changes(Plan)
     /// Just measure these folders. Their numbers are their places in the list.
     Folders(Vec<Vec<u8>>)
 }
@@ -58,10 +60,12 @@ priv struct Crew {
     pending: std.sync.Atomic<u64>,
     idle: std.sync.Atomic<u32>,
     next_id: std.sync.Atomic<u64>,
+    /// folders that an incremental scan has reported already: the walk skips them
+    known: Map<Vec<u8>, bool>,
 }
 
-/// Search or measure, and return when it is done. Reports `Found` and `Sized` for each folder,
-/// and what else `what` asks for.
+/// Search or measure, and return when it is done. Reports `Found` and then `Sized` (or `Known`, when
+/// nothing has changed) for each folder, and what else `what` asks for.
 pub fn search(
     start: Start, what: Search, sizes: Map<Vec<u8>, Size>, threads: u64, out: std.sync.Sink<Event>,
 ) needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
@@ -70,9 +74,11 @@ pub fn search(
         pending: std.sync.Atomic.new<u64>(1u64),
         idle: std.sync.Atomic.new<u32>(0u32),
         next_id: std.sync.Atomic.new<u64>(0u64),
+        known: match start { .Changes(plan) => plan.reported(), _ => Map.new<Vec<u8>, bool>() },
     }
     match start {
         .Tree(root) => crew.line_up(root, .Search),
+        .Changes(plan) => crew.start_from(plan, what, sizes, out),
         .Folders(list) => {
             for path in list { crew.line_up(path, .Measure(Found.new(crew.next_id.fetch_add(1, .SeqCst)))) }
         },
@@ -83,6 +89,27 @@ pub fn search(
     let Crew { queue, .. } = move crew
     std.sync.Channel.close_drain(move queue) { move j => drop_job(move j) }
     std.os.DirPinPool.close(move pool)
+}
+
+priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, Size>, out: std.sync.Sink<Event>)
+    needs { std.os.Libc } {
+    for k in plan.known {
+        let id = c.next_id.fetch_add(1, .SeqCst)
+        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig })
+        tell(out, .Known { id, path: k.path.clone(), sig: k.entry.sig, bytes: k.entry.bytes, mtime: k.entry.mtime })
+    }
+    // Something changed inside these: measure again, never from the size cache.
+    for path in plan.resize { c.line_up_found(path, what, .None, out) }
+    for path in plan.new_hits { c.line_up_found(path, what, .Some(sizes), out) }
+    for path in plan.deep { c.line_up(path, .Search) }
+    for path in plan.look { c.line_up(path, .Look) }
+}
+
+priv fn Crew.line_up_found(
+    c: Crew, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
+) needs { std.os.Libc } {
+    let id = c.next_id.fetch_add(1, .SeqCst)
+    if report_found(id, path, what, sizes, out) { c.line_up(path, .Measure(Found.new(id))) }
 }
 
 /// How many parent folders may stay open; the rest are opened by their whole path.
@@ -233,6 +260,7 @@ priv fn Crew.look_through(
             .Skip => drop_job(move next),
             .Enter => local.push_linear(move next),
             .Found => {
+                if !c.known.is_empty() && c.known.contains(path.to_vec()) { drop_job(move next); continue }
                 let id = c.next_id.fetch_add(1, .SeqCst)
                 if report_found(id, path, what, .Some(sizes), out) {
                     local.push_linear(job.child(name, .Measure(Found.new(id))))
@@ -321,7 +349,7 @@ priv fn exists(dir: std.os.DirFd, rel: str) -> bool needs { std.os.Libc } {
     } catch { std.os.Errno { .. } => false }
 }
 
-priv fn one_of(name: [u8], names: Vec<str>) -> bool {
+pub fn one_of(name: [u8], names: Vec<str>) -> bool {
     for n in names { if same(name, n) { return true } }
     false
 }
