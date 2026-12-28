@@ -199,7 +199,7 @@ pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
             Redraw { now: true, sort: false }
         },
         // only between the walk and the scan
-        .Sized { .. } | .Repo { .. } | .Closed | .Changed { .. } => Redraw { now: false, sort: false },
+        .Sized { .. } | .Repo { .. } | .Closed { .. } | .Changed { .. } => Redraw { now: false, sort: false },
     }
 }
 
@@ -284,9 +284,6 @@ pub fn Tui.outermost(t: Tui, ids: Vec<u64>) -> Vec<u64> {
     }
     out
 }
-
-/// Sorts after every time: an unknown age counts as young.
-priv const NEVER: i64 = 9_223_372_036_854_775_807
 
 pub fn Tui.resort(mut t: Tui) {
     let keep: Option<u64> = if t.cursor < t.order.len() { .Some(t.order[t.cursor]) } else { .None }

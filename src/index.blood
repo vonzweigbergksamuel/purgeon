@@ -5,8 +5,9 @@
 /// journal UUID, the journal event id captured *before* the walk, the time of the last full walk
 /// and the root; then one `mount \t path` line per mount point below the root and one
 /// `bytes \t mtime \t signature \t path` line per folder. For the ages of projects it also
-/// remembers where the repositories are (`repo \t path`), and when the newest file of each folder
-/// was changed (`changed \t mtime \t path`).
+/// remembers where the repositories are (`repo \t path`), when the newest file of each folder was
+/// changed (`changed \t mtime \t path`), and which folders could not be read (`closed \t path`):
+/// those are walked again every time.
 /// It is used only when the UUID and the mount points match, the last full walk is less than 3
 /// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
 /// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
@@ -14,7 +15,7 @@
 namespace varney
 
 priv const MAX_AGE_SECS: i64 = 259_200
-priv const MAGIC: str = "purgeon-index\t4"
+priv const MAGIC: str = "purgeon-index\t5"
 
 pub struct Index {
     stamp: Stamp,
@@ -23,6 +24,8 @@ pub struct Index {
     root: Vec<u8>,
     hits: Map<Vec<u8>, Entry>,
     repos: Vec<Vec<u8>>,
+    /// the folders that could not be read
+    closed: Vec<Vec<u8>>,
     /// the folders with files in them, sorted
     changed: Vec<Fresh>,
 }
@@ -64,7 +67,7 @@ pub fn load_index(file: [u8]) -> Option<Index> needs { std.os.Libc } {
     let (event_id, walked) = match (decimal(head[3]), decimal(head[4])) { (.Some(e), .Some(w)) => (e, w), _ => return .None }
     let x = Index {
         stamp: Stamp { uuid: text(head[2]), event_id, mounts: [] }, walked: walked.to_i64(), root: head[5].clone(),
-        hits: Map.new<Vec<u8>, Entry>(), repos: [], changed: [],
+        hits: Map.new<Vec<u8>, Entry>(), repos: [], closed: [], changed: [],
     }
     for i in 1..lines.len() { if !x.take_line(content.view_of()[lines[i].0..lines[i].1]) { return .None } }
     .Some(x)
@@ -78,8 +81,13 @@ priv fn Index.take_line(mut x: Index, line: [u8]) -> bool {
         x.changed.push(Fresh { path: f[2].clone(), newest: newest.to_i64() })
         return true
     }
-    if f.len() == 2 && one_of(f[0], ["mount", "repo"]) {
-        if same(f[0], "mount") { x.stamp.mounts.push(f[1].clone()) } else { x.repos.push(f[1].clone()) }
+    if f.len() == 2 {
+        match text(f[0]) {
+            "mount" => x.stamp.mounts.push(f[1].clone()),
+            "repo" => x.repos.push(f[1].clone()),
+            "closed" => x.closed.push(f[1].clone()),
+            _ => return false,
+        }
         return true
     }
     if f.len() != 4 { return false }
@@ -102,7 +110,7 @@ pub fn save_index(file: [u8], x: Index) needs { std.os.Libc } {
     out.push_bytes(x.root)
     out.push_str("\n")
     let fits = true
-    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone())] {
+    for (kind, list) in [("mount", x.stamp.mounts.clone()), ("repo", x.repos.clone()), ("closed", x.closed.clone())] {
         for p in list {
             // a mount point that does not fit never matches: a full walk
             if kind != "mount" && !fits_a_field(p) { fits = false }
@@ -175,7 +183,9 @@ pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
     }
     let look: Vec<Vec<u8>> = []
     if s.ages { look = [d.clone() for d in sorted_paths(touched(x.hits, s.root, events)) if searched(s.what, s.root, d)] }
-    let .Some(plan) = plan_from(s.what, s.root, std.mem.take(mut x.hits), events, now.mounts) else { return .None }
+    let always = now.mounts.clone()
+    for p in x.closed { always.push(p.clone()) }
+    let .Some(plan) = plan_from(s.what, s.root, std.mem.take(mut x.hits), events, always) else { return .None }
     plan.repos = move repos
     plan.look = move look
     let changed = still_known(x.changed, plan, events)

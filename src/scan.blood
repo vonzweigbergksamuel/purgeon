@@ -72,6 +72,7 @@ priv fn ScanThread.run(move t: ScanThread)
     tell(out, .Index { how: if planned is .Some(_) { "incremental" } else if stamp is .Some(_) { "full" } else { "off" } })
     let repos = Map.new<Vec<u8>, bool>()
     let changed: Vec<Fresh> = []
+    let closed = Map.new<Vec<u8>, bool>()
     let (plan, walked) = match planned {
         .Some(p) => {
             for r in p.plan.repos { repos.insert(r.clone(), true) }
@@ -95,6 +96,7 @@ priv fn ScanThread.run(move t: ScanThread)
         match move ev {
             .Changed { path, newest } => changed.push(Fresh { path, newest }),
             .Repo { path } => repos.insert(path, true),
+            .Closed { path } => closed.insert(path, true),
             .Found { id, path, sig, risk } => {
                 next_id = std.num.max(next_id, id + 1)
                 waiting.insert(id, Pending { path: path.clone(), sig })
@@ -123,17 +125,21 @@ priv fn ScanThread.run(move t: ScanThread)
     // Written before `Done` is passed on: the caller may exit right after.
     repos.retain({ dir, _ => there(join(dir, ".git")) })
     let checkouts = sorted_paths(repos)
+    let unread = sorted_paths(closed)
     if stamp is .Some(at) && s.index_file() is .Some(file) {
         let known = hits.clone()
         // The journal is not asked about ~/Library: that store is measured every time.
         if store is .Some(path) { let _ = known.shift_remove(path) }
-        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: move known, repos: checkouts.clone(), changed: changed.clone() })
+        save_index(file, Index {
+            stamp: at, walked, root: s.root.clone(), hits: move known, repos: checkouts.clone(), closed: unread.clone(),
+            changed: changed.clone(),
+        })
     }
-    let ages = Ages.new(s.root, move changed, checkouts)
+    let ages = Ages.new(s.root, move changed, checkouts, unread)
     if s.ages {
         let paths = hits.keys_view()
         for i in 0..paths.len() {
-            let (e, dir) = match (hits.lookup(paths[i]), parent(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
+            let (e, dir) = match (hits.lookup(paths[i]), project_of(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
             if is_pnpm_store(paths[i]) { continue } // it belongs to no project
             let mtime = ages.of(dir, e.mtime)
             if mtime != e.mtime { tell(out, .Known { id: ids[i], path: paths[i].clone(), sig: e.sig, bytes: e.bytes, mtime }) }

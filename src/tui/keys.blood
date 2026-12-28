@@ -84,7 +84,7 @@ priv fn Tui.list_key(mut t: Tui, key: Key) {
         },
         .Char('?') => { t.prompt = .Help },
         .Char('o') => {
-            if !(t.o.world is .Demo) && t.current() is .Some(id) { t.reveal = parent(t.items[id].path) }
+            if !(t.o.world is .Demo) && t.current() is .Some(id) { t.reveal = project_of(t.items[id].path) }
         },
         .Esc if !t.filter.is_empty() => { t.filter = ""; t.resort() },
         .Esc | .Left => t.back_to_amount(),

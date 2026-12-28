@@ -28,11 +28,14 @@ pub fn Options.passes(o: Options, bytes: u64, mtime: Option<i64>, now: i64) -> b
     match age_days(mtime, now) { .Some(age) => age >= days, .None => false }
 }
 
+/// Sorts after every time: an unknown age counts as young.
+pub const NEVER: i64 = 9_223_372_036_854_775_807
+
 pub fn arrange(mut hits: Vec<Hit>, by: Sort, limit: Option<u64>) {
     match by {
         .Size => hits.sort_by { a, b => b.bytes.cmp(a.bytes) },
         .Path => hits.sort_by { a, b => order(a.path, b.path) },
-        .Age => hits.sort_by { a, b => (a.mtime ?? 0i64).cmp(b.mtime ?? 0i64) },
+        .Age => hits.sort_by { a, b => (a.mtime ?? NEVER).cmp(b.mtime ?? NEVER) },
         .None => (),
     }
     if limit is .Some(n) { hits.truncate(n) }

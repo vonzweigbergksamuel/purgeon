@@ -211,7 +211,7 @@ priv fn Crew.run(
                 .Search => if what.times { Want.Times } else { Want.Folders },
             }
             // After an error, go on with what was read.
-            let _ = try { list.read(dir, want)?; true } catch { std.os.Errno { .. } => false }
+            try { list.read(dir, want)? } catch { std.os.Errno { code } => job.tell_closed(code, what, out) }
             let found = Vec.new_linear<Job>()
             match job.work {
                 .Measure(f) => measure(job, f, list, mut found),
@@ -230,15 +230,20 @@ priv fn Crew.run(
             }
             found.drain_with { move j => drop_job(move j) }
         },
-        .Err(e) => {
-            if what.repos && job.work is .Search && e.code == std.os.EACCES { tell(out, .Closed) }
-        },
+        .Err(e) => job.tell_closed(e.code, what, out),
     }
     if job.work is .Measure(f) {
         let done = f.with { f => if f.pending.fetch_sub(1, .SeqCst) == 1 { Option.Some((f.id, f.bytes.load(.SeqCst))) } else { Option.None } }
         if done is .Some(d) { tell(out, .Sized { id: d.0, bytes: d.1 }) }
     }
     drop_job(move job)
+}
+
+/// Nobody knows what is in this folder. One that is gone, or no folder any more, holds nothing.
+priv fn Job.tell_closed(j: Job, code: i32, what: Search, out: std.sync.Sink<Event>) {
+    if j.work is .Measure(_) || !(what.repos || what.times) { return }
+    if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { return }
+    tell(out, .Closed { path: j.path.view_range(0, j.path.len() - 1).to_vec() })
 }
 
 priv fn measure(job: Job, shared: std.sync.Shared<Found>, list: Listing, mut local: Vec<Job>) {

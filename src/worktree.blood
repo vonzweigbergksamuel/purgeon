@@ -68,18 +68,22 @@ pub fn worktree_at(dir: [u8]) -> Option<Worktree> needs { std.os.Libc, BulkSys, 
         path: dir.to_vec(),
         repo,
         branch: if on.starts_with(ON_BRANCH) { .Some(on[ON_BRANCH.len()..].clone()) } else { .None },
-        mtime: later(mtime(dir), git_activity(dir)),
+        mtime: if git_activity(dir) is .Some(at) && mtime(dir) is .Some(own) { .Some(std.num.max(at, own)) } else { .None },
     })
 }
 
 priv const ON_BRANCH: str = "ref: refs/heads/"
 
-/// When something was last committed, checked out or staged in the checkout at `dir`.
+/// When something was last committed, checked out or staged in the checkout at `dir`. 0: never. None:
+/// its `.git` cannot be read, or leads nowhere.
 pub fn git_activity(dir: [u8]) -> Option<i64> needs { std.os.Libc } {
     let git = git_folder(dir)
-    let newest: Option<i64> = .None
-    for f in ["HEAD", "index", "logs/HEAD"] { newest = later(newest, mtime(join(git, f))) }
-    newest
+    let newest: i64 = 0
+    for f in ["HEAD", "index", "logs/HEAD"] {
+        try { newest = std.num.max(newest, std.sys.stat_mtime(std.os.stat_bytes(join(git, f))?).sec) }
+            catch { std.os.Errno { code } => if code != std.os.ENOENT { return .None } }
+    }
+    if newest == 0 && !same(git, join(dir, ".git")) { .None } else { .Some(newest) }
 }
 
 /// A worktree as its repository knows it.
@@ -206,7 +210,7 @@ priv fn repos_inside(w: Worktree) -> Option<u64>
     while true {
         match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
             .Repo { path } => found.insert(path, true),
-            .Closed => { closed = true },
+            .Closed { .. } => { closed = true },
             .Done { .. } => break,
             _ => (),
         }

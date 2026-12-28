@@ -346,7 +346,7 @@ test "the index comes back as it was written" {
         assert leaf(file) is .Some(name) && text(name).starts_with("index-") && within(file, t.b("cache"))
         let stamp = Stamp { uuid: "ABC-123", event_id: 42, mounts: [bytes("/x/disk")] }
         let hits = t.index_of(o.scan.what)
-        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], changed: [
+        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], closed: [t.b("c")], changed: [
             Fresh { path: t.b("a/src"), newest: 98 },
             // an odd name counts for the folder above, and does not cost the index
             Fresh { path: t.b("b/src/new\nline"), newest: 99 },
@@ -370,6 +370,16 @@ test "changes in a .git folder point at its repository" {
     assert changed_repos(hits, bytes("/r"), [t.ev(n, 0) for n in names]) == want
 }
 
+test "the project of a folder is above what its rule names" {
+    for t in profile_targets("all") {
+        for r in t.rules {
+            let of = if r.inside is .Some(up) { "/p/$up/${t.name}" } else { "/p/${t.name}" }
+            assert project_of(bytes(of)) == .Some(bytes("/p"))
+        }
+    }
+    assert project_of(bytes("/p/bundle")) == .Some(bytes("/p")) && project_of(bytes("/node_modules")) == .Some(bytes("/"))
+}
+
 /// The projects that count as changed lately, after a search from `start`.
 priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock } {
     let repos: Vec<Vec<u8>> = if start is .Changes(plan) { plan.repos.clone() } else { [] } // as a scan does
@@ -378,16 +388,18 @@ priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.
     search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
     std.sync.Sink.release(move to)
     let (projects, changed): (Vec<Vec<u8>>, Vec<Fresh>) = ([], [])
+    let closed: Vec<Vec<u8>> = []
     while events.try_recv() is .Ok(ev) {
         match ev {
             .Found { path, .. } => projects.push(parent(path) ?? []),
             .Changed { path, newest } => changed.push(Fresh { path: path.clone(), newest }),
             .Repo { path } => repos.push(path.clone()),
+            .Closed { path } => closed.push(path.clone()),
             _ => (),
         }
     }
     std.sync.Channel.release(move events)
-    let ages = Ages.new(bytes(t.dir), move changed, repos)
+    let ages = Ages.new(bytes(t.dir), move changed, repos, closed)
     let since = now_secs() - RECENT_SECS.to_i64()
     let out: Vec<str> = []
     projects.sort_by { a, b => order(a, b) }

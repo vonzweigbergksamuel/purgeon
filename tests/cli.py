@@ -258,6 +258,55 @@ class Cli(Case):
         self.assertEqual(paths(j["deleted"]), [old])
         self.assertTrue(exists(active))
 
+    def test_a_folder_named_with_the_one_around_it_belongs_to_the_project_above(self):
+        fx = self.fx("age-bundle")
+        bundle = fx.dir("app/vendor/bundle/ruby")
+        fx.file("app/Gemfile")
+        fx.file("app/lib/x.rb", 10)
+        fx.age()
+        args = "delete-all", "-p", "ruby", "--older-than", "90", "--dry-run"
+        self.assertEqual(paths(fx.json(*args)[0]["would_delete"]), [os.path.dirname(bundle)])
+        fx.file("app/lib/x.rb", 11)
+        self.assertEqual(fx.json(*args)[0]["would_delete"], [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root may read everything")
+    def test_the_age_is_unknown_when_a_part_cannot_be_read(self):
+        fx = self.fx("age-closed")
+        old = fx.project("old")
+        fx.file("src-closed/src/x.js", 10)
+        fx.file("repo/apps/x.js", 10)
+        for p in "src-closed", "repo/a", "git-closed":
+            fx.project(p)
+        for p in "repo", "git-closed":
+            fx.git(p, "init", "-q")
+        fx.git("git-closed", "commit", "-q", "--allow-empty", "-m", "a")
+        store = self.store(fx, ".pnpm-store")
+        fx.age()
+        subprocess.run(["find", store, "-exec", "touch", "-t", "202001010000", "{}", "+"], check=True)
+        filters = "--older-than", "90"
+        everything = paths(fx.json("scan", *filters)[0]["results"])
+        self.assertEqual(everything, sorted(fx.p(f"{p}/node_modules") for p in ("old", "src-closed", "repo/a", "git-closed")))
+        closed = [fx.p(p) for p in ("src-closed/src", "repo/apps", "git-closed/.git")] + [f"{store}/v10/files"]
+        for d in closed:
+            os.chmod(d, 0)
+        try:
+            self.assertEqual(paths(fx.json("scan", *filters)[0]["results"]), [old])
+            j, _ = fx.json("scan", "-s", "age")
+            self.assertEqual(order(j)[0], old)  # unknown is not oldest
+            self.assertEqual([r["age_days"] for r in j["results"][1:]], [None] * 3)
+            self.assertEqual(fx.json("scan", fx.home, "-t", ".pnpm-store", "--include-sensitive", *filters)[0]["results"], [])
+            t = Term(fx, "-t", "node_modules")
+            t.wait_for("scanned in")
+            t.press("\r")  # Safe
+            t.wait_for("in 1 of 1 folder will be deleted")
+            t.press("q")
+            t.wait()
+            j, _ = fx.json("delete-all", "-y", *filters)
+            self.assertEqual(paths(j["deleted"]), [old])
+        finally:
+            for d in closed:
+                os.chmod(d, 0o755)
+
     def test_activity_in_the_repository_makes_its_projects_young(self):
         fx = self.fx("age-git")
         fx.project("repo/packages/a")

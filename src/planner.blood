@@ -256,6 +256,7 @@ priv fn changes_of(targets: Vec<Target>, root: [u8], hits: Map<Vec<u8>, Entry>, 
         // Removed, renamed or unknown: what is there now may be something else entirely.
         if nearest(gone, "", h) is .Some(_) { c.need(h, true) }
         else if c.shallow.index_of_slice_opt(h.view_of()[0..up_from(h, h.len())]) is .Some(_) { c.need(h, false) }
+        else if project_of(h) is .Some(p) && c.shallow.contains(p) { c.need(h, false) }
     }
     .Some(c)
 }
@@ -270,8 +271,8 @@ priv fn topmost(move dirs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 /// Turn what an earlier scan knew + the journal's events since into a plan. None: do a full walk.
 ///
-/// `mounts` are the mount points below the root. The journal of the root's disk says nothing
-/// about them, so they are always walked.
+/// `mounts` are the mount points below the root, and the folders that could not be read. The journal
+/// of the root's disk says nothing about what is in them, so they are always walked.
 pub fn plan_from(
     what: Search, root: [u8], move hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>,
 ) -> Option<Plan> needs { std.os.Libc, BulkSys } {

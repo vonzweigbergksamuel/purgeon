@@ -305,6 +305,38 @@ class Incremental(Case):
         os.utime(fx.p("b/src/deep"), (0, 0))
         self.assertEqual(young("incremental"), ["a", "new-name", "repo/d"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root may read everything")
+    def test_a_folder_that_cannot_be_read_keeps_the_age_unknown(self):
+        fx = self.fx("inc-closed")
+        for p in "a", "b", "c":
+            fx.project(p)
+            fx.file(f"{p}/src/x.js", 10)
+        fx.project("a/src/inner")
+        fx.git("c", "init", "-q")
+        fx.age()
+
+        def ages(index):
+            j, _ = fx.json("scan", "-s", "path")
+            self.assertEqual(j["index"], index)
+            return {os.path.relpath(r["path"], fx.work).removesuffix("/node_modules"): r["age_days"] and r["age_days"] > 90
+                    for r in j["results"]}
+
+        os.chmod(fx.p("a/src"), 0)
+        try:
+            self.assertEqual(ages("full"), {"a": None, "b": True, "c": True})
+            for _ in range(2):  # from the index
+                self.assertEqual(ages("incremental"), {"a": None, "b": True, "c": True})
+            fx.file("b/src/x.js", 11)  # and then nobody may look
+            for p in "b/src", "c/.git":
+                os.chmod(fx.p(p), 0)
+            for _ in range(2):
+                self.assertEqual(ages("incremental"), {"a": None, "b": None, "c": None})
+        finally:
+            for p in "a/src", "b/src", "c/.git":
+                os.chmod(fx.p(p), 0o755)
+        # what is in it is found again
+        self.assertEqual(ages("incremental"), {"a": True, "a/src/inner": True, "b": 0, "c": True})
+
     def test_worktrees_are_found_and_checked_again(self):
         fx = self.fx("inc-worktrees")
         fx.project("main")
@@ -331,13 +363,13 @@ class Incremental(Case):
         self.prime(fx)
         file, = index_files(fx)
         head, body = read_index(file)
-        self.assertEqual(head[:2], ["purgeon-index", "4"])
+        self.assertEqual(head[:2], ["purgeon-index", "5"])
         # Version 3 named the folders with lately changed files, without the time.
         head[1] = "3"
         write_index(file, head, body + f"changed\t{fx.work}/a\n")
         self.assertEqual(self.scan(fx)["index"], "full")
-        self.assertEqual(read_index(file)[0][1], "4")
-        write_index(file, read_index(file)[0], body + f"changed\t{fx.work}/a\n")  # not a line of version 4
+        self.assertEqual(read_index(file)[0][1], "5")
+        write_index(file, read_index(file)[0], body + f"changed\t{fx.work}/a\n")  # not a line of version 5
         self.assertEqual(self.scan(fx)["index"], "full")
 
 

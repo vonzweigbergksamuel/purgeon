@@ -11,8 +11,9 @@ pub enum Event {
     Known { id: u64, path: Vec<u8>, sig: u64, bytes: u64, mtime: Option<i64> }
     /// A folder with a `.git` in it (only with `Search.repos`).
     Repo { path: Vec<u8> }
-    /// A folder that may not be opened (only with `Search.repos`).
-    Closed
+    /// A folder outside the build folders that could not be read, or not all of it (only with
+    /// `Search.repos` or `Search.times`).
+    Closed { path: Vec<u8> }
     /// When the newest file in this folder was changed (only with `Search.times`).
     Changed { path: Vec<u8>, newest: i64 }
     /// A git worktree was found. `Known` and `Checked` follow.

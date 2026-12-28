@@ -101,7 +101,7 @@ priv fn Tui.row(t: Tui, id: u64, cursor: bool, c: Columns, cols: u64) -> str {
     if it.risk is .Some(_) || (!gone && t.unsaved(id) is .Some(_)) { l.put("1;33", "⚠ ") }
     // The project's own name carries the row; the folders above it step back.
     let whole = c.folder == 0 || it.tree is .Some(_)
-    let shown = if whole { t.short_path(it.path) } else { t.short_path(parent(it.path) ?? it.path) }
+    let shown = if whole { t.short_path(it.path) } else { t.short_path(project_of(it.path) ?? it.path) }
     let project = cut_left(shown, l.room())
     let own = project.len()
     if whole && it.tree is .None {
