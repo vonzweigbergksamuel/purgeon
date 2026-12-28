@@ -1,0 +1,157 @@
+/// What counts as a build folder: targets, their rules, and the profiles that group them.
+namespace varney
+
+/// One way for a folder to count: every `next_to` name exists beside it, and every `contains`
+/// name inside it.
+@derive(Eq)
+pub struct Rule { next_to: Vec<str>, contains: Vec<str> }
+
+/// A folder name to look for. It counts if any rule holds. No rules: it always counts.
+@derive(Eq)
+pub struct Target { name: str, rules: Vec<Rule> }
+
+pub struct Profile { name: str, about: str, entries: Vec<str> }
+
+/// The profiles of npkill 1.0. An entry is `name`, or `name: rule | rule`. A rule is a list
+/// with `,` between: `+x` is "next to x", and `/x` is "containing x".
+pub fn profiles() -> Vec<Profile> {
+    [
+        Profile { name: "node", about: "JavaScript / TypeScript (default)", entries: [
+            "node_modules",
+            ".angular",
+            ".nx: +nx.json",
+            ".next: +package.json",
+            ".nuxt: +package.json",
+            ".output: /nitro.json",
+            ".svelte-kit: +package.json",
+            ".vite: /deps",
+            ".turbo: +turbo.json | +turbo.jsonc",
+            ".parcel-cache: +package.json",
+            "storybook-static: +package.json, +.storybook, /index.html, /iframe.html",
+            ".docusaurus: /DONT-EDIT-THIS-FOLDER",
+            "coverage: /coverage-final.json | /lcov.info | /clover.xml",
+        ] },
+        Profile { name: "python", about: "Python", entries: [
+            "__pycache__",
+            ".pytest_cache: /CACHEDIR.TAG",
+            ".mypy_cache: /CACHEDIR.TAG",
+            ".ruff_cache: /CACHEDIR.TAG",
+            ".tox: +tox.ini | +tox.toml | +pyproject.toml | +setup.cfg",
+            ".nox: +noxfile.py",
+            ".venv: /pyvenv.cfg",
+            "venv: /pyvenv.cfg",
+            "env: /pyvenv.cfg",
+        ] },
+        Profile { name: "java", about: "Java (Maven / Gradle)", entries: [
+            "target: +pom.xml",
+            "build: +build.gradle | +build.gradle.kts",
+            ".gradle: +settings.gradle | +settings.gradle.kts | +build.gradle | +build.gradle.kts",
+        ] },
+        Profile { name: "android", about: "Android", entries: [
+            "build: +build.gradle | +build.gradle.kts",
+            ".cxx: +build.gradle | +build.gradle.kts",
+        ] },
+        Profile { name: "dotnet", about: ".NET", entries: ["obj: /project.assets.json"] },
+        Profile { name: "rust", about: "Rust", entries: ["target: +Cargo.toml"] },
+        Profile { name: "elixir", about: "Elixir", entries: [
+            "_build: +mix.exs",
+            "deps: +mix.exs",
+            ".elixir_ls",
+        ] },
+        Profile { name: "haskell", about: "Haskell", entries: [
+            "dist-newstyle: /cache",
+            ".stack-work",
+        ] },
+        Profile { name: "scala", about: "Scala", entries: [
+            "target: +build.sbt | +build.properties",
+            ".bloop: +build.sbt",
+            ".metals: +build.sbt",
+        ] },
+        Profile { name: "cpp", about: "C / C++ (CMake)", entries: [
+            "CMakeFiles: +CMakeCache.txt | +cmake_install.cmake",
+            "cmake-build-debug: /CMakeCache.txt",
+            "cmake-build-release: /CMakeCache.txt",
+        ] },
+        Profile { name: "unity", about: "Unity", entries: ["Library: +Assets, +ProjectSettings"] },
+        Profile { name: "unreal", about: "Unreal Engine", entries: [
+            "Intermediate: +Config, +Content",
+            "DerivedDataCache: +Config, +Content",
+        ] },
+        Profile { name: "godot", about: "Godot", entries: [
+            ".import: +project.godot",
+            ".godot: +project.godot",
+        ] },
+        Profile { name: "clojure", about: "Clojure", entries: [".cpcache: +deps.edn"] },
+        Profile { name: "elm", about: "Elm", entries: ["elm-stuff: +elm.json"] },
+        Profile { name: "php", about: "PHP (Composer)", entries: ["vendor: +composer.json, /autoload.php"] },
+        Profile { name: "dart", about: "Dart / Flutter", entries: [
+            ".dart_tool: +pubspec.yaml",
+            "build: +pubspec.yaml",
+        ] },
+        Profile { name: "swift", about: "Swift", entries: [".build: +Package.swift"] },
+        Profile { name: "zig", about: "Zig", entries: [
+            ".zig-cache: +build.zig",
+            "zig-cache: +build.zig",
+            "zig-out: +build.zig",
+        ] },
+        Profile { name: "terraform", about: "Terraform", entries: [".terraform: +.terraform.lock.hcl"] },
+    ]
+}
+
+pub fn Target.plain(name: str) -> Target { Target { name: name.clone(), rules: [] } }
+
+priv fn parse_entry(entry: str) -> Target {
+    let parts = entry.split(": ")
+    let target = Target.plain(parts[0])
+    if parts.len() == 1 { return target }
+    for alternative in parts[1].split("|") {
+        let rule = Rule { next_to: [], contains: [] }
+        for part in alternative.split(",") {
+            let item = part.trim()
+            let name: view str = item[1..]
+            if item.starts_with("+") { rule.next_to.push(name.to_owned()) } else { rule.contains.push(name.to_owned()) }
+        }
+        target.rules.push(move rule)
+    }
+    target
+}
+
+/// The same name twice: either rule may hold, and an entry without rules wins.
+pub fn add_target(mut out: Vec<Target>, move t: Target) {
+    for i in 0..out.len() {
+        if out[i].name != t.name { continue }
+        if out[i].rules.is_empty() { return }
+        if t.rules.is_empty() { out[i].rules.clear(); return }
+        for r in t.rules {
+            let known = false
+            for old in out[i].rules { if old == r { known = true } }
+            if !known { out[i].rules.push(r.clone()) }
+        }
+        return
+    }
+    out.push(move t)
+}
+
+/// The targets of one profile, or of `all`. Empty: there is no such profile.
+pub fn profile_targets(name: str) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for p in profiles() {
+        if name != "all" && p.name != name { continue }
+        for e in p.entries { add_target(mut out, parse_entry(e)) }
+    }
+    out
+}
+
+/// The target as text, for the list that `-p` prints.
+pub fn Target.describe(t: Target) -> str {
+    if t.rules.is_empty() { return t.name.clone() }
+    let rules: Vec<str> = []
+    for r in t.rules {
+        let parts: Vec<str> = []
+        for n in r.next_to { parts.push("next to $n") }
+        for c in r.contains { parts.push("containing $c") }
+        rules.push(std.text.join(parts, " and "))
+    }
+    let all = std.text.join(rules, " | ")
+    "${t.name} ($all)"
+}

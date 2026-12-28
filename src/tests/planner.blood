@@ -1,0 +1,397 @@
+/// The incremental planner, driven with the events that FSEvents delivers for each change, must
+/// give exactly what a full walk of the changed tree gives. tests/incremental.py checks the real
+/// journal on macOS.
+namespace varney
+
+priv const A_FILE: u32 = 0x10000
+priv const MODIFIED: u32 = 0x1000
+priv const A_LINK: u32 = 0x40000
+
+priv fn Tree.ev(t: Tree, rel: str, flags: u32) -> Change { Change { path: t.b(rel), flags } }
+
+/// Paths as seen from the tree.
+fn Tree.names(t: Tree, paths: Vec<Vec<u8>>) -> str { std.text.join([text(below(p, t.dir)) for p in paths], " ") }
+
+priv fn Tree.full(t: Tree, what: Search) -> Vec<Seen> needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.test.Asserts } {
+    all_of(.Tree(bytes(t.dir)), what, 2)
+}
+
+priv fn Tree.index_of(t: Tree, what: Search) -> Map<Vec<u8>, Entry>
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.test.Asserts } {
+    let out = Map.new<Vec<u8>, Entry>()
+    for s in t.full(what) { out.insert(s.path.clone(), Entry { bytes: s.bytes, mtime: s.mtime, sig: signature(s.path) }) }
+    out
+}
+
+priv fn told(all: Vec<Seen>) -> Vec<str> { [match s.mtime { .Some(m) => "${text(s.path)} ${s.bytes} $m", .None => "${text(s.path)} ${s.bytes} -" } for s in all] }
+
+/// Replay `events` against `hits` and check that the result is that of a full walk.
+priv fn Tree.replayed(t: Tree, what: Search, hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>) -> Plan
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.test.Asserts } fails { NotFound } {
+    let plan = got(plan_from(what, bytes(t.dir), hits.clone(), events, mounts))?
+    assert told(all_of(.Changes(plan.clone()), what, 2)) == told(t.full(what))
+    plan
+}
+
+/// What the journal says of a tree that was just made (or is about to go): one event for each
+/// entry, the folder itself first.
+priv fn Tree.events_of(t: Tree, rel: str, flags: u32) -> Vec<Change> needs { std.os.Libc, BulkSys } {
+    let out: Vec<Change> = []
+    let left: Vec<Vec<u8>> = [t.b(rel)]
+    while !left.is_empty() {
+        let path = left[left.len() - 1].clone()
+        left.truncate(left.len() - 1)
+        let kind = match lstat(path) { .Some(st) => kind_of(st), .None => continue }
+        out.push(Change { path: path.clone(), flags: flags | match kind { .Folder => IS_DIR, .Symlink => A_LINK, _ => A_FILE } })
+        if kind is .Folder { for p in paths_in(path) { left.push(p.clone()) } }
+    }
+    out
+}
+
+priv fn Tree.remove(t: Tree, rel: str) -> Vec<Change> needs { std.sys.Fs, std.os.Libc, BulkSys } fails { std.sys.IoError } {
+    let out = t.events_of(rel, REMOVED)
+    std.sys.Fs.remove_tree(t.p(rel))?
+    out
+}
+
+/// A tree with four projects.
+priv fn Tree.base(t: Tree, name: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let s = t.sub(name)?
+    s.project("a", 2)?
+    s.project("b", 3)?
+    s.project("c/inner", 1)?
+    s.project("deep/x/y/z", 1)?
+    s
+}
+
+test "a rescan walks only what was made, changed or removed" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let all = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = all.what("node")?
+
+        let t = all.base("nothing")?
+        let plan = t.replayed(what, t.index_of(what), [], [])?
+        assert plan.known.len() == 4 && plan.deep.is_empty() && plan.resize.is_empty() && plan.new_hits.is_empty()
+
+        let t = all.base("add")?
+        let hits = t.index_of(what)
+        t.project("new/proj", 2)?
+        let plan = t.replayed(what, hits, t.events_of("new", CREATED), [])?
+        assert plan.known.len() == 4 && t.names(plan.deep) == "new"
+
+        let t = all.base("install")?
+        t.file("p/package.json", 10)?
+        let hits = t.index_of(what)
+        t.project("p", 2)?
+        let _ = t.replayed(what, hits, t.events_of("p/node_modules", CREATED), [])?
+
+        let t = all.base("delete")?
+        let hits = t.index_of(what)
+        let events = t.remove("b/node_modules")?
+        assert t.replayed(what, hits, events, [])?.known.len() == 3
+
+        let t = all.base("grow")?
+        let hits = t.index_of(what)
+        t.file("a/node_modules/pkg0/big.js", 300_000)?
+        t.file("a/node_modules/pkg0/index.js", 70_000)?
+        let events: Vec<Change> = [t.ev("a/node_modules/pkg0/big.js", CREATED | A_FILE), t.ev("a/node_modules/pkg0/index.js", MODIFIED | A_FILE)]
+        let plan = t.replayed(what, hits, events, [])?
+        assert t.names(plan.resize) == "a/node_modules"
+
+        let t = all.base("replace")?
+        let hits = t.index_of(what)
+        let events = t.remove("a/node_modules")?
+        t.project("a", 6)?
+        for e in t.events_of("a/node_modules", CREATED) { events.push(e.clone()) }
+        let _ = t.replayed(what, hits, events, [])?
+
+        let t = all.base("root")? // the root itself becomes a project
+        let hits = t.index_of(what)
+        t.project(".", 1)?
+        let _ = t.replayed(what, hits, t.events_of("node_modules", CREATED), [])?
+    }
+}
+
+test "a rescan follows renames" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let all = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = all.what("node")?
+        let r = RENAMED | IS_DIR
+
+        let t = all.base("folders")?
+        let hits = t.index_of(what)
+        t.rename("c", "c2")?
+        t.rename("deep/x", "x-moved")?
+        let _ = t.replayed(what, hits, [t.ev("c", r), t.ev("c2", r), t.ev("deep/x", r), t.ev("x-moved", r)], [])?
+
+        let t = all.base("back")?
+        let hits = t.index_of(what)
+        t.rename("c", "tmp")?
+        t.rename("tmp", "c")?
+        let _ = t.replayed(what, hits, [t.ev("c", r), t.ev("tmp", r), t.ev("tmp", r), t.ev("c", r)], [])?
+
+        // node_modules is a normal folder now, and there is another one inside it
+        let t = all.base("found")?
+        let hits = t.index_of(what)
+        t.rename("a/node_modules", "a/nm-old")?
+        t.project("a/nm-old/pkg0", 1)?
+        let events: Vec<Change> = [t.ev("a/node_modules", r), t.ev("a/nm-old", r)]
+        for e in t.events_of("a/nm-old/pkg0/node_modules", CREATED) { events.push(e.clone()) }
+        let _ = t.replayed(what, hits, events, [])?
+
+        let t = all.base("swap")?
+        let hits = t.index_of(what)
+        t.rename("a", "tmp")?
+        t.rename("b", "a")?
+        assert t.names(t.replayed(what, hits, [t.ev("a", r), t.ev("tmp", r), t.ev("b", r)], [])?.resize) == "a/node_modules"
+
+        let t = all.sub("case")? // on most Macs these are the same folder
+        t.project("Proj", 1)?
+        let hits = t.index_of(what)
+        t.rename("Proj", "proj")?
+        let _ = t.replayed(what, hits, [t.ev("Proj", r), t.ev("proj", r)], [])?
+    }
+}
+
+test "a rescan checks the rules of a target again" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let all = Tree { dir: std.os.physical_path(tmp.path())? }
+
+        // `.next` counts only next to package.json. Without that it is a normal folder.
+        let what = all.what("node")?
+        let t = all.base("next")?
+        t.file("web/package.json", 10)?
+        t.file("web/.next/cache/x.js", 5000)?
+        t.project("web/.next/server", 1)?
+        let hits = t.index_of(what)
+        assert hits.contains(t.b("web/.next")) && !hits.contains(t.b("web/.next/server/node_modules"))
+        std.sys.Fs.remove(t.p("web/package.json"))?
+        assert t.names(t.replayed(what, hits, [t.ev("web/package.json", REMOVED | A_FILE)], [])?.deep) == "web/.next"
+        let hits = t.index_of(what)
+        t.file("web/package.json", 10)?
+        let _ = t.replayed(what, hits, [t.ev("web/package.json", CREATED | A_FILE)], [])?
+
+        let what = all.what("node,rust")?
+        let t = all.sub("cargo")?
+        t.file("r/target/debug/app", 9000)?
+        t.project("r/target/x", 1)? // found while `target` is a normal folder
+        let hits = t.index_of(what)
+        assert hits.contains(t.b("r/target/x/node_modules"))
+        t.file("r/Cargo.toml", 10)?
+        assert t.names(t.replayed(what, hits, [t.ev("r/Cargo.toml", CREATED | A_FILE)], [])?.new_hits) == "r/target"
+
+        let what = all.what("dotnet,node")? // `obj` counts with project.assets.json in it
+        let t = all.sub("dotnet")?
+        t.file("d/obj/Debug/x.dll", 7000)?
+        let hits = t.index_of(what)
+        assert hits.is_empty()
+        t.file("d/obj/project.assets.json", 100)?
+        let _ = t.replayed(what, hits, [t.ev("d/obj/project.assets.json", CREATED | A_FILE)], [])?
+        let hits = t.index_of(what)
+        assert hits.len() == 1
+        std.sys.Fs.remove(t.p("d/obj/project.assets.json"))?
+        let _ = t.replayed(what, hits, [t.ev("d/obj/project.assets.json", REMOVED | A_FILE)], [])?
+    }
+}
+
+test "a rescan knows what a full walk leaves out" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let all = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = all.what("node")?
+
+        let t = all.base("links")?
+        let hits = t.index_of(what)
+        std.sys.Fs.symlink(t.p("b"), t.p("link-to-b"))?
+        std.sys.Fs.symlink(t.p("b/node_modules"), t.p("c/node_modules"))?
+        let _ = t.replayed(what, hits, [t.ev("link-to-b", CREATED | A_LINK), t.ev("c/node_modules", CREATED | A_LINK)], [])?
+
+        let t = all.base("age")?
+        for f in ["a/package.json", "a"] { touch_old(t.p(f))? }
+        let hits = t.index_of(what)
+        assert hits.lookup(t.b("a/node_modules")) is .Some(e) && e.mtime == .Some(1_000_000_000)
+        t.file("a/package.json", 2)?
+        let _ = t.replayed(what, hits, [t.ev("a/package.json", MODIFIED | A_FILE)], [])?
+
+        what.exclude_hidden = true
+        let t = all.base("ignored")?
+        let hits = t.index_of(what)
+        t.project(".hidden/p", 1)?
+        t.file(".git/objects/ab/cdef", 100)?
+        t.project("venv/q", 1)?
+        let events: Vec<Change> = []
+        for f in [".hidden", ".git", "venv"] { for e in t.events_of(f, CREATED) { events.push(e.clone()) } }
+        let plan = t.replayed(what, hits, events, [])?
+        assert plan.deep.is_empty() && plan.new_hits.is_empty()
+    }
+}
+
+/// As if last changed in 2001.
+priv fn touch_old(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let then = std.time.Timestamp { ns: 1_000_000_000_000_000_000 }
+    std.sys.Fs.set_times(path, .At { value: then }, .At { value: then })?
+}
+
+test "a rescan walks what the journal is not sure of" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let all = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = all.what("node")?
+
+        let t = all.base("below")?
+        let hits = t.index_of(what)
+        t.project("deep/x/new", 1)?
+        std.sys.Fs.remove_tree(t.p("deep/x/y"))?
+        assert t.names(t.replayed(what, hits, [t.ev("deep/x", MUST_SCAN_SUB_DIRS)], [])?.deep) == "deep/x"
+        let hits = t.index_of(what)
+        t.file("deep/x/new/node_modules/pkg0/big.js", 300_000)?
+        let _ = t.replayed(what, hits, [t.ev("deep/x", MUST_SCAN_SUB_DIRS)], [])?
+
+        // The journal says nothing about other disks: here, no event at all.
+        let t = all.base("mounts")?
+        t.project("disk/old", 1)?
+        t.project("disk/stays", 1)?
+        let hits = t.index_of(what)
+        std.sys.Fs.remove_tree(t.p("disk/old"))?
+        t.project("disk/new", 2)?
+        t.file("disk/stays/node_modules/more.js", 90_000)?
+        let root = bytes(t.dir)
+        let disk: Vec<Vec<u8>> = [t.b("disk")]
+        // a late report of that mount changes nothing …
+        assert plan_from(what, root, hits.clone(), [t.ev("disk", MOUNT)], disk) is .Some(late) && late.deep == disk
+        // … but an unmount, lost events or another disk mean a full walk
+        assert plan_from(what, root, hits.clone(), [t.ev("disk", UNMOUNT)], disk) is .None
+        assert plan_from(what, root, hits.clone(), [t.ev("disk", MOUNT | KERNEL_DROPPED)], disk) is .None
+        assert plan_from(what, root, hits.clone(), [t.ev("a", MOUNT)], disk) is .None
+        let plan = t.replayed(what, hits, [], disk)?
+        assert plan.known.len() == 4 && plan.deep == disk
+
+        for f in [USER_DROPPED, KERNEL_DROPPED, IDS_WRAPPED, ROOT_CHANGED, MOUNT, UNMOUNT] {
+            assert plan_from(what, root, hits.clone(), [t.ev("a", f)], []) is .None
+        }
+        // the root, or a folder above it, was moved or removed
+        assert plan_from(what, root, hits.clone(), [all.ev("", RENAMED | IS_DIR)], []) is .None
+        let other = Change { path: bytes("/somewhere/else/node_modules"), flags: CREATED | IS_DIR }
+        assert plan_from(what, root, hits.clone(), [other], []) is .Some(_)
+    }
+}
+
+test "the index comes back as it was written" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }.base("tree")?
+        let o = t.options([])?
+        let file = got(o.scan.index_file())?
+        let folder: Vec<u8> = got(parent(file))?
+        make_folders(folder)?
+        assert leaf(file) is .Some(name) && text(name).starts_with("index-") && within(file, t.b("cache"))
+        let stamp = Stamp { uuid: "ABC-123", event_id: 42, mounts: [bytes("/x/disk")] }
+        let hits = t.index_of(o.scan.what)
+        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], changed: [t.b("b/src")] }
+        save_index(file, x)
+        let back = got(load_index(file))?
+        assert back.stamp == x.stamp && same(back.root, x.root) && back.walked == 1234
+        assert back.repos == x.repos && back.changed == x.changed && back.hits.len() == 4
+        for p in x.hits.keys_view() { assert back.hits.lookup(p) == x.hits.lookup(p) }
+    }
+}
+
+test "changes in a .git folder point at its repository" {
+    let t = Tree { dir: "/r" }
+    let hits = Map.new<Vec<u8>, Entry>()
+    hits.insert(t.b("a/node_modules"), Entry { bytes: 1, mtime: .None, sig: 0 })
+    let names = ["b/.git", "c/.git/worktrees/x/HEAD", "c/d/file", "a/node_modules/p/.git/HEAD", "e/.gitignore"]
+    let want: Vec<Vec<u8>> = [t.b("b"), t.b("c")]
+    assert changed_repos(hits, bytes("/r"), [t.ev(n, 0) for n in names]) == want
+}
+
+/// The projects that count as changed lately, after a search from `start`.
+priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
+    std.sync.Sink.release(move to)
+    let (projects, changed): (Vec<Vec<u8>>, Vec<Fresh>) = ([], [])
+    while events.try_recv() is .Ok(ev) {
+        match ev {
+            .Found { path, .. } => projects.push(parent(path) ?? []),
+            .Changed { path, newest } => changed.push(Fresh { path: path.clone(), newest }),
+            _ => (),
+        }
+    }
+    std.sync.Channel.release(move events)
+    let ages = Ages.new(move changed)
+    let since = now_secs() - RECENT_SECS.to_i64()
+    let out: Vec<str> = []
+    projects.sort_by { a, b => order(a, b) }
+    for p in projects {
+        if ages.of(p, project_mtime(join(p, "x"))) is .Some(at) && at >= since { out.push(text(below(p, t.dir))) }
+    }
+    out
+}
+
+test "an edited source file makes a project young" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        for p in ["edited", "ds", "hit", "still", "repo/a", "repo/b", "commit/a"] {
+            t.project(p, 1)?
+            t.file("$p/src/deep/main.rs", 1)?
+        }
+        for r in ["repo", "commit"] {
+            t.git(r, ["init", "-q"])?
+            t.file("$r/.git/logs/HEAD", 1)?
+        }
+        let what = t.what("node")?
+        what.changed_since = .Some(now_secs() - RECENT_SECS.to_i64())
+        must("find", [t.dir.clone(), "-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])?
+        assert t.young(.Tree(bytes(t.dir)), what).is_empty()
+        // Writing to a file leaves the time of its folder alone.
+        for f in ["edited/src/deep/main.rs", "repo/a/src/deep/main.rs", "commit/.git/logs/HEAD"] { t.file(f, 2)? }
+        t.file("hit/node_modules/pkg0/index.js", 2)? // not the project itself
+        t.file("ds/src/.DS_Store", 1)?
+        touch_old(t.p("ds/src"))?
+        let want = ["commit/a", "edited", "repo/a", "repo/b"]
+        assert t.young(.Tree(bytes(t.dir)), what) == want
+
+        // Only these folders have to be looked at again when the journal names them.
+        let hits = t.index_of(what)
+        let known = [Known { path: p.clone(), entry: got(hits.lookup(p))? } for p in hits.keys_view()]
+        let look = [t.b(d) for d in ["edited/src/deep", "repo/a/src/deep", "ds/src", "gone"]]
+        assert t.young(.Changes(Plan { known, resize: [], new_hits: [], deep: [], repos: [], look }), what) == want
+    }
+}
+
+test "only folders that a scan gets into count" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.project("a", 1)?
+        t.file("a/src/x", 1)?
+        t.file("a/.git/x", 1)?
+        let what = t.what("node")?
+        let root = bytes(t.dir)
+        assert searched(what, root, root) && searched(what, root, t.b("a/src"))
+        assert !searched(what, root, t.b("a/.git")) && !searched(what, root, t.b("a/node_modules/pkg0"))
+        assert !searched(what, root, bytes("/elsewhere"))
+    }
+}
+
+test "a journal that moves on too fast is not relied on" {
+    let quiet: u64 = 3_651_759_363
+    assert !too_busy(quiet, quiet) && !too_busy(quiet, quiet + 20)
+    // the least with which a change was missed
+    assert too_busy(quiet, quiet + 62_351)
+    assert too_busy(quiet, 5) // the ids started again
+}

@@ -1,0 +1,281 @@
+/// From what the journal says has changed to what has to be walked or measured again.
+namespace varney
+
+/// A found folder as an earlier scan knew it.
+@derive(Copy, Eq)
+pub struct Entry { bytes: u64, mtime: Option<i64>, sig: u64 }
+
+pub struct Known { path: Vec<u8>, entry: Entry }
+
+/// What an incremental scan reports and walks.
+pub struct Plan {
+    /// unchanged: reported as they are
+    known: Vec<Known>,
+    /// changed inside: measured again (never from the size cache)
+    resize: Vec<Vec<u8>>,
+    /// newly matching folders
+    new_hits: Vec<Vec<u8>>,
+    /// new or changed folders to walk like a normal scan does
+    deep: Vec<Vec<u8>>,
+    /// folders that have, or had, a `.git` in them
+    repos: Vec<Vec<u8>>,
+    /// folders that may hold a file that was changed lately
+    look: Vec<Vec<u8>>,
+}
+
+/// The found folders in it, which the walk does not have to report.
+pub fn Plan.reported(p: Plan) -> Map<Vec<u8>, bool> {
+    let out = Map.new<Vec<u8>, bool>()
+    for k in p.known { out.insert(k.path.clone(), true) }
+    for path in p.resize { out.insert(path.clone(), true) }
+    for path in p.new_hits { out.insert(path.clone(), true) }
+    out
+}
+
+const IS_DIR_NEW: u32 = CREATED | RENAMED
+const GONE: u32 = MUST_SCAN_SUB_DIRS | REMOVED | RENAMED
+const FULL_SCAN: u32 = USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED | MOUNT | UNMOUNT
+
+/// The paths of a set, folder by folder.
+pub fn sorted_paths(set: Map<Vec<u8>, bool>) -> Vec<Vec<u8>> {
+    let out = set.keys()
+    out.sort_by { a, b => order(a, b) }
+    out
+}
+
+/// Where the last name of `p[0..end]` starts, without the slash before it: the end of its parent.
+priv fn up_from(p: [u8], end: u64) -> u64 {
+    let at = end
+    while at > 0 && p[at - 1] != '/' { at -= 1 }
+    if at > 1 { at - 1 } else { at }
+}
+
+/// The place in `of` of the nearest of `p` and the folders above it that is there. `root` and what
+/// is above it do not count.
+pub fn nearest<V>(of: Map<Vec<u8>, V>, root: [u8], p: [u8]) -> Option<u64> {
+    let end = p.len()
+    while end > root.len() && within(p[0..end], root) {
+        if of.index_of_slice_opt(p[0..end]) is .Some(i) { return .Some(i) }
+        let up = up_from(p, end)
+        if up == end { break } // that was `/`
+        end = up
+    }
+    .None
+}
+
+/// Folders in which an entry has changed, without those inside found folders.
+pub fn touched(hits: Map<Vec<u8>, Entry>, root: [u8], changes: Vec<Change>) -> Map<Vec<u8>, bool> {
+    let out = Map.new<Vec<u8>, bool>()
+    for c in changes {
+        let dir = c.path.view_of()[0..up_from(c.path, c.path.len())]
+        if out.index_of_slice_opt(dir) is .Some(_) || nearest(hits, root, dir) is .Some(_) { continue }
+        out.insert(dir.to_vec(), true)
+    }
+    out
+}
+
+/// Folders whose `.git` has changed: they may be repositories the index does not know.
+pub fn changed_repos(hits: Map<Vec<u8>, Entry>, root: [u8], changes: Vec<Change>) -> Vec<Vec<u8>> {
+    let out = Map.new<Vec<u8>, bool>()
+    for c in changes {
+        let p = c.path
+        // the topmost `.git` on the way to it
+        for i in 0..p.len() {
+            if p[i] != '/' || i + 5 > p.len() || !same(p.view_of()[i..i + 5], "/.git") { continue }
+            if i + 5 < p.len() && p[i + 5] != '/' { continue }
+            let dir = p.view_of()[0..std.num.max(i, 1u64)]
+            // a walk never looks inside a found folder
+            if nearest(hits, root, dir) is .None { out.insert(dir.to_vec(), true) }
+            break
+        }
+    }
+    sorted_paths(out)
+}
+
+/// What a full scan would do with single paths (see `classify`).
+priv struct Judge {
+    root: Vec<u8>,
+    what: Search,
+    enters: Map<Vec<u8>, bool>,
+    /// the real folders (no symlinks) in a folder, as they are spelled on disk
+    listed: Map<Vec<u8>, Map<Vec<u8>, bool>>,
+    list: Listing,
+}
+
+priv fn Judge.new(root: [u8], what: Search) -> Judge {
+    Judge {
+        root: root.to_vec(), what: what.clone(), list: Listing.new(),
+        enters: Map.new<Vec<u8>, bool>(), listed: Map.new<Vec<u8>, Map<Vec<u8>, bool>>(),
+    }
+}
+
+priv fn Judge.folders_in(mut j: Judge, dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys } {
+    j.know(dir)
+    match j.listed.get_view(dir.to_vec()) { .Some(names) => names.keys(), .None => [] }
+}
+
+/// List a folder, once.
+priv fn Judge.know(mut j: Judge, dir: [u8]) needs { std.os.Libc, BulkSys } {
+    if j.listed.index_of_slice_opt(dir) is .Some(_) { return }
+    let names = Map.new<Vec<u8>, bool>()
+    let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir_bytes(dir)?) } catch { std.os.Errno { .. } => .None }
+    if move opened is .Some(fd) {
+        let _ = try { j.list.read(fd, .Folders)?; true } catch { std.os.Errno { .. } => false }
+        std.os.DirFd.close_quiet(move fd)
+        for n in j.list.dirs { names.insert(j.list.name(n).to_vec(), true) }
+    }
+    j.listed.insert(dir.to_vec(), move names)
+}
+
+/// What a full scan does with `p`, if it gets to its parent at all. The name must be listed
+/// exactly so: on a disk that ignores case, `Proj` can still be opened after it was renamed to
+/// `proj`.
+priv fn Judge.class(mut j: Judge, hits: Map<Vec<u8>, Entry>, p: [u8]) -> Class needs { std.os.Libc, BulkSys } {
+    if !within(p, j.root) || same(p, j.root) { return .Skip }
+    let (up, name) = match (parent(p), leaf(p)) { (.Some(u), .Some(n)) => (u, n), _ => return .Skip }
+    let class = class_of(j.what, up, name, p)
+    if class is .Skip || !j.gets_into(hits, up) { return .Skip }
+    j.know(up)
+    let there_ = match j.listed.get_view(up) { .Some(names) => names.contains(name), .None => false }
+    if there_ { class } else { .Skip }
+}
+
+/// Would a full scan enter folder `p`?
+priv fn Judge.gets_into(mut j: Judge, hits: Map<Vec<u8>, Entry>, p: [u8]) -> bool needs { std.os.Libc, BulkSys } {
+    if same(p, j.root) { return true }
+    if j.enters.lookup(p.to_vec()) is .Some(known) { return known }
+    let v = hits.index_of_slice_opt(p) is .None && j.class(hits, p) is .Enter
+    j.enters.insert(p.to_vec(), v)
+    v
+}
+
+/// `classify` for a single path.
+priv fn class_of(what: Search, up: [u8], name: [u8], p: [u8]) -> Class needs { std.os.Libc } {
+    let dir = try { std.os.DirFd.open_dir_bytes(up)? } catch { std.os.Errno { .. } => return .Skip }
+    defer std.os.DirFd.close_quiet(move dir)
+    classify(what, dir, name, p)
+}
+
+/// Would a full scan of `root` get into `dir`?
+pub fn searched(what: Search, root: [u8], dir: [u8]) -> bool needs { std.os.Libc } {
+    if !within(dir, root) { return false }
+    for i in root.len() + 1..dir.len() + 1 {
+        if i < dir.len() && dir[i] != '/' { continue }
+        let p = dir[0..i]
+        if !(class_of(what, p[0..up_from(p, i)], leaf(p) ?? [], p) is .Enter) { return false }
+    }
+    true
+}
+
+/// What the journal's events mean for the tree.
+priv struct Changes {
+    /// Known folders to check again: is it still a found folder, and how old is its project?
+    /// True: it may also have other content, or be another folder by now, so measure it too.
+    checks: Map<Vec<u8>, bool>,
+    /// folders to walk, unless they turn out to be found folders
+    deep: Vec<Vec<u8>>,
+    /// folders whose direct children may have become (or stopped being) found folders
+    shallow: Map<Vec<u8>, bool>,
+}
+
+priv fn Changes.need(mut c: Changes, p: [u8], size_too: bool) {
+    let before = c.checks.lookup(p.to_vec()) ?? false
+    c.checks.insert(p.to_vec(), before || size_too)
+}
+
+/// None: do a full walk.
+priv fn changes_of(root: [u8], hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>) -> Option<Changes> {
+    let c = Changes { checks: Map.new<Vec<u8>, bool>(), deep: [], shallow: Map.new<Vec<u8>, bool>() }
+    let gone = Map.new<Vec<u8>, bool>()
+    let known = hits.keys_view()
+    for e in events {
+        let f = e.flags
+        // macOS may report a mount late, after a scan that already knew the disk. It says nothing
+        // new then: the disk is always walked.
+        if f & FULL_SCAN == MOUNT && mounts.any({ m => same(m, e.path) }) { continue }
+        if f & FULL_SCAN != 0 { return .None }
+        if !within(e.path, root) {
+            if within(root, e.path) && f & GONE != 0 { return .None } // something above the root changed
+            continue
+        }
+        if nearest(hits, root, e.path) is .Some(i) { c.need(known[i], true); continue }
+        if f & MUST_SCAN_SUB_DIRS != 0 || (f & IS_DIR != 0 && f & IS_DIR_NEW != 0) { c.deep.push(e.path.clone()) }
+        if f & GONE != 0 { gone.insert(e.path.clone(), true) }
+        // A folder's rules look at its siblings and its children: look at the parent and
+        // grandparent of every change again.
+        let up = up_from(e.path, e.path.len())
+        for _ in 0..2 {
+            let dir = e.path.view_of()[0..up]
+            if !within(dir, root) { break }
+            if c.shallow.index_of_slice_opt(dir) is .None { c.shallow.insert(dir.to_vec(), true) }
+            if up == up_from(e.path, up) { break }
+            up = up_from(e.path, up)
+        }
+    }
+    for h in known {
+        // Removed, renamed or unknown: what is there now may be something else entirely.
+        if nearest(gone, "", h) is .Some(_) { c.need(h, true) }
+        else if c.shallow.index_of_slice_opt(h.view_of()[0..up_from(h, h.len())]) is .Some(_) { c.need(h, false) }
+    }
+    .Some(c)
+}
+
+/// The topmost of `dirs`: each subtree is walked once.
+priv fn topmost(move dirs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    dirs.sort_by { a, b => order(a, b) }
+    let out: Vec<Vec<u8>> = []
+    for p in dirs { if out.is_empty() || !within(p, out[out.len() - 1]) { out.push(p.clone()) } }
+    out
+}
+
+/// Turn what an earlier scan knew + the journal's events since into a plan. None: do a full walk.
+///
+/// `mounts` are the mount points below the root. The journal of the root's disk says nothing
+/// about them, so they are always walked.
+pub fn plan_from(
+    what: Search, root: [u8], move hits: Map<Vec<u8>, Entry>, events: Vec<Change>, mounts: Vec<Vec<u8>>,
+) -> Option<Plan> needs { std.os.Libc, BulkSys } {
+    let .Some(c) = changes_of(root, hits, events, mounts) else { return .None }
+    for m in mounts {
+        if nearest(hits, root, m) is .Some(i) { c.need(hits.keys_view()[i], true); continue }
+        hits.retain({ h, _ => !within(h, m) })
+        c.deep.push(m.clone())
+    }
+    // Check known folders again: some are normal folders, or gone, now.
+    let judge = Judge.new(root, what)
+    let dropped: Vec<Vec<u8>> = []
+    for h in c.checks.keys_view() {
+        if judge.class(hits, h) is .Found {
+            // its project may have changed: age and size-cache signature again
+            if hits.lookup(h) is .Some(e) { hits.insert(h.clone(), Entry { bytes: e.bytes, mtime: project_mtime(h), sig: signature(h) }) }
+        } else {
+            dropped.push(h.clone())
+        }
+    }
+    for h in dropped { let _ = hits.remove(h); c.deep.push(h.clone()) }
+
+    judge = Judge.new(root, what)
+    let fresh = Map.new<Vec<u8>, bool>()
+    for d in sorted_paths(c.shallow) {
+        if !judge.gets_into(hits, d) { continue }
+        for name in judge.folders_in(d) {
+            let p = join(d, name)
+            if !hits.contains(p) && judge.class(hits, p) is .Found { fresh.insert(p, true) }
+        }
+    }
+    let walk: Vec<Vec<u8>> = []
+    for p in c.deep {
+        if hits.contains(p) || fresh.contains(p) { continue }
+        if judge.class(hits, p) is .Found { fresh.insert(p.clone(), true) }
+        else if judge.gets_into(hits, p) { walk.push(p.clone()) }
+    }
+    // A new match hides whatever was found below it (a scan never enters it).
+    hits.retain({ h, _ => nearest(fresh, "", h) is .None })
+    walk.retain({ p => nearest(fresh, "", p) is .None })
+    let plan = Plan { known: [], resize: [], new_hits: sorted_paths(fresh), deep: topmost(move walk), repos: [], look: [] }
+    for path in hits.keys_view() {
+        if c.checks.lookup(path) ?? false { plan.resize.push(path.clone()); continue }
+        if hits.lookup(path) is .Some(entry) { plan.known.push(Known { path: path.clone(), entry }) }
+    }
+    .Some(plan)
+}

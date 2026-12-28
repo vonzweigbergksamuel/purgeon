@@ -1,0 +1,171 @@
+/// Drawing styled lines of the right width, and reading keys. Knows nothing of folders.
+namespace varney
+
+@derive(Copy, Eq)
+pub enum Look {
+    Color
+    /// NO_COLOR: only bold and dim
+    Mono
+    /// The row under the cursor: reversed, and nothing that could make it hard to read. Only its
+    /// bar has a color (not with NO_COLOR).
+    Cursor { color: bool }
+}
+
+@derive(Copy)
+pub enum BarColor {
+    Size
+    /// the size of something that is not chosen
+    Faint
+    Freed
+}
+
+/// A styled line that never gets wider than `max` columns.
+pub struct Line { text: str, used: u64, priv max: u64, priv look: Look }
+
+pub fn Line.new(max: u64, look: Look) -> Line { Line { text: "", used: 0, max, look } }
+
+pub fn Line.room(l: Line) -> u64 { l.max - l.used }
+
+pub fn Line.under_cursor(mut l: Line) { l.look = .Cursor { color: l.look is .Color } }
+
+/// The filled part of a bar.
+pub fn Line.put_bar(mut l: Line, color: BarColor, text: str) {
+    // A reversed cell shows its background color as the text color. A plain color would be lost
+    // there: the bar would look like a hole in the row.
+    let (sgr, reversed) = match color { .Size => ("35", "45"), .Faint => ("2", "100"), .Freed => ("32", "42") }
+    l.put(if l.look is .Cursor { .. } { reversed } else { sgr }, text)
+}
+
+/// Add text in a style (SGR codes such as "1;36"), cut off where the line ends.
+pub fn Line.put(mut l: Line, sgr: str, text: str) {
+    let shown = cut_right(printable(text), l.room())
+    if shown.is_empty() { return }
+    l.used += columns(shown)
+    let codes: Vec<str> = []
+    for c in sgr.split(";") {
+        let keep = match l.look {
+            .Color => !c.is_empty(),
+            .Mono => c == "1" || c == "2",
+            .Cursor { color } => c == "1" || (color && (c == "42" || c == "45" || c == "100")),
+        }
+        if keep { codes.push(c.clone()) }
+    }
+    if l.look is .Cursor { .. } { codes.push("7") }
+    l.text = if codes.is_empty() { "${l.text}$shown" } else {
+        "${l.text}\u{1B}[${std.text.join(codes, ";")}m$shown\u{1B}[0m"
+    }
+}
+
+/// Folder names may hold anything. Characters that could steer the terminal are replaced.
+pub fn printable(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        let steers = c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x200e || c == 0x200f
+            || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if steers { out = "$out\u{FFFD}" } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// How many terminal columns `s` takes.
+pub fn columns(s: str) -> u64 {
+    let n: u64 = 0
+    for c in std.text.chars(s) { n += std.text.char_width(c) }
+    n
+}
+
+/// The start of `s`, at most `w` columns wide.
+pub fn cut_right(s: str, w: u64) -> str {
+    if columns(s) <= w { return s.clone() }
+    if w == 0 { return "" }
+    let left = w - 1
+    let out = ""
+    for c in std.text.chars(s) {
+        let wide = std.text.char_width(c)
+        if wide > left { break }
+        left -= wide
+        std.text.push_char(mut out, c)
+    }
+    "$out…"
+}
+
+/// The end of `s`, at most `w` columns wide.
+pub fn cut_left(s: str, w: u64) -> str {
+    if columns(s) <= w { return s.clone() }
+    if w == 0 { return "" }
+    let left = w - 1
+    let from = s.len()
+    while from > 0 {
+        let at = std.text.char_start_before(s, from)
+        let wide = std.text.char_width(std.text.decode_char(s, at).c)
+        if wide > left { break }
+        left -= wide
+        from = at
+    }
+    "…${s[from..]}"
+}
+
+pub fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+
+/// `a - b`, but never below 0.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The filled part of a bar, and the columns left.
+pub struct Bar { full: str, rest: u64 }
+
+/// A bar of `part` out of `whole` in `w` columns.
+pub fn bar(part: u64, whole: u64, w: u64) -> Bar {
+    let eighths = if whole == 0 { 0 } else { (std.num.min(part, whole) * w * 16 + whole) / (whole * 2) }
+    if part > 0 && w > 0 { eighths = std.num.max(eighths, 1u64) } // something is never nothing
+    let end = if eighths % 8 == 0 { "" } else { ["▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8 - 1] }
+    Bar { full: "${std.text.repeat("█", eighths / 8)}$end", rest: w - (eighths + 7) / 8 }
+}
+
+/// One key press.
+@derive(Copy, Eq)
+pub enum Key { Up, Down, Left, Right, PageUp, PageDown, Home, End, Delete, Esc, Char(u32) }
+
+/// The keys in what the terminal has sent, which may be several at once.
+pub fn parse_keys(sent: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let at: u64 = 0
+    while at < sent.len() {
+        let rest = sent[at..]
+        if rest[0] == 0x1b {
+            if rest.len() == 1 { out.push(.Esc) }
+            let .Some((key, used)) = escape_key(rest) else { break } // one we do not know: swallow it
+            out.push(key)
+            at += used
+            continue
+        }
+        let len = std.num.min(std.text.scalar_len(rest[0]), rest.len())
+        for c in std.text.chars(text(rest[0..len])) { if c != 0xfffd { out.push(.Char(c)) } }
+        at += len
+    }
+    out
+}
+
+priv fn escape_key(b: [u8]) -> Option<(Key, u64)> {
+    if b.len() < 3 || (b[1] != '[' && b[1] != 'O') { return .None }
+    let plain: Option<Key> = match b[2] {
+        'A' => .Some(.Up), 'B' => .Some(.Down), 'C' => .Some(.Right), 'D' => .Some(.Left),
+        'H' => .Some(.Home), 'F' => .Some(.End),
+        _ => .None,
+    }
+    if plain is .Some(k) { return .Some((k, 3)) }
+    if b[1] != '[' || b.len() < 4 || b[3] != '~' { return .None }
+    match b[2] {
+        '1' => .Some((.Home, 4)), '3' => .Some((.Delete, 4)), '4' => .Some((.End, 4)),
+        '5' => .Some((.PageUp, 4)), '6' => .Some((.PageDown, 4)),
+        _ => .None,
+    }
+}
+
+/// Rows and columns of the terminal.
+pub fn screen_size() -> (u64, u64) needs { std.sys.Tty } {
+    let out = std.os.from_raw(1)
+    let size: (u64, u64) = try { let w = std.sys.Tty.winsize(out)?; (w.rows.to_u64(), w.cols.to_u64()) }
+        catch { std.sys.IoError { .. } => (0, 0) }
+    let _ = std.os.into_raw(move out) // it stays open
+    if size.0 > 0 && size.1 > 0 { size } else { (24, 80) }
+}

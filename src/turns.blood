@@ -1,0 +1,50 @@
+/// How many threads may delete at the same time, per disk.
+///
+/// Every running delete on one disk takes turns, one per directory. In the TUI each keypress
+/// starts a delete with its own threads; without a common limit, 24 folders deleted one by one
+/// meant 384 threads in unlink(2), more than 10x slower than one delete of all 24. Each disk has
+/// its own turns, so a slow or hanging one does not hold up the others.
+namespace varney
+
+/// Default number of threads that delete on one disk (`-j` overrides it). unlink(2) mostly waits
+/// on the file system, so on Linux more threads than CPUs keep it busy. macOS serializes much of
+/// it, and more threads only fight over kernel locks (see docs/benchmarks.md).
+pub fn default_delete_threads() -> u64 { if std.os.target() is .MacOs { 4 } else { 16 } }
+
+/// More disks than this at once share the last one's turns.
+priv const DISKS: u64 = 16
+
+priv struct Disk {
+    /// The device number + 1. 0: not used yet.
+    device: std.sync.Atomic<u64>,
+    free: std.sync.Semaphore,
+}
+
+pub struct Turns { limit: u64, priv disks: Vec<Disk> }
+
+pub fn Turns.new(limit: u64) -> Turns {
+    let disks: Vec<Disk> = []
+    for _ in 0..DISKS {
+        disks.push(Disk { device: std.sync.Atomic.new<u64>(0u64), free: std.sync.Semaphore.new(limit) })
+    }
+    Turns { limit, disks: move disks }
+}
+
+/// Is it the disk with this device number? One that is not used yet becomes it.
+priv fn Disk.stands_for(d: Disk, device: u64) -> bool {
+    let (was, won) = d.device.compare_exchange(0u64, device + 1, .SeqCst, .SeqCst)
+    won || was == device + 1
+}
+
+/// The number of the disk with this device number.
+pub fn Turns.disk(t: Turns, device: u64) -> u64 {
+    for i in 0..DISKS - 1 {
+        if t.disks[i].stands_for(device) { return i }
+    }
+    DISKS - 1
+}
+
+/// Wait until fewer than `limit` turns are taken, by anyone, and take one.
+pub fn Turns.take(t: Turns, disk: u64) { t.disks[disk].free.acquire(1) }
+
+pub fn Turns.give_back(t: Turns, disk: u64) { t.disks[disk].free.release(1) }

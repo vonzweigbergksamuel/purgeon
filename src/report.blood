@@ -1,0 +1,121 @@
+/// One result of a scan, as text and as JSON, and which results count.
+namespace varney
+
+pub struct Hit { path: Vec<u8>, bytes: u64, mtime: Option<i64>, risk: Option<str> }
+
+/// `--min-size` and `--older-than`. `now` is in seconds since 1970.
+pub fn Options.passes(o: Options, bytes: u64, mtime: Option<i64>, now: i64) -> bool {
+    if bytes < o.min_size { return false }
+    let .Some(days) = o.older_than_days else { return true }
+    match age_days(mtime, now) { .Some(age) => age >= days, .None => false }
+}
+
+pub fn arrange(mut hits: Vec<Hit>, by: Sort, limit: Option<u64>) {
+    match by {
+        .Size => hits.sort_by { a, b => b.bytes.cmp(a.bytes) },
+        .Path => hits.sort_by { a, b => order(a.path, b.path) },
+        .Age => hits.sort_by { a, b => (a.mtime ?? 0i64).cmp(b.mtime ?? 0i64) },
+        .None => (),
+    }
+    if limit is .Some(n) { hits.truncate(n) }
+}
+
+/// Whole days since `mtime`. A time in the future is 0 days ago.
+pub fn age_days(mtime: Option<i64>, now: i64) -> Option<u64> {
+    let .Some(t) = mtime else { return .None }
+    .Some(if now > t { (now - t).to_u64() / 86400 } else { 0 })
+}
+
+pub fn total_of(hits: Vec<Hit>) -> u64 {
+    let total: u64 = 0
+    for h in hits { total += h.bytes }
+    total
+}
+
+/// A path in JSON, which must be UTF-8: other bytes become U+FFFD, as in purgeon.
+/// (`std.json.push_str_bytes` writes them as they are.)
+pub fn json_path(mut out: std.bytes.Bytes, p: [u8]) { std.json.push_str(mut out, text(p)) }
+
+/// One result as purgeon writes it. `start` is how the object begins.
+pub fn Hit.json(h: Hit, mut out: std.bytes.Bytes, now: i64, start: str) {
+    out.push_str(start)
+    out.push_str("\"path\":")
+    json_path(mut out, h.path)
+    out.push_str(",\"target\":")
+    json_path(mut out, leaf(h.path) ?? [])
+    out.push_str(",\"bytes\":${h.bytes},\"size\":\"${human(h.bytes)}\",\"risky\":${h.risk is .Some(_)}")
+    let mtime = match h.mtime { .Some(t) => "$t", .None => "null" }
+    let age = match age_days(h.mtime, now) { .Some(d) => "$d", .None => "null" }
+    out.push_str(",\"project_mtime\":$mtime,\"age_days\":$age}")
+}
+
+/// The results between brackets.
+pub fn json_list(mut out: std.bytes.Bytes, hits: Vec<Hit>, now: i64) {
+    out.push_str("[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_str(",") }
+        hits[i].json(mut out, now, "{")
+    }
+    out.push_str("]")
+}
+
+/// How deleting one folder went, for npkill's JSON.
+pub enum Deletion { NotTried, Success, Trouble(str) }
+
+/// One result in the shape of npkill 1.0.
+pub fn Hit.npkill(h: Hit, mut out: std.bytes.Bytes, deletion: Deletion) {
+    out.push_str("{\"path\":")
+    json_path(mut out, h.path)
+    let mtime = match h.mtime { .Some(t) => "${t * 1000}", .None => "null" }
+    out.push_str(",\"size\":${h.bytes},\"projectModificationTime\":$mtime,\"riskAnalysis\":{\"isSensitive\":")
+    match h.risk {
+        .Some(why) => { out.push_str("true,\"reason\":"); std.json.push_str(mut out, why) },
+        .None => out.push_str("false"),
+    }
+    out.push_str("}")
+    match deletion {
+        .NotTried => (),
+        .Success => out.push_str(",\"deletion\":{\"success\":true}"),
+        .Trouble(why) => {
+            out.push_str(",\"deletion\":{\"success\":false,\"error\":")
+            std.json.push_str(mut out, why)
+            out.push_str("}")
+        },
+    }
+    out.push_str("}")
+}
+
+/// `how[i]` is about `hits[i]`.
+pub fn npkill_document(hits: Vec<Hit>, how: Vec<Deletion>, took_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"results\":[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_str(",") }
+        hits[i].npkill(mut out, how[i])
+    }
+    out.push_str("],\"meta\":{\"resultsCount\":${hits.len()},\"runDuration\":$took_ms}}\n")
+    out
+}
+
+/// `1.4 MB`: one decimal, and a tie goes to the even one.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 1024
+    let i: u64 = 0
+    while bytes / unit >= 1024 && i < 3 { unit *= 1024; i += 1 }
+    let rest = bytes % unit * 10
+    let tenths = bytes / unit * 10 + rest / unit
+    let part = rest % unit
+    if part * 2 > unit || (part * 2 == unit && tenths % 2 == 1) { tenths += 1 }
+    "${tenths / 10}.${tenths % 10} ${units[i]}"
+}
+
+/// `84ms`, `3s`
+pub fn span(ms: u64) -> str { if ms < 1000 { "${ms}ms" } else { "${(ms + 500) / 1000}s" } }
+
+/// At least `width` characters, with spaces before it.
+pub fn pad(s: str, width: u64) -> str { "${spaces(less(width, std.text.char_count(s)))}$s" }
+
+/// The same, with the spaces after it.
+pub fn pad_end(s: str, width: u64) -> str { "$s${spaces(less(width, std.text.char_count(s)))}" }

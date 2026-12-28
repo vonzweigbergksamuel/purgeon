@@ -1,11 +1,13 @@
-# How purgeon works
+# How varney works
+
+varney is purgeon 0.1.1, rewritten in Blood. It follows the same rules, and it shares purgeon's cache and trash folders (`~/.cache/purgeon`), so each finishes what the other has left there. Only the index of the change journal is its own.
 
 ## How it is fast
 
-- **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then purgeon frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
+- **Deleting moves first, then frees.** `delete`, `delete-all` and the TUI first move each folder into a trash folder on the same disk (`~/.cache/purgeon/.purgeon-trash`, or a `.purgeon-trash` next to the folder on other disks). That is one `rename(2)`, all or nothing, so a project does not end up with half a folder (except when no trash folder can be used, see Safety). Then varney frees the space in parallel, big files first, and shows how much is really freed. It is done when the space is free.
 - **All running deletes on one disk share one thread limit** (4 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI (Manual) no longer gets slower with every folder. Each disk has its own limit, so a slow disk does not hold up the others. A background process has its own limit too, with the same `-j`.
-- **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `purgeon __reap` process. The output then says how much is still being freed.
-- **Rescans read the change journal (macOS).** After a scan, purgeon keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
+- **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `varney __reap` process. The output then says how much is still being freed.
+- **Rescans read the change journal (macOS).** After a scan, varney keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the disk was so busy during the rescan that the journal may lag behind, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
 - **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
 
@@ -13,8 +15,8 @@
 
 - **Symlinks are never followed.** "Is this a real folder?" and opening it are one system call (`O_NOFOLLOW`), on macOS and Linux. Everything in a trash folder is deleted relative to that folder, held open and checked once, so swapping its path for a symlink redirects nothing.
 - **Every folder is checked again right before it is deleted.**
-- **An interrupted delete is finished by the next purgeon command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If no trash folder can be used, the folder is deleted in place instead; interrupting that can leave half a folder, which is reported as failed.
-- **Space that cannot be freed is reported**, with exit code 1. When that happens in the background, the next purgeon command says so and tries again.
+- **An interrupted delete is finished by the next varney command**, also on other disks: trash folders outside the cache folder are remembered in `~/.cache/purgeon/trashes`. If no trash folder can be used, the folder is deleted in place instead; interrupting that can leave half a folder, which is reported as failed.
+- **Space that cannot be freed is reported**, with exit code 1. When that happens in the background, the next varney command says so and tries again.
 - **A git worktree can hold work that is nowhere else**, so other rules apply to it:
   - It is recognised by git's own link in both directions, never by name. The main checkout and locked worktrees are never offered, nor is a worktree with a locked one inside.
   - *Unsaved work* means files that are not committed, commits on no branch or tag, a merge or rebase in progress, another repository or worktree inside (also in ignored and hidden folders, but not in build folders), or anything git cannot check. Files that git ignores (such as `.env`) do **not** count, as with `git worktree remove`.

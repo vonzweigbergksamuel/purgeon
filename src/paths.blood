@@ -1,0 +1,70 @@
+/// Paths as bytes: file names need not be UTF-8.
+namespace varney
+
+/// The last name in `p`. None when there is none to act on, as in `/` and `a/..`.
+pub fn leaf(p: [u8]) -> Option<Vec<u8>> {
+    let end = trimmed(p)
+    let from = last_slash(p[0..end])
+    let name = p[from..end]
+    if name.len() == 0 || same(name, ".") || same(name, "..") { .None } else { .Some(name.to_vec()) }
+}
+
+/// The folder that `p` is in. None for `/` and for a bare name.
+pub fn parent(p: [u8]) -> Option<Vec<u8>> {
+    let end = trimmed(p)
+    let from = last_slash(p[0..end])
+    if from == 0 || end == 0 { return .None }
+    .Some(if from == 1 { p[0..1].to_vec() } else { p[0..from - 1].to_vec() })
+}
+
+priv fn trimmed(p: [u8]) -> u64 {
+    let end = p.len()
+    while end > 1 && p[end - 1] == '/' { end -= 1 }
+    if end == 1 && p[0] == '/' { 0 } else { end }
+}
+
+/// Where the last name in `p` starts.
+priv fn last_slash(p: [u8]) -> u64 {
+    let from = p.len()
+    while from > 0 && p[from - 1] != '/' { from -= 1 }
+    from
+}
+
+pub fn join(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(dir.len() + name.len() + 1)
+    for b in dir { out.push(b) }
+    if dir.len() > 0 && dir[dir.len() - 1] != '/' { out.push('/') }
+    for b in name { out.push(b) }
+    out
+}
+
+/// Is `p` the folder `dir`, or in it?
+pub fn within(p: [u8], dir: [u8]) -> bool {
+    if p.len() < dir.len() || !same(p[0..dir.len()], dir) { return false }
+    p.len() == dir.len() || (dir.len() > 0 && dir[dir.len() - 1] == '/') || p[dir.len()] == '/'
+}
+
+/// `p` as seen from `dir`, which it is within.
+pub fn below(p: [u8], dir: [u8]) -> [u8] {
+    let from = dir.len()
+    if from < p.len() && p[from] == '/' { from += 1 }
+    p[from..]
+}
+
+/// By name, not by byte: everything in a folder comes right after it.
+pub fn order(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    rank(a, i).cmp(rank(b, i))
+}
+
+priv fn rank(p: [u8], i: u64) -> u32 {
+    if i >= p.len() { 0 } else if p[i] == '/' { 1 } else { p[i].to_u32() + 2 }
+}
+
+/// For messages.
+pub fn text(p: [u8]) -> str { std.text.from_utf8_lossy(p) }
+
+pub fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+pub fn same(a: [u8], b: [u8]) -> bool { a == b }

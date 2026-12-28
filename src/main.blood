@@ -1,0 +1,63 @@
+/// varney, a very fast npkill alternative: reads the command line and runs the chosen mode.
+namespace varney
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Clock.Live, std.sys.Process = std.sys.SystemProcess, std.sys.Signals.Live,
+        std.os.Libc, BulkSys, ModeSys, PathSys, SignalSys, JournalSys, EnvSys,
+        std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        ignore_closed_pipes()
+        raise_file_limit()
+        prepare_for_git()
+        let leave = std.sync.Shared.new_atomic<bool>(false)
+        let busy = std.sync.Shared.new_atomic<bool>(false)
+        // Before any other thread starts, so that no other thread gets the signals.
+        let signals = leave_on_signals(leave, busy)
+        let code = run(leave, busy)
+        std.sync.Shared.release_atomic(move leave)
+        std.sync.Shared.release_atomic(move busy)
+        quit(code, move signals)
+    }
+}
+
+priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
+        std.os.Libc, BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    let at = Setting {
+        cpus: std.os.cpu_count(),
+        home: std.sys.Env.var_non_empty("HOME") ?? "",
+        xdg_cache: std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "",
+        exe: move exe,
+        interactive: std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1),
+    }
+    try {
+        let o = parse([a.view_of().to_vec() for a in std.os.args_bytes()], at)?
+        if o.mode is .Reap {
+            let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
+            let code = reap(o.at, o.paths, turns)
+            std.sync.Shared.release(move turns)
+            return code
+        }
+        if o.world is .Demo {
+            o.scan.root = bytes(DEMO_ROOT)
+        } else if !(o.mode is .Delete) {
+            o.scan.root = try { real(o.dir)? } catch {
+                std.os.Errno { code } => fail Usage { message: "${text(o.dir)}: ${reason(code)}" },
+            }
+        }
+        if o.world is .Disk { resume_leftovers(o.at) }
+        match o.mode {
+            .Delete => run_delete(o, leave, busy),
+            .DeleteAll => run_delete_all(o, leave, busy)?,
+            .Tui => run_tui(o, leave, busy),
+            _ => run_scan(o),
+        }
+    } catch {
+        Info { text } => if say(text) { 0 } else { 1 },
+        Usage { message } => { std.sys.Stdio.eprintln("varney: $message\n\nRun `varney --help` for usage."); 2 },
+    }
+}

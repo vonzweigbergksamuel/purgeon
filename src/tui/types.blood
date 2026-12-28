@@ -1,0 +1,192 @@
+/// Step 1: which types.
+namespace varney
+
+/// Types that are chosen together in step 1.
+pub struct TypeGroup {
+    name: str,
+    about: str,
+    /// places in `Tui.types`
+    types: Vec<u64>,
+    open: bool,
+    /// one type, that is the group itself: no rows below it
+    solo: bool,
+    /// listed also when nothing was found
+    always: bool,
+}
+
+@derive(Copy, Eq)
+pub enum TypeRow { Group(u64), One(u64) }
+
+/// The groups of step 1. The first one is chosen from the start.
+pub fn Tui.make_groups(mut t: Tui) {
+    let all: Vec<u64> = []
+    for target in t.o.scan.what.targets.clone() { all.push(t.type_number(.Named(target.name.clone()))) }
+    if t.o.targets_from is .Default {
+        let default = [d.name.clone() for d in profile_targets("node")]
+        let node: Vec<u64> = []
+        let more: Vec<u64> = []
+        for k in all { if default.contains(t.types[k].name()) { node.push(k) } else { more.push(k) } }
+        t.groups.push(TypeGroup {
+            name: "Default", about: "JavaScript and TypeScript folders that an install or a build brings back",
+            types: node, open: true, solo: false, always: true,
+        })
+        if t.o.scan.worktrees {
+            t.groups.push(TypeGroup {
+                name: "Worktrees", about: "Whole git worktrees, not only their build folders. Branches are kept",
+                types: [t.type_number(.Worktrees)], open: true, solo: true, always: true,
+            })
+        }
+        t.groups.push(TypeGroup {
+            name: "Other languages", about: "Build and cache folders of Python, Rust, Java, Swift and others",
+            types: more, open: true, solo: false, always: false,
+        })
+    } else {
+        t.groups.push(TypeGroup {
+            name: "All types", about: "The types given on the command line",
+            types: all, open: true, solo: false, always: true,
+        })
+    }
+}
+
+/// Which languages a type belongs to.
+priv fn about_type(name: str) -> str {
+    let of: Vec<str> = []
+    for p in profiles() {
+        if !profile_targets(p.name).any({ t => t.name == name }) { continue }
+        of.push(if p.about.ends_with(" (default)") { p.about[0..p.about.len() - 10].clone() } else { p.about.clone() })
+    }
+    std.text.join(of, ", ")
+}
+
+/// Everything found that is still there and may be offered, by type.
+priv fn Tui.by_type(t: Tui) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in t.types]
+    for i in 0..t.items.len() { if t.is_idle(i) && t.offered(i) { out[t.items[i].of].push(i) } }
+    out
+}
+
+/// The rows of step 1: groups with their types below them, biggest first.
+priv fn Tui.type_rows(t: Tui, found: Vec<Vec<u64>>) -> Vec<TypeRow> {
+    let rows: Vec<TypeRow> = []
+    for g in 0..t.groups.len() {
+        let group = t.groups[g]
+        let some: Vec<(u64, u64)> = [(k, t.sum(found[k]).bytes) for k in group.types if !found[k].is_empty()]
+        if group.always || !some.is_empty() { rows.push(.Group(g)) }
+        if !group.open || group.solo { continue }
+        some.sort_by { a, b => b.1.cmp(a.1) }
+        for s in some { rows.push(.One(s.0)) }
+    }
+    rows
+}
+
+priv fn Tui.type_cursor(t: Tui, rows: Vec<TypeRow>) -> u64 {
+    for i in 0..rows.len() { if rows[i] == t.at_type { return i } }
+    0
+}
+
+/// The types a row of step 1 stands for.
+priv fn Tui.types_of(t: Tui, row: TypeRow) -> Vec<u64> {
+    match row { .Group(g) => t.groups[g].types.clone(), .One(k) => [k] }
+}
+
+pub fn Tui.any_chosen(t: Tui) -> bool { t.chosen.any({ c => c }) }
+
+/// Choose all of `types`, or none when all are chosen already.
+priv fn Tui.toggle_types(mut t: Tui, types: Vec<u64>) {
+    let all = true
+    for k in types { if !t.chosen[k] { all = false } }
+    for k in types { t.chosen[k] = !all }
+}
+
+pub fn Tui.types_key(mut t: Tui, key: Key) {
+    let rows = t.type_rows(t.by_type())
+    let at = t.type_cursor(rows)
+    match key {
+        .Up | .Char('k') => { t.at_type = rows[less(at, 1)] },
+        .Down | .Char('j') => { t.at_type = rows[std.num.min(at + 1, rows.len() - 1)] },
+        .Char(' ' | 't' | 'v') => t.toggle_types(t.types_of(rows[at])),
+        .Char('a') => {
+            let all: Vec<u64> = []
+            for r in rows { for k in t.types_of(r) { all.push(k) } }
+            t.toggle_types(all)
+        },
+        .Left | .Right => { if rows[at] is .Group(g) { t.groups[g].open = key is .Right } },
+        .Char('\r' | '\n') if t.any_chosen() => { t.step = .Amount },
+        .Esc | .Char('q' | 0x03) => { t.quitting = true },
+        _ => (),
+    }
+}
+
+/// What the line below step 1 says about the row under the cursor.
+pub fn Tui.about_row(t: Tui) -> str {
+    let rows = t.type_rows(t.by_type())
+    match rows[t.type_cursor(rows)] { .Group(g) => t.groups[g].about.clone(), .One(k) => about_type(t.types[k].name()) }
+}
+
+pub fn Tui.types_body(t: Tui, h: u64, cols: u64) -> Vec<str> {
+    let found = t.by_type()
+    let rows = t.type_rows(found)
+    let at = t.type_cursor(rows)
+    let name_w: u64 = 0
+    // Rows of one type have a bar; groups only add those up.
+    let biggest: u64 = 0
+    for r in rows {
+        let (w, single) = match r {
+            .Group(g) => (columns(t.groups[g].name), t.groups[g].solo),
+            .One(k) => (columns(t.types[k].name()) + 3, true),
+        }
+        name_w = std.num.max(name_w, w)
+        if single { biggest = std.num.max(biggest, t.sum(found[t.types_of(r)[0]]).bytes) }
+    }
+    name_w = std.num.min(name_w, cols / 2)
+    let lines: Vec<str> = []
+    for i in 0..rows.len() {
+        let last = i + 1 >= rows.len() || !(rows[i + 1] is .One(_))
+        lines.push(t.type_line(rows[i], i == at, last, name_w, biggest, found, cols))
+    }
+    part_of(lines, at, h)
+}
+
+priv fn Tui.type_line(
+    t: Tui, row: TypeRow, cursor: bool, last: bool, name_w: u64, biggest: u64, found: Vec<Vec<u64>>, cols: u64,
+) -> str {
+    let types = t.types_of(row)
+    let ids: Vec<u64> = []
+    let on: u64 = 0
+    for k in types {
+        for i in found[k] { ids.push(i) }
+        if t.chosen[k] { on += 1 }
+    }
+    let s = t.sum(ids)
+    let l = t.line(cols)
+    if cursor { l.under_cursor() }
+    l.put("1;36", if cursor { "▸ " } else { "  " })
+    let (sgr, name, single) = match row {
+        .Group(g) => {
+            let group = t.groups[g]
+            l.put("2", if group.solo { "  " } else if group.open { "▼ " } else { "▶ " })
+            ("1", group.name.clone(), group.solo)
+        },
+        .One(k) => {
+            l.put("2", if last { "  └─ " } else { "  ├─ " })
+            ("", t.types[k].name(), true)
+        },
+    }
+    let (mark_sgr, mark) = if on == 0 { ("2", "○") } else if on == types.len() { ("1;36", "●") } else { ("36", "◐") }
+    l.put(mark_sgr, mark)
+    l.put("", " ")
+    l.put(if on > 0 { sgr } else { "2" }, cut_right(name, less(name_w + 6, l.used)))
+    l.put("", spaces(less(name_w + 6, l.used)))
+    if s.n == 0 {
+        l.put("2", "  ${pad(if t.scanning { "…" } else { "none found" }, 10)}")
+    } else {
+        let size = if t.o.scan.what.no_size { "-" } else { human(s.bytes) }
+        l.put(if on > 0 { "1" } else { "2" }, "  ${pad(size, 10)}")
+        l.put("2", "  ${pad_end(folders(s.n), 12)}")
+        if single && cols >= 72 && !t.o.scan.what.no_size {
+            l.put_bar(if on > 0 { .Size } else { .Faint }, bar(s.bytes, biggest, 16).full)
+        }
+    }
+    if cursor { l.put("", spaces(l.room())) }
+    l.text
+}

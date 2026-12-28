@@ -1,0 +1,112 @@
+/// Small files, and what is on disk. Every function that asks about a path says what is there
+/// itself: a symlink is a symlink.
+namespace varney
+
+priv const S_IFMT: u16 = 0xF000
+priv const S_IFDIR: u16 = 0x4000
+priv const S_IFREG: u16 = 0x8000
+priv const S_IFLNK: u16 = 0xA000
+
+@derive(Copy, Eq)
+pub enum Kind { Folder, File, Symlink, Other }
+
+pub fn kind_of(st: std.sys.CStat) -> Kind {
+    match std.sys.stat_mode(st) & S_IFMT { S_IFDIR => .Folder, S_IFREG => .File, S_IFLNK => .Symlink, _ => .Other }
+}
+
+pub fn lstat(path: [u8]) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    try { .Some(std.os.lstat_bytes(path)?) } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn there(path: [u8]) -> bool needs { std.os.Libc } { lstat(path) is .Some(_) }
+
+pub fn is_folder(path: [u8]) -> bool needs { std.os.Libc } {
+    let .Some(st) = lstat(path) else { return false }
+    kind_of(st) is .Folder
+}
+
+/// Seconds since 1970, of what `path` leads to.
+pub fn mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
+    try {
+        let t = std.sys.stat_mtime(std.os.stat_bytes(path)?)
+        if t.sec < 0 { .None } else { .Some(t.sec) }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn read_file(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let into = std.bytes.Bytes.new()
+    try { std.os.read_file_bytes(path, mut into)?; .Some(std.bytes.Bytes.into_vec(move into)) }
+        catch { std.os.Errno { .. } => .None }
+}
+
+/// Everything in a folder, as whole paths. Empty when it cannot be read.
+pub fn paths_in(folder: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys } {
+    let out: Vec<Vec<u8>> = []
+    let dir = try { std.os.DirFd.open_dir_bytes(folder)? } catch { std.os.Errno { .. } => return out }
+    defer std.os.DirFd.close_quiet(move dir)
+    let l = Listing.new()
+    let _ = try { l.read(dir, .Files)?; true } catch { std.os.Errno { .. } => false }
+    for n in l.dirs { out.push(join(folder, l.name(n))) }
+    for n in l.files { out.push(join(folder, l.name(n))) }
+    out
+}
+
+pub fn make_folders(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if is_folder(path) { return }
+    if parent(path) is .Some(up) { if !there(up) { make_folders(up)? } }
+    try { std.os.mkdir_bytes(path, 0o755)? } catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } },
+    }
+}
+
+/// Replace a file, or leave the old one: readers never see half of it.
+pub fn write_whole(path: [u8], content: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if parent(path) is .Some(up) { make_folders(up)? }
+    std.os.replace_file_bytes(path, content, .RenameOnly)?
+}
+
+/// `No such file or directory (os error 2)`
+pub fn reason(code: i32) -> str { "${std.os.Errno { code }.message()} (os error $code)" }
+
+priv const PATH_MAX: u64 = 4096
+
+@derive(Copy)
+@repr(C)
+struct Limit { cur: u64, max: u64 }
+
+pub shareable extern service PathSys {
+    /// `out` needs PATH_MAX bytes.
+    priv fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath";
+    priv fn getrlimit(what: i32, mut to: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    priv fn setrlimit(what: i32, mut to: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+}
+
+/// The absolute path, without symlinks on the way there.
+pub fn real(path: [u8]) -> Vec<u8> needs { std.os.Libc, PathSys } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.zeroed(PATH_MAX)
+    let found = provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_bytes(path)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        PathSys.realpath(c, mut out.slice_mut(0, PATH_MAX)) != 0
+    }
+    if !found {
+        let _ = std.os.stat_bytes(path)? // says why
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    let n: u64 = 0
+    while n < PATH_MAX && out.byte(n) != 0 { n += 1 }
+    out.view_range(0, n).to_vec()
+}
+
+/// The walker keeps parent directories open: ask for plenty of open files.
+pub fn raise_file_limit() needs { PathSys } {
+    let what: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+    let has = Limit { cur: 0, max: 0 }
+    if try { PathSys.getrlimit(what, mut has)?; false } catch { std.os.Errno { .. } => true } { return }
+    for want in [65_536u64, 24_576u64, 10_240u64, 4_096u64] {
+        if has.cur >= want { return }
+        let more = Limit { cur: std.num.min(want, has.max), max: has.max }
+        if try { PathSys.setrlimit(what, mut more)?; true } catch { std.os.Errno { .. } => false } { return }
+    }
+}
+
+pub fn close_file(move fd: std.os.Fd) needs { std.os.Libc } { let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false } }

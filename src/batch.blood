@@ -1,0 +1,333 @@
+/// The modes without a TUI: `scan`, `delete` and `delete-all`.
+namespace varney
+
+pub struct Collected { hits: Vec<Hit>, took_ms: u64, seen: u64, index: str }
+
+/// Closed output is not a reason to stop: the work goes on. False: it could not be written.
+priv fn say(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Run a search to completion and return every hit that passes the filters, sorted and limited.
+/// With `--ndjson`, also write each hit as soon as its size is known.
+pub fn collect_all(o: Options) -> Collected
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let scan = start_scan(o.scan, to)
+    let now = now_secs()
+    let measured: Vec<Measured> = []
+    let c = Collected { hits: [], took_ms: 0, seen: 0, index: "off" }
+    while true {
+        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+            .Index { how } => { c.index = how.clone() },
+            .Found { .. } => { c.seen += 1 },
+            .Known { id: _, path, sig, bytes, mtime } => {
+                measured.push(Measured { path: path.clone(), size: Size { sig, bytes } })
+                let hit = Hit { path: path.clone(), bytes, mtime, risk: risk_reason(text(path), o.home) }
+                if !o.passes(bytes, mtime, now) { continue }
+                if hit.risk is .Some(_) && !o.scan.what.include_sensitive { continue }
+                if o.format is .Ndjson { stream(hit, o.npkill, now) }
+                c.hits.push(move hit)
+            },
+            .Done { ms } => { c.took_ms = ms; break },
+            _ => (),
+        }
+    }
+    wait_for(move scan)
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+    if o.scan.uses_cache() { save_sizes(o.scan.cache, o.scan.root, measured) }
+    arrange(mut c.hits, o.sort, o.limit)
+    c
+}
+
+priv fn stream(h: Hit, npkill: bool, now: i64) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    if npkill {
+        out.push_str("{\"version\":1,\"result\":")
+        h.npkill(mut out, .NotTried)
+        out.push_str("}\n")
+    } else {
+        h.json(mut out, now, "{\"event\":\"result\",")
+        out.push_str("\n")
+    }
+    let _ = say(out)
+}
+
+pub fn run_scan(o: Options) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    let c = collect_all(o)
+    if o.npkill && !(o.format is .Text) {
+        if o.format is .Ndjson { return 0 }
+        return if say(npkill_document(c.hits, [Deletion.NotTried for _ in c.hits], c.took_ms)) { 0 } else { 1 }
+    }
+    let now = now_secs()
+    let total = total_of(c.hits)
+    let out = std.bytes.Bytes.new()
+    match o.format {
+        .Json => {
+            out.push_str("{\"root\":")
+            json_path(mut out, o.scan.root)
+            out.push_str(",\"target\":")
+            std.json.push_str(mut out, target_names(o.scan.what.targets))
+            out.push_str(",\"count\":${c.hits.len()},\"total_bytes\":$total,\"total\":\"${human(total)}\"")
+            out.push_str(",\"scanned_matches\":${c.seen},\"elapsed_ms\":${c.took_ms},\"index\":\"${c.index}\",\"results\":")
+            json_list(mut out, c.hits, now)
+            out.push_str("}\n")
+        },
+        .Ndjson => out.push_str("{\"event\":\"done\",\"count\":${c.hits.len()},\"total_bytes\":$total,\"elapsed_ms\":${c.took_ms},\"index\":\"${c.index}\"}\n"),
+        .Text => {
+            for h in c.hits {
+                let age = match age_days(h.mtime, now) { .Some(d) => "${d}d", .None => "?" }
+                out.push_str("${pad(human(h.bytes), 10)}  ${pad(age, 6)}  ")
+                out.push_bytes(h.path)
+                out.push_str(if h.risk is .Some(_) { "  \u{26A0}\n" } else { "\n" })
+            }
+        },
+    }
+    let written = say(out)
+    if o.format is .Text {
+        let how = if c.index == "incremental" { " (change journal)" } else { "" }
+        std.sys.Stdio.eprintln("${c.hits.len()} folders, ${human(total)} total, searched in ${span(c.took_ms)}$how")
+    }
+    if written { 0 } else { 1 }
+}
+
+struct Refused { path: Vec<u8>, why: str }
+
+priv const RISKY: str = "risky location (use --force)"
+
+/// Why a path must not be deleted. None: it may.
+priv fn refuse_reason(o: Options, path: [u8]) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let r = Request { id: 0, path: path.to_vec(), grounds: grounds(o.force) }
+    match check_deletable(o.scan.what.targets, r) {
+        .Err(.NotTarget) => .Some("not one of the targets ${target_names(o.scan.what.targets)} (use --force or -t)"),
+        .Err(e) => .Some(if e is .RulesFail(_) | .Checkout { "${e.why()} (use --force)" } else { e.why() }),
+        .Ok(_) => if !o.force && risk_reason(text(path), o.home) is .Some(_) { .Some(RISKY) } else { .None },
+    }
+}
+
+priv fn grounds(any_folder: bool) -> Grounds { if any_folder { .AnyFolder } else { .BuildFolder } }
+
+/// What came of a delete. `trouble` and `gone` go by the place of a folder among the candidates.
+struct Outcome {
+    gone: Vec<bool>,
+    trouble: Vec<Option<str>>,
+    freed: u64,
+    /// bytes the background process still has to free
+    pending: u64,
+    background: bool,
+}
+
+/// Delete `candidates` and wait until that is done, or handed over to the background.
+priv fn delete_now(
+    o: Options, candidates: Vec<Hit>, any_folder: bool, leave: std.sync.Shared<std.sync.Atomic<bool>>, from: u64,
+) -> Outcome
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let would = total_of(candidates)
+    let done = Outcome {
+        gone: [false for _ in candidates], trouble: [Option.None for _ in candidates],
+        freed: 0, pending: 0, background: false,
+    }
+    let each: Vec<u64> = [0 for _ in candidates]
+    let how = Deleting { targets: o.scan.what.targets.clone(), at: o.at.clone(), background: o.background, stop_in_place: true }
+    let requests = [Request { id: i, path: candidates[i].path.clone(), grounds: grounds(any_folder) } for i in 0..candidates.len()]
+    let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    let deleter = start_delete(move how, move requests, turns, leave, to)
+    let progress = std.sys.Stdio.is_tty(2)
+    let drawn = from
+    while true {
+        match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
+            .Freed { id, bytes } => {
+                done.freed += bytes
+                each[id] += bytes
+                let now = std.perf.now_ns()
+                if progress && now - drawn >= 100_000_000 {
+                    drawn = now
+                    let of = if would > 0 { " of ${human(std.num.max(would, done.freed))}" } else { "" }
+                    let tenths = (now - from) / 100_000_000
+                    show("\r\u{1B}[2K${human(done.freed)}$of freed · ${tenths / 10}.${tenths % 10} s · Ctrl-C: finish in the background")
+                }
+            },
+            .Deleted { id, trouble } => {
+                done.gone[id] = trouble is .None
+                done.trouble[id] = trouble.clone()
+            },
+            .Pending { id } => {
+                done.background = true
+                done.pending += if candidates[id].bytes > each[id] { candidates[id].bytes - each[id] } else { 0 }
+                done.gone[id] = true
+            },
+            .Done { .. } => break,
+            _ => (),
+        }
+    }
+    if progress { show("\r\u{1B}[2K") }
+    wait_for(move deleter)
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release(move turns)
+    done
+}
+
+/// To the terminal, without a newline.
+priv fn show(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Delete `candidates` (already filtered and checked) and report. Returns the exit code.
+priv fn delete_and_report(
+    o: Options, candidates: Vec<Hit>, refused: Vec<Refused>, any_folder: bool,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    let from = std.perf.now_ns()
+    let would = total_of(candidates)
+    let dry_run = !(o.world is .Disk)
+    let done = Outcome { gone: [], trouble: [], freed: 0, pending: 0, background: false }
+    if !dry_run {
+        busy.with { b => b.store(true, .SeqCst) }
+        done = delete_now(o, candidates, any_folder, leave, from)
+    }
+    let took_ms = (std.perf.now_ns() - from) / 1_000_000
+    let failed = [i for i in 0..done.trouble.len() if done.trouble[i] is .Some(_)]
+    let code: u8 = if left(leave) { 130 } else if refused.is_empty() && failed.is_empty() { 0 } else { 1 }
+    if o.npkill && !(o.format is .Text) {
+        let how: Vec<Deletion> = []
+        for i in 0..candidates.len() {
+            how.push(if i < done.trouble.len() && done.trouble[i] is .Some(e) { .Trouble(e.clone()) } else { .Success })
+        }
+        let _ = say(npkill_document(candidates, how, took_ms))
+        return if code == 130 || !failed.is_empty() { code } else { 0 }
+    }
+    let gone = [candidates[i].clone() for i in 0..done.gone.len() if done.gone[i]]
+    let out = std.bytes.Bytes.new()
+    if o.format is .Text {
+        for i in 0..candidates.len() {
+            let state = if dry_run { "would delete" } else if done.gone[i] { "deleted" } else { "FAILED" }
+            out.push_str("${pad(human(candidates[i].bytes), 10)}  ${pad_end(state, 12)}  ")
+            out.push_bytes(candidates[i].path)
+            out.push_str("\n")
+        }
+        for r in refused {
+            out.push_str("${pad("-", 10)}  ${pad_end("refused", 12)}  ")
+            out.push_bytes(r.path)
+            out.push_str("  (${r.why})\n")
+        }
+        for i in failed { if done.trouble[i] is .Some(e) { out.push_str("error: $e\n") } }
+        let _ = say(out)
+        if dry_run {
+            std.sys.Stdio.eprintln("dry run: ${candidates.len()} folders, ${human(would)} would be freed")
+        } else {
+            let rest = if !done.background { "" }
+                else if done.pending == 0 { "; the rest is being freed in the background" }
+                else { "; ${human(done.pending)} is still being freed in the background" }
+            std.sys.Stdio.eprintln("deleted ${gone.len()} folders, freed ${human(done.freed)} in ${span(took_ms)}$rest")
+        }
+        return code
+    }
+    let now = now_secs()
+    out.push_str("{\"dry_run\":$dry_run,\"background\":${done.background},\"freed_bytes\":${done.freed},\"freed\":\"${human(done.freed)}\"")
+    out.push_str(",\"pending_bytes\":${done.pending},\"would_free_bytes\":$would,\"elapsed_ms\":$took_ms,\"deleted\":")
+    json_list(mut out, gone, now)
+    out.push_str(",\"would_delete\":")
+    json_list(mut out, if dry_run { candidates.clone() } else { [] }, now)
+    out.push_str(",\"refused\":[")
+    for i in 0..refused.len() {
+        out.push_str(if i > 0 { ",{\"path\":" } else { "{\"path\":" })
+        json_path(mut out, refused[i].path)
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, refused[i].why)
+        out.push_str("}")
+    }
+    out.push_str("],\"failed\":[")
+    let first = true
+    for i in failed {
+        let .Some(e) = done.trouble[i] else { continue }
+        out.push_str(if first { "{\"path\":" } else { ",{\"path\":" })
+        first = false
+        json_path(mut out, candidates[i].path)
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, e)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    let _ = say(out)
+    code
+}
+
+/// The parent without symlinks, but the name as given: a symlink there must still be seen as one.
+priv fn real_parent(path: [u8]) -> Vec<u8> needs { std.os.Libc, PathSys } {
+    let p = path.to_vec()
+    while p.len() > 1 && p[p.len() - 1] == '/' { p.truncate(p.len() - 1) }
+    let .Some(name) = leaf(p) else { return p }
+    let up = if parent(p) is .Some(up) && !up.is_empty() { up } else { bytes(".") }
+    let dir = try { real(up)? } catch { std.os.Errno { .. } => return p }
+    join(dir, name)
+}
+
+pub fn run_delete(
+    o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    let ok: Vec<Vec<u8>> = []
+    let refused: Vec<Refused> = []
+    for given in o.paths {
+        let path = real_parent(given)
+        match refuse_reason(o, path) {
+            .Some(why) => refused.push(Refused { path: move path, why }),
+            .None => { if !ok.any({ p => same(p, path) }) { ok.push(move path) } },
+        }
+    }
+    // Sizes: from the size cache when the folder is unchanged, else measured.
+    let known = if o.scan.uses_cache() { load_sizes(o.scan.cache) } else { Map.new<Vec<u8>, Size>() }
+    let sizes: Vec<u64> = [0 for _ in ok]
+    let todo: Vec<u64> = []
+    for i in 0..ok.len() {
+        let sig: u64 = if o.scan.uses_cache() { signature(ok[i]) } else { 0 }
+        match known.lookup(ok[i]) {
+            .Some(s) if sig != 0 && s.sig == sig => { sizes[i] = s.bytes },
+            _ => todo.push(i),
+        }
+    }
+    measure_each([ok[i].clone() for i in todo], o.scan) { k, bytes => sizes[todo[k]] = bytes }
+    let hits: Vec<Hit> = []
+    for i in 0..ok.len() {
+        hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: project_mtime(ok[i]), risk: risk_reason(text(ok[i]), o.home) })
+    }
+    delete_and_report(o, hits, refused, o.force, leave, busy)
+}
+
+pub fn run_delete_all(
+    o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
+        BulkSys, ModeSys, PathSys, JournalSys,
+    }
+    fails { Usage } {
+    if !o.yes && o.world is .Disk { fail Usage { message: "delete-all needs -y (or --dry-run to preview)" } }
+    let c = collect_all(o)
+    let safe: Vec<Hit> = []
+    let refused: Vec<Refused> = []
+    for h in c.hits {
+        if h.risk is .Some(_) && !o.force { refused.push(Refused { path: h.path.clone(), why: RISKY }) } else { safe.push(h.clone()) }
+    }
+    delete_and_report(o, safe, refused, false, leave, busy)
+}

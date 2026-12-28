@@ -1,25 +1,26 @@
 <div align="center">
 
-# purgeon
+<img src="docs/logo.svg" alt="" width="112">
+
+# varney
 
 **Find `node_modules` and other build folders, see how big they are, and delete the ones you choose. Fast.**
 
-[![npm version](https://img.shields.io/npm/v/purgeon?style=flat-square)](https://www.npmjs.com/package/purgeon)
 [![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/purgeon/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/purgeon/actions/workflows/ci.yml)
+[![Written in Blood](https://img.shields.io/badge/written%20in-Blood-C8102E?style=flat-square)](https://blood-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[Features](#features) • [Getting started](#getting-started) • [The TUI](#the-tui) • [Scripts and agents](#scripts-and-agents) • [Speed](#speed) • [Safety](#safety)
+[Features](#features) • [Getting started](#getting-started) • [The TUI](#the-tui) • [Scripts and agents](#scripts-and-agents) • [Speed](#speed) • [Safety](#safety) • [Written in Blood](#written-in-blood)
 
 </div>
 
-purgeon is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in Rust with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
+varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in [Blood](https://blood-lang.org) with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
 
-```bash
-npx purgeon
-```
+> [!NOTE]
+> varney is not released yet. [Build it](#getting-started), or run the Rust version with `npx purgeon`.
 
 ```
- purgeon  ~/code                                          ✓ scanned in 3.1 s
+ varney  ~/code                                          ✓ scanned in 3.1 s
  ● Types ── ○ How much ── ○ Delete
 
  What do you want to clean up?
@@ -35,7 +36,7 @@ npx purgeon
 ```
 
 > [!TIP]
-> `npx purgeon --demo` opens the TUI on made-up folders. It does not look at, or delete, any file on your disk.
+> `varney --demo` opens the TUI on made-up folders. It does not look at, or delete, any file on your disk.
 
 ## Features
 
@@ -48,27 +49,26 @@ npx purgeon
 
 ## Getting started
 
-purgeon runs on macOS and Linux (arm64 and x64). With Node.js 18 or later:
+varney runs on macOS and Linux (arm64 and x64). The Linux programs of a release need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Build it with exactly Blood 0.0.23, since [Blood still changes between versions](#written-in-blood).
 
 ```bash
-npx purgeon                       # run it without installing
-npm install --global purgeon      # or install it
+blood build varney.main -o varney
 ```
 
-Without Node.js, download a program from [Releases](https://github.com/vonzweigbergksamuel/purgeon/releases), or build it with `cargo build --release`.
+Blood has no compiler for Intel Macs. Build the program for those on another Mac, with `--target x86_64-apple-darwin --lto full`.
 
 Then run it in the folder where you keep your projects:
 
 ```bash
-purgeon                           # this folder
-purgeon ~/code                    # another folder
-purgeon -t node_modules           # only node_modules
-purgeon -p python,rust            # other languages; `purgeon -p` lists all profiles
-purgeon --older-than 90           # only projects untouched for 90 days or more
-purgeon --dry-run                 # pretend to delete
+varney                           # this folder
+varney ~/code                    # another folder
+varney -t node_modules           # only node_modules
+varney -p python,rust            # other languages; `varney -p` lists all profiles
+varney --older-than 90           # only projects untouched for 90 days or more
+varney --dry-run                 # pretend to delete
 ```
 
-`purgeon --help` lists every option and key.
+`varney --help` lists every option and key.
 
 ## The TUI
 
@@ -98,10 +98,10 @@ For the safe default, press <kbd>Enter</kbd> three times and then <kbd>y</kbd>. 
 ## Scripts and agents
 
 ```bash
-purgeon scan ~/code --json --min-size 100MB       # look; deletes nothing
-purgeon delete ~/code/shop/node_modules --json    # delete exactly these folders
-purgeon delete-all ~/code --dry-run               # what would go?
-purgeon delete-all ~/code -y                      # delete everything a scan finds
+varney scan ~/code --json --min-size 100MB       # look; deletes nothing
+varney delete ~/code/shop/node_modules --json    # delete exactly these folders
+varney delete-all ~/code --dry-run               # what would go?
+varney delete-all ~/code -y                      # delete everything a scan finds
 ```
 
 `scan` prints one JSON document (`--ndjson` streams the folders as they are found):
@@ -136,28 +136,28 @@ Deletes return when the space is free. With `--background` they return as soon a
 | `2` | wrong usage |
 | `130` | interrupted |
 
-For coding agents there is a ready-made skill in [`skills/purgeon`](skills/purgeon/SKILL.md). For Claude Code, copy that folder to `~/.claude/skills/`.
+For coding agents there is a ready-made skill in [`skills/varney`](skills/varney/SKILL.md). For Claude Code, copy that folder to `~/.claude/skills/`.
 
 ## Speed
 
-120 `node_modules` with 188,000 files (1.9 GB) on a Linux cloud VM, best of 3:
+40 `node_modules` with 16,000 files (145 MB) on a MacBook with M4 Pro, best of 3:
 
-| | npkill 1.0.0 | purgeon | |
+| | npkill 1.0.0 | varney | |
 |---|---|---|---|
-| First scan | 1.41 s | **0.21 s** | 7x |
-| Rescan | 1.45 s | **0.022 s** | 66x |
-| Delete all, until the space is free | 6.8 s | 6.4 s | about the same |
-| Delete all with `--background`, after a scan: folders gone, space **not** free yet | 6.8 s | **0.024 s** | 283x |
+| First scan | 0.21 s | **0.080 s** | 2.7x |
+| Rescan | 0.21 s | **0.054 s** | 4x |
+| Delete all, until the space is free | 0.97 s | **0.64 s** | 1.5x |
+| Delete all with `--background`, after a scan: folders gone, space **not** free yet | 0.97 s | **0.050 s** | 19x |
 
-A finished delete is not much faster, because every file has to be unlinked whichever tool does it. purgeon deletes the big files first instead, so most of the space can come back early: with real packages, half of it was free after 0.15 s, against 6.6 s with npkill.
+A finished delete is not much faster, because every file has to be unlinked whichever tool does it. varney deletes the big files first instead, so most of the space can come back early.
 
-Results depend on the disk and the system. [All benchmarks](docs/benchmarks.md) has the macOS numbers, including one where npkill was faster, and how to run them yourself. [How purgeon works](docs/how-it-works.md) explains where the speed comes from.
+Results depend on the disk and the system. varney was as fast as purgeon 0.1.1 here, which gained more on bigger trees. [All benchmarks](docs/benchmarks.md) has those numbers too, including one where npkill was faster, and how to run them yourself. [How varney works](docs/how-it-works.md) explains where the speed comes from.
 
 ## Safety
 
 - **Symlinks are never followed.**
 - **Every folder is checked again** right before it is deleted.
-- **No half-deleted projects.** Each folder is first moved out of the project in one step, and then its space is freed. If you interrupt that, the next purgeon command finishes the job.
+- **No half-deleted projects.** Each folder is first moved out of the project in one step, and then its space is freed. If you interrupt that, the next varney command finishes the job.
 - **Folders that apps need are left out**, such as those inside `~/Library`, `.app` bundles and editor extensions.
 - **A git checkout is never taken for a build folder**, whatever its name is.
 - **Worktrees with unsaved work** are never picked by *Safe*. *Unsafe* and *Manual* ask first.
@@ -165,15 +165,28 @@ Results depend on the disk and the system. [All benchmarks](docs/benchmarks.md) 
 > [!NOTE]
 > If no trash folder can be used on a disk, the folder is deleted in place. Interrupting that can leave half a folder, which is then reported as failed.
 
-The exact rules are in [How purgeon works](docs/how-it-works.md#safety), and [Tests and CI](docs/testing.md) describes how they are tested.
+The exact rules are in [How varney works](docs/how-it-works.md#safety), and [Tests and CI](docs/testing.md) describes how they are tested.
+
+## Written in Blood
+
+The varney program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
+
+- **The safety check is hard to forget.** Moving a folder to the trash, or deleting it in place, takes a `Cleared`, and only the check can make one.
+- **A forgotten lock does not compile.** The lock on a batch in the trash is a `linear struct`, so the code has to let go of it.
+- **Functions say what they touch.** Everything that uses the disk, threads or other programs lists it under `needs`, where a reviewer can see it.
+
+> [!IMPORTANT]
+> Blood is at an early stage and changes between versions. varney is pinned to Blood 0.0.23, and its tests also compare it with the real npkill.
+
+The name comes from *Varney the Vampire*, a Victorian penny dreadful. This one only drains disks.
 
 ## Coming from npkill
 
 The profiles and most options are the same, and the *Manual* list works like npkill's. What differs:
 
-| npkill 1.0 | purgeon |
+| npkill 1.0 | varney |
 |---|---|
-| `--delete-all -y` | `purgeon delete-all -y` |
+| `--delete-all -y` | `varney delete-all -y` |
 | `--json-stream` | `--ndjson` |
 | npkill's JSON format | add `--npkill-format` to `--json` or `--ndjson` |
 | `--older-than`: newest file in the whole project | age of the project folder, its lockfiles and `package.json`; the TUI also notices other changed files |

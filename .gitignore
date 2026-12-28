@@ -1,6 +1,8 @@
 target/
+/varney
 node_modules/
 legacy/
 analysis/
 docs/wiki/
 RELEASING.md
+__pycache__/

@@ -1,0 +1,216 @@
+/// Git worktrees: found, checked for unsaved work, and only then deleted.
+namespace varney
+
+/// `main` with one commit, and worktrees of it on branches of their own.
+priv fn Tree.repo_with(t: Tree, trees: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(t.p("main"))?
+    t.git("main", ["init", "-q", "-b", "trunk"])?
+    t.text("main/.gitignore", "ignored\n")?
+    t.git("main", ["add", "."])?
+    t.git("main", ["commit", "-q", "-m", "a"])?
+    for w in trees { t.git("main", ["worktree", "add", "-q", t.p(w)])? }
+}
+
+priv fn Tree.text(t: Tree, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(t.p(rel), bytes(content))?
+}
+
+priv fn Tree.trees(t: Tree, what: Search, root: str, repo: str) -> Vec<str> needs { std.os.Libc, BulkSys, PathSys } {
+    [text(below(w.path, t.dir)) for w in find_worktrees(what, t.b(root), [t.b(repo)])]
+}
+
+test "finds linked worktrees and nothing else" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["w1", "sub/w2", "locked", "skip/w3", "moved"])?
+        t.git("main", ["worktree", "lock", t.p("locked")])?
+        // Not (or no longer) worktrees: a repository of its own, a link git does not know, a
+        // symlink to a worktree, and a worktree moved behind git's back.
+        std.sys.Fs.make_dir_all(t.p("own"))?
+        t.git("own", ["init", "-q"])?
+        std.sys.Fs.make_dir_all(t.p("fake"))?
+        std.sys.Fs.write(t.p("fake/.git"), std.sys.Fs.read(t.p("w1/.git"))?)?
+        std.sys.Fs.symlink(t.p("w1"), t.p("link"))?
+        t.rename("moved", "moved-away")?
+        let what = t.what("all")?
+        what.excludes = ["skip"]
+        // from the repository, or from any worktree of it
+        assert t.trees(what, "", "main") == ["sub/w2", "w1"] && t.trees(what, "", "w1") == ["sub/w2", "w1"]
+        for f in ["main", "own", "fake", "link", "locked", "moved-away", "none"] { assert worktree_at(t.b(f)) is .None }
+        // -x: nothing in hidden folders
+        t.git("main", ["worktree", "add", "-q", t.p(".agents/w4")])?
+        assert t.trees(what, "", "main").len() == 3
+        what.exclude_hidden = true
+        assert t.trees(what, "", "main") == ["sub/w2", "w1"]
+        // Only below the folder that is searched, never that folder itself.
+        assert t.trees(what, "sub", "main") == ["sub/w2"] && t.trees(what, "sub/w2", "main").is_empty()
+    }
+}
+
+priv fn Tree.loses(t: Tree, rel: str) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } fails { NotFound } {
+    unsaved([], got(worktree_at(t.b(rel)))?)
+}
+
+test "knows what a worktree would lose" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken"])?
+        t.text("clean/ignored", "x")?
+        for i in 0..50u64 { t.file("new/folder/$i", 1)? }
+        t.text("edited/.gitignore", "x")?
+        t.git("commit", ["commit", "-q", "--allow-empty", "-m", "b"])? // stays, on its branch
+        t.git("alone", ["checkout", "-q", "--detach"])?
+        assert t.loses("alone")? is .None
+        // another message: the same commit as above would be on a branch
+        t.git("alone", ["commit", "-q", "--allow-empty", "-m", "c"])?
+        t.text("alone/file", "x")?
+        t.text("main/.git/worktrees/merge/MERGE_HEAD", "x")?
+        t.text("main/.git/worktrees/broken/HEAD", "x")?
+        assert t.loses("clean")? is .None && t.loses("commit")? is .None
+        assert t.loses("new")? == .Some("50 files not committed")
+        assert t.loses("edited")? == .Some("1 file not committed")
+        assert t.loses("alone")? == .Some("1 file not committed, 1 commit on no branch")
+        assert t.loses("merge")? == .Some("in the middle of a merge or rebase")
+        assert t.loses("broken")? == .Some("git could not check it")
+        // A folder that cannot be read may hold work.
+        t.file("commit/ignored/closed/x", 1)?
+        must("chmod", ["000", t.p("commit/ignored/closed")])?
+        let root = !paths_in(t.b("commit/ignored/closed")).is_empty() // root may read everything
+        let why = t.loses("commit")?
+        must("chmod", ["755", t.p("commit/ignored/closed")])?
+        assert root || why == .Some("a folder in it cannot be read")
+    }
+}
+
+test "looking at a worktree runs no command from its repository" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["w"])?
+        t.text("w/.gitattributes", "* filter=x\n")?
+        t.text("w/a", "x")?
+        t.git("w", ["add", "."])?
+        t.git("w", ["commit", "-q", "-m", "b"])?
+        assert t.loses("w")? is .None
+        let command = "touch '${t.p("ran")}'; cat"
+        // a name with `=` cannot be overridden with `git -c`
+        for (key, attributes) in [("filter.x.clean", "* filter=x\n"), ("filter.a=b.process", "* filter=a=b\n")] {
+            t.git("main", ["config", key.clone(), command.clone()])?
+            t.text("w/.gitattributes", attributes)?
+            t.text("w/a", "y")? // or git would not have to run it
+            assert t.loses("w")? is .Some(why) && why.contains("filter commands of its own")
+            assert !t.has("ran")
+            t.git("main", ["config", "--unset", key.clone()])?
+        }
+        // the trap works: this is what git does by itself
+        t.git("main", ["config", "filter.x.clean", command])?
+        t.text("w/.gitattributes", "* filter=x\n")?
+        t.git("w", ["status"])?
+        assert t.has("ran")
+    }
+}
+
+/// What the last check says. "" for yes.
+priv fn Tree.last_check(t: Tree, targets: Vec<Target>, rel: str, agreed: Option<str>) -> str
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match check_worktree(targets, t.b(rel), agreed) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+test "a repository inside a worktree counts as unsaved work" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["outer", "plain"])?
+        t.git("main", ["worktree", "add", "-q", t.p("outer/ignored/inner")])? // git status does not mention it
+        let s = t.options([])?.scan
+        s.worktrees = true
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+        let to = events.sink()
+        let ages = Ages.new([])
+        report_worktrees(s, [t.b("main")], mut ages, 0, to)
+        std.sync.Sink.release(move to)
+        let paths = Map.new<u64, str>()
+        let said: Vec<str> = []
+        while events.try_recv() is .Ok(ev) {
+            match ev {
+                .Worktree { id, tree } => { paths.insert(id, text(below(tree.path, t.dir))) },
+                .Checked { id, work } => said.push("${paths.lookup(id) ?? "?"}: ${match work { .Saved => "saved", .Checking => "checking", .Unsaved(w) => w.clone() }}"),
+                _ => (),
+            }
+        }
+        std.sync.Channel.release(move events)
+        said.sort()
+        let inside = "1 other git repository inside"
+        assert said == ["outer/ignored/inner: saved", "outer: $inside", "plain: saved"]
+
+        // A repository may also be where a scan never looks. The last check finds it too.
+        let targets: Vec<Target> = [Target.plain("node_modules"), Target.plain("build")]
+        for place in ["ignored/.hidden/a", "ignored/skip/a", "ignored/.cache/a", "ignored/build"] {
+            assert t.last_check(targets, "plain", .None) == ""
+            std.sys.Fs.make_dir_all(t.p("plain/$place"))?
+            t.git("plain/$place", ["init", "-q"])?
+            assert t.last_check(targets, "plain", .None).contains(inside)
+            std.sys.Fs.remove_tree(t.p("plain/ignored"))?
+        }
+        // what a package manager checked out can be fetched again
+        std.sys.Fs.make_dir_all(t.p("plain/ignored/node_modules/x"))?
+        t.git("plain/ignored/node_modules/x", ["init", "-q"])?
+        assert t.last_check(targets, "plain", .None) == ""
+        // but a worktree of the same repository is known wherever it is
+        let hidden = t.p("plain/ignored/node_modules/tree")
+        t.git("main", ["worktree", "add", "-q", hidden.clone()])?
+        assert t.last_check(targets, "plain", .None) != "" && t.last_check(targets, "plain", .Some(inside.clone())) == ""
+        // and a locked one keeps everything around it, also after a yes
+        t.git("main", ["worktree", "lock", hidden])?
+        assert worktree_at(t.b("plain")) is .None && t.last_check(targets, "plain", .Some(inside)) != ""
+    }
+}
+
+test "worktrees are checked again right before they go" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["ok", "edited", "agreed", "locked"])?
+        // all of this after the user has seen the list
+        t.text("edited/file", "x")?
+        t.text("agreed/file", "x")?
+        t.git("main", ["worktree", "lock", t.p("locked")])?
+        let one: Option<str> = .Some("1 file not committed")
+        for (name, plain, after_yes) in [
+            ("ok", true, true), ("edited", false, true), ("agreed", false, true), ("locked", false, false), ("main", false, false),
+        ] {
+            assert t.checked([], name, .Worktree { agreed: .None }) is .None == plain
+            assert t.checked([], name, .Worktree { agreed: one.clone() }) is .None == after_yes
+        }
+        // more than the user was told about
+        t.text("agreed/another", "x")?
+        assert t.checked([], "agreed", .Worktree { agreed: one.clone() }) is .Some(.Kept(_))
+        assert t.checked([], "agreed", .Worktree { agreed: .Some("2 files not committed") }) is .None
+    }
+}
+
+test "a checkout is never a build folder" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["main/build", "main/plain"])?
+        std.sys.Fs.make_dir_all(t.p("own/build"))?
+        t.git("own/build", ["init", "-q"])?
+        t.file("real/build/x", 1)?
+        let what = t.options(["-t", "build"])?.scan.what
+        assert [text(below(s.path, t.dir)) for s in all_of(.Tree(bytes(t.dir)), what, 2)] == ["real/build"]
+        for (dir, may_go) in [("main/build", false), ("own/build", false), ("real/build", true)] {
+            assert t.checked(what.targets, dir, .BuildFolder) is .None == may_go
+        }
+    }
+}

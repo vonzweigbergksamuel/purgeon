@@ -12,7 +12,7 @@ FILES, LIMIT = 1500, 120
 nums = [int(a) for a in sys.argv[1:] if "=" not in a]
 folders, runs = (nums + [24, 3][len(nums):])[:2]
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-bins = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a) or {"purgeon": f"{here}/target/release/purgeon"}
+bins = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a) or {"varney": f"{here}/varney"}
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # still clean up
 base = tempfile.mkdtemp(prefix="purgeon-tui.")
 sentinel = f"{base}/.purgeon-bench"
