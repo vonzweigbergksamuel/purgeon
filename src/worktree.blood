@@ -21,8 +21,8 @@ pub enum Checked {
     Checking
     /// `unsaved` has found nothing
     Saved
-    /// what would be lost, or why nobody can tell
-    Unsaved(str)
+    /// what would be lost
+    Unsaved(Vec<Loss>)
 }
 
 /// The path in a file such as `.git` ("gitdir: PATH"), relative to that file.
@@ -167,13 +167,17 @@ pub fn worktrees_near(folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Ve
     sorted_paths(out)
 }
 
+/// Those of `trees` that are in `dir`, and still worktrees.
+priv fn trees_in(dir: [u8], trees: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    [path.clone() for path in trees if within(path, dir) && !same(path, dir) && is_linked(path)]
+}
+
 /// Why the folder `dir` must stay: one of `trees` is in it, and is locked or would lose work.
 pub fn kept_for_worktree(dir: [u8], trees: Vec<Vec<u8>>) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    for path in trees {
-        if !within(path, dir) || same(path, dir) || !is_linked(path) { continue }
+    for path in trees_in(dir, trees) {
         let why: Option<str> = match worktree_at(path) {
-            .Some(w) => if unsaved(w) is .Some(_) { .Some("with unsaved work") } else { .None },
+            .Some(w) => if unsaved(w).is_empty() { .None } else { .Some("with unsaved work") },
             .None => .Some("that is locked or that git cannot check"),
         }
         if why is .Some(what) { return .Some("holds a worktree $what: ${text(path)}") }
@@ -282,8 +286,8 @@ priv const BUSY: [str; 6] = [
     "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
 ]
 
-priv fn say_count(mut lost: Vec<str>, n: u64, one: str, many: str) {
-    if n == 1 { lost.push("1 $one") } else if n > 1 { lost.push("$n $many") }
+priv fn add_count(mut lost: Vec<Loss>, n: u64, one: str, many: str) {
+    if n > 0 { lost.push(Loss.count(n, one, many)) }
 }
 
 /// How many files git was told not to look at (`--skip-worktree`, `--assume-unchanged`): `git status`
@@ -299,36 +303,36 @@ priv fn hidden_files(w: Worktree) -> Option<u64> needs { std.os.Libc, std.sys.Pr
     .Some(n)
 }
 
-/// What deleting `w` would lose. Anything unclear counts. None: nothing. The scan and the last
+/// What deleting `w` would lose. Anything unclear counts. The scan and the last
 /// check both ask this, so they cannot disagree. `trees`: see `worktrees_near`. `git`
 /// says nothing about those in ignored folders, and `unsaved` nothing about those in build folders.
-pub fn unsaved_with(w: Worktree, trees: Vec<Vec<u8>>) -> Option<str>
+pub fn unsaved_with(w: Worktree, trees: Vec<Vec<u8>>) -> Vec<Loss>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     and_inside(unsaved(w), w, trees)
 }
 
-/// `own`: what `unsaved` says of `w`.
-priv fn and_inside(own: Option<str>, w: Worktree, trees: Vec<Vec<u8>>) -> Option<str>
+/// `lost`: what `unsaved` says of `w`.
+priv fn and_inside(move lost: Vec<Loss>, w: Worktree, trees: Vec<Vec<u8>>) -> Vec<Loss>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    match (own, kept_for_worktree(w.path, trees)) {
-        (.Some(a), .Some(b)) => .Some("$a, $b"),
-        (.Some(a), .None) => .Some(a.clone()),
-        (.None, inside) => inside.clone(),
+    for path in trees_in(w.path, trees) {
+        let its: Vec<Loss> = match worktree_at(path) { .Some(one) => unsaved(one), .None => [Loss.of("locked, or git cannot check it")] }
+        for l in its { lost.push(Loss { inside: below(path, w.path).to_vec(), ..l }) }
     }
+    lost
 }
 
 /// The same, without the worktrees in its build folders.
-pub fn unsaved(w: Worktree) -> Option<str>
+pub fn unsaved(w: Worktree) -> Vec<Loss>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    let lost: Vec<str> = []
+    let lost: Vec<Loss> = []
     match repos_inside(w) {
-        .Some(n) => say_count(mut lost, n, "other git repository inside", "other git repositories inside"),
-        .None => return .Some("a folder in it cannot be read"),
+        .Some(n) => add_count(mut lost, n, "other git repository inside", "other git repositories inside"),
+        .None => return [Loss.of("a folder in it cannot be read")],
     }
     match brings_commands(w.path) {
         .Some(false) => (),
-        .Some(true) => return .Some("not checked: its repository has filter commands of its own"),
-        .None => return .Some("git could not check it"),
+        .Some(true) => return [Loss.of("not checked: its repository has filter commands of its own")],
+        .None => return [Loss.of("git could not check it")],
     }
     // A submodule that is checked out was counted above. git would start another git in it, with
     // the configuration found there.
@@ -337,27 +341,27 @@ pub fn unsaved(w: Worktree) -> Option<str>
     let alone = git(w.path, ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"])
     let (changes, commits) = match (status, alone) {
         (.Some(s), .Some(n)) => (lines_of(bytes(s)).len(), decimal(bytes(n.trim()))),
-        _ => return .Some("git could not check it"),
+        _ => return [Loss.of("git could not check it")],
     }
-    let (n, hidden) = match (commits, hidden_files(w)) { (.Some(n), .Some(h)) => (n, h), _ => return .Some("git could not check it") }
-    say_count(mut lost, changes, "file not committed", "files not committed")
-    say_count(mut lost, hidden, "file that git was told not to look at", "files that git was told not to look at")
-    say_count(mut lost, n, "commit on no branch", "commits on no branch")
-    let .Some(admin) = pointer(join(w.path, ".git"), "gitdir: ") else { return .Some("git could not check it") }
-    if BUSY.any({ f => there(join(admin, f)) }) { lost.push("in the middle of a merge or rebase") }
+    let (n, hidden) = match (commits, hidden_files(w)) { (.Some(n), .Some(h)) => (n, h), _ => return [Loss.of("git could not check it")] }
+    add_count(mut lost, changes, "file not committed", "files not committed")
+    add_count(mut lost, hidden, "file that git was told not to look at", "files that git was told not to look at")
+    add_count(mut lost, n, "commit on no branch", "commits on no branch")
+    let .Some(admin) = pointer(join(w.path, ".git"), "gitdir: ") else { return [Loss.of("git could not check it")] }
+    if BUSY.any({ f => there(join(admin, f)) }) { lost.push(Loss.of("in the middle of a merge or rebase")) }
     // The repositories of its submodules, also of those that are no longer checked out.
     let modules = join(admin, "modules")
-    if there(modules) && !(all_in(modules) is .Some(inside) && inside.is_empty()) { lost.push("the repository of a submodule") }
-    if lost.is_empty() { .None } else { .Some(std.text.join(lost, ", ")) }
+    if there(modules) && !(all_in(modules) is .Some(inside) && inside.is_empty()) { lost.push(Loss.of("the repository of a submodule")) }
+    lost
 }
 
 /// The last check, right before the worktree at `dir` is deleted. `agreed`: see `Grounds.Worktree`.
-pub fn check_worktree(dir: [u8], agreed: Option<str>, trees: Vec<Vec<u8>>) -> Result<Worktree, str>
+pub fn check_worktree(dir: [u8], agreed: Vec<Loss>, trees: Vec<Vec<u8>>) -> Result<Worktree, str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let .Some(w) = worktree_at(dir) else { return .Err("no longer a worktree that can be deleted") }
     let now = unsaved_with(w, trees)
-    if now is .None || now == agreed { return .Ok(w) }
-    .Err("kept, it has unsaved work now: ${now ?? ""}")
+    if covered(now, agreed) { return .Ok(w) }
+    .Err("kept, it has unsaved work now: ${lost_text(now) ?? ""}")
 }
 
 /// Tell git that a deleted worktree is gone, so its branch can be checked out again. Not important
@@ -375,7 +379,7 @@ priv struct CheckThread {
     out: std.sync.Sink<Event>,
 }
 
-priv fn checked(lost: Option<str>) -> Checked { match lost { .Some(what) => .Unsaved(what.clone()), .None => .Saved } }
+priv fn checked(move lost: Vec<Loss>) -> Checked { if lost.is_empty() { .Saved } else { .Unsaved(move lost) } }
 
 priv fn CheckThread.run(move t: CheckThread)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
@@ -428,8 +432,8 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
     let trees = worktrees_near([w.path.clone() for w in found], repos, nested)
     while checks.try_recv() is .Ok(ev) {
         if ev is .Checked { id, work } {
-            let own: Option<str> = if work is .Unsaved(what) { .Some(what.clone()) } else { .None }
-            tell(out, .Checked { id: first_id + id, work: checked(and_inside(own, found[id], trees)) })
+            let own: Vec<Loss> = if work is .Unsaved(what) { what.clone() } else { [] }
+            tell(out, .Checked { id: first_id + id, work: checked(and_inside(move own, found[id], trees)) })
         }
     }
     std.sync.Sink.release(move to)

@@ -42,6 +42,8 @@ pub struct Item {
     freed: u64,
     /// it is a git worktree
     tree: Option<ItemTree>,
+    /// there is nothing at `path` now (only kept up to date for one that failed)
+    absent: bool,
 }
 
 pub struct ItemTree { branch: Option<str>, work: Checked }
@@ -52,7 +54,7 @@ pub fn Item.gone(it: Item) -> bool { it.status is .Deleted | .Pending | .GoneAlo
 pub fn Item.unsaved(it: Item) -> Option<str> {
     let .Some(t) = it.tree else { return .None }
     match t.work {
-        .Unsaved(what) => .Some(what.clone()),
+        .Unsaved(what) => lost_text(what),
         .Checking => .Some("not checked yet, kept if there is any"),
         .Saved => .None,
     }
@@ -63,7 +65,7 @@ pub fn Item.request(it: Item, id: u64) -> Request {
     let grounds: Grounds = match it.tree {
         .None => .BuildFolder,
         // Nobody can agree to what is not known yet: the last check decides.
-        .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { .Some(what.clone()) } else { .None } },
+        .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { what.clone() } else { [] } },
     }
     Request { id, path: it.path.clone(), grounds, risky: it.risk is .Some(_) }
 }
@@ -214,7 +216,7 @@ priv fn Tui.add(mut t: Tui, id: u64, of: u64, path: [u8], risk: Option<str>) {
     while t.items.len() <= id {
         t.items.push(Item {
             path: [], of: 0, bytes: .None, mtime: .None, status: .Idle, risk: .None, selected: false, sig: 0,
-            freed: 0, tree: .None,
+            freed: 0, tree: .None, absent: false,
         })
     }
     t.items[id].path = path.to_vec()
@@ -255,8 +257,20 @@ pub fn Tui.kept_for(t: Tui, i: u64) -> Option<str> {
     .None
 }
 
-/// The folders that could not be deleted.
-pub fn Tui.stay(t: Tui) -> Vec<Vec<u8>> { [it.path.clone() for it in t.items if it.status is .Failed(_)] }
+/// The folders that could not be deleted, and are still there.
+pub fn Tui.stay(t: Tui) -> Vec<Vec<u8>> { [it.path.clone() for it in t.items if it.status is .Failed(_) && !it.absent] }
+
+/// Somebody else may have deleted a folder that failed. True: something has changed.
+pub fn Tui.look_at_failed(mut t: Tui) -> bool needs { std.os.Libc } {
+    let news = false
+    for i in 0..t.items.len() {
+        if !(t.items[i].status is .Failed(_)) { continue }
+        let absent = !there(t.items[i].path)
+        news = news || absent != t.items[i].absent
+        t.items[i].absent = absent
+    }
+    news
+}
 
 pub fn Tui.deleting(t: Tui) -> u64 {
     let n: u64 = 0

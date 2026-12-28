@@ -77,7 +77,7 @@ priv fn Tui.asked(t: Tui) -> Vec<u64> { if t.prompt is .Confirm(batch) { [r.id f
 
 /// The unsaved work that a yes would agree to lose.
 priv fn Tui.agreed(t: Tui) -> str {
-    if t.prompt is .Confirm(batch) && batch.len() == 1 && batch[0].grounds is .Worktree { agreed } { agreed.clone() ?? "nothing" } else { "no question" }
+    if t.prompt is .Confirm(batch) && batch.len() == 1 && batch[0].grounds is .Worktree { agreed } { lost_text(agreed) ?? "nothing" } else { "no question" }
 }
 
 priv fn found() -> Vec<(str, u64)> { [
@@ -93,7 +93,7 @@ priv fn found() -> Vec<(str, u64)> { [
 /// The TUI in one of many states.
 priv fn changed(n: u64) -> Tui fails { Usage, Info } {
     let t = tui(found())?
-    t.make_tree(3, .Unsaved("git\u{1B}"))
+    t.make_tree(3, .Unsaved([Loss.of("git\u{1B}")]))
     match n {
         1 => { t.step = .Types },
         2 => { t.step = .Types; t.scanning = true },
@@ -307,7 +307,7 @@ test "enter enter asks about exactly the safe folders" {
     t.items[2].risk = .Some("for a test")
     t.items[8].mtime = .None
     t.make_tree(3, .Saved)
-    t.make_tree(5, .Unsaved("1 file not committed"))
+    t.make_tree(5, .Unsaved([Loss.of("x")]))
     t.make_tree(7, .Checking)
     assert in_order(t.preset(.Safe)) == [1, 3, 6] && in_order(t.preset(.Unsafe)) == [0, 1, 3, 5, 7, 8]
 
@@ -348,17 +348,17 @@ test "a yes only agrees to what the question said" {
     assert t.agreed() == "nothing" // nobody knows yet what would be lost
     assert t.screen(24, 100).contains("not checked yet, kept if there is any")
     // git answers while the question is open: neither the question nor the yes changes
-    let _ = t.apply(.Checked { id: 0, work: .Unsaved("3 files not committed") })
+    let _ = t.apply(.Checked { id: 0, work: .Unsaved([not_committed(3)]) })
     assert t.agreed() == "nothing"
     t.press("n ")
     assert t.agreed() == "3 files not committed" && t.screen(24, 100).contains("Unsaved work: 3 files not committed.")
     t.press("y")
-    assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: .Some("3 files not committed") }
+    assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: [not_committed(3)] }
 }
 
 test "a build folder with an unsaved worktree in it is not offered" {
     let t = tui([("old", 1), ("app/build", 10), ("app/build/site", 4)])?
-    t.make_tree(2, .Unsaved("1 file not committed"))
+    t.make_tree(2, .Unsaved([not_committed(1)]))
     assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 2] // only the worktree itself
     t.press("g")
     assert t.screen(24, 100).contains("Kept: 1 file not committed in worktree site")
@@ -377,11 +377,14 @@ test "a worktree is not offered when a folder in it could not be deleted" {
     assert t.preset(.Unsafe) == [2] && t.stay() == [bytes("/work/tree/node_modules")]
     t.press("g")
     assert t.screen(24, 100).contains("Kept: node_modules in it failed")
+    // until it is gone: this one was never there
+    provide { std.os.Libc } { assert t.look_at_failed() && !t.look_at_failed() }
+    assert t.stay().is_empty() && in_order(t.preset(.Unsafe)) == [0, 2]
 }
 
 test "unsaved work is never deleted without a question" {
     let t = tui([("tree", 10), ("tree/node_modules", 9)])?
-    t.make_tree(0, .Unsaved("x"))
+    t.make_tree(0, .Unsaved([Loss.of("x")]))
     for keys in ["g ", "gt "] {
         t.press(keys)
         assert t.asked() == [0]

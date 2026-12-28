@@ -1,0 +1,54 @@
+/// What deleting a worktree would lose, in parts: shown as text, and compared part by part with
+/// what the user has agreed to.
+namespace varney
+
+@derive(Eq)
+pub struct Loss {
+    /// The worktree in one of its build folders that would lose this, seen from the worktree that is
+    /// deleted. Empty: that one itself.
+    inside: Vec<u8>,
+    /// what it is, for one of them
+    one: str,
+    /// and for more. "" when it is not counted
+    many: str,
+    n: u64,
+}
+
+/// Something that is there or not, or why nobody can tell.
+pub fn Loss.of(what: str) -> Loss { Loss { inside: [], one: what.clone(), many: "", n: 1 } }
+
+pub fn Loss.count(n: u64, one: str, many: str) -> Loss { Loss { inside: [], one: one.clone(), many: many.clone(), n } }
+
+priv fn Loss.text(l: Loss) -> str {
+    if l.many.is_empty() { l.one.clone() } else if l.n == 1 { "1 ${l.one}" } else { "${l.n} ${l.many}" }
+}
+
+/// Is all of `now` part of what was `agreed` to? Less of something is, more of it is not.
+pub fn covered(now: Vec<Loss>, agreed: Vec<Loss>) -> bool {
+    !now.any({ l => !agreed.any({ a => same(a.inside, l.inside) && a.one == l.one && l.n <= a.n }) })
+}
+
+/// How many worktrees inside are named.
+priv const NAMED: u64 = 4
+
+/// None: nothing would be lost. How many worktrees inside would lose something comes before their
+/// names, as the end of a long line may not be seen.
+pub fn lost_text(all: Vec<Loss>) -> Option<str> {
+    let parts: Vec<str> = []
+    let trees: Vec<str> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let inside = all[at].inside.clone()
+        let own: Vec<str> = []
+        while at < all.len() && same(all[at].inside, inside) { own.push(all[at].text()); at += 1 }
+        if inside.is_empty() { parts.append_move(move own) } else { trees.push("${text(inside)} (${std.text.join(own, ", ")})") }
+    }
+    if !trees.is_empty() {
+        let n = trees.len()
+        let more = if n > NAMED { " and ${n - NAMED} more" } else { "" }
+        let named = std.text.join(trees[0..std.num.min(n, NAMED)].to_vec(), ", ")
+        let and = if parts.is_empty() { "" } else { "and " }
+        parts.push("${and}in ${if n == 1 { "a worktree" } else { "$n worktrees" }} inside: $named$more")
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, ", ")) }
+}

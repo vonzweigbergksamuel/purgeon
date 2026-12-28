@@ -681,9 +681,9 @@ class Cli(Case):
         j, code = fx.json(*everything, *args)
         self.assertEqual((code, paths(j["deleted"])), (0, [build]))
 
-    def other_repository(self, fx):
-        """A repository that is not around the projects, and that no scan of them finds."""
-        other = fx.dir(f"{fx.root}/other")
+    def other_repository(self, fx, at=None):
+        """A repository that is not around the projects, and that no scan of them finds, unless `at` says so."""
+        other = fx.dir(at or f"{fx.root}/other")
         fx.git(other, "init", "-q")
         fx.git(other, "commit", "-q", "--allow-empty", "-m", "a")
         return other
@@ -696,21 +696,21 @@ class Cli(Case):
         inner = fx.p("w/node_modules/deep/t")
         fx.git(other, "worktree", "add", "-q", inner)
         idea = fx.file(f"{inner}/idea.txt")
-        for state in "with unsaved work", "locked":
+        for state in "1 file not committed", "locked":
             for p in "worktrees", "node,worktrees":
                 r = [r for r in fx.json("scan", "-p", p)[0]["results"] if r["path"] == w]
-                self.assertIn(f"holds a worktree {'with' if state != 'locked' else 'that is locked'}", r[0]["unsaved"])
+                self.assertIn("in a worktree inside: node_modules/deep/t (", r[0]["unsaved"])
                 for args in ["delete-all", "-y"], ["delete-all", "-y", "--force"], ["delete", w]:
                     for more in [], ["--dry-run"]:
                         j, code = fx.json(*args, "-p", p, *more)
                         self.assertEqual((code, j["deleted"], j["would_delete"]), (1, [], []), (args, p))
                         why = {r["path"]: r["reason"] for r in j["refused"]}
                         self.assertIn(state, why[w])
-                        self.assertIn(inner, why[w])
+                        self.assertIn("node_modules/deep/t", why[w])
             t = Term(fx, "-p", "worktrees")
             t.wait_for("scanned in")
             t.press("\rm")
-            t.wait_for("Unsaved work: holds a worktree")
+            t.wait_for("Unsaved work: in a worktree inside")
             self.assertFalse(t.shows("all work is saved"))
             t.press(" ")
             t.wait_for("y delete")
@@ -735,6 +735,59 @@ class Cli(Case):
         j, code = fx.json("delete", "--force", "-p", "worktrees", w)
         self.assertEqual((code, paths(j["deleted"])), (0, [w]))
 
+    def two_inside(self, name):
+        """A worktree with work, and in its build folders worktrees `a`, with work, and `b`, without."""
+        fx = self.fx(name)
+        w, = self.repository(fx, "w")
+        other = self.other_repository(fx, "other")
+        for inner in "a", "b":
+            fx.git(other, "worktree", "add", "-q", fx.p(f"w/node_modules/{inner}"))
+        fx.file("w/mine.txt")
+        fx.file("w/node_modules/a/idea.txt")
+        return fx, w
+
+    def test_every_worktree_inside_is_named_with_what_it_would_lose(self):
+        fx, w = self.two_inside("wt-two-named")
+        fx.file("w/node_modules/b/one.txt")
+        fx.file("w/node_modules/b/two.txt")
+        r = {r["path"]: r["unsaved"] for r in fx.json("scan", "-p", "worktrees")[0]["results"]}
+        self.assertTrue(r[w].endswith("1 file not committed, and in 2 worktrees inside: "
+                                      "node_modules/a (1 file not committed), node_modules/b (2 files not committed)"), r[w])
+
+    def test_a_yes_does_not_cover_work_that_came_later(self):
+        for late in "b/late.txt", "a/late.txt":  # in the other one, and more in the same one
+            fx, w = self.two_inside("wt-late")
+            t = Term(fx, "-p", "worktrees", "-s", "path")
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("Unsaved work")
+            t.press(" ")
+            t.wait_for("Unsaved work: 1 file not committed, and in a worktree inside: node_modules/a")
+            late = fx.file(f"w/node_modules/{late}")
+            t.press("y")
+            t.wait_for("1 failed: kept, it has unsaved work now")
+            t.press("q")
+            t.wait()
+            self.assertTrue(exists(late) and exists(fx.p("w/node_modules/a/idea.txt")))
+
+    def test_a_worktree_goes_after_the_one_inside_it(self):
+        for args in ("worktrees", "w", "w/node_modules/a"), ("node,worktrees", "w", "w/node_modules"):
+            fx, w = self.two_inside("wt-inner-first")
+            j, code = fx.json("delete", "--force", "-p", args[0], *map(fx.p, args[1:]))
+            self.assertEqual((code, j["failed"], exists(w)), (0, [], False), args)
+        fx, w = self.two_inside("wt-inner-first")
+        t = Term(fx, "-p", "worktrees", "-s", "path")
+        t.wait_for("scanned in")
+        t.press("\rm")
+        t.wait_for("Unsaved work")
+        for keys, gone in ("j y", "w/node_modules/a"), ("k y", "w"):  # w's question had the work in `a` too
+            self.assertTrue(exists(w))
+            t.press(keys)
+            wait_until(lambda: not exists(fx.p(gone)))
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        self.assertFalse(exists(w))
+
     def test_what_was_refused_keeps_what_is_around_it(self):
         fx = self.fx("wt-refused")
         self.repository(fx)
@@ -757,24 +810,27 @@ class Cli(Case):
         self.assertEqual((code, paths(j["deleted"])), (0, [w, inner]))
 
     def test_a_folder_that_failed_in_the_tui_keeps_what_is_around_it(self):
-        fx = self.fx("tui-failed")
-        w, = self.repository(fx, "w")
-        inner = os.path.dirname(fx.file("w/node_modules/x.js"))
-        t = Term(fx, "-p", "node,worktrees", "-s", "path")
-        t.wait_for("scanned in")
-        t.press("\rm")
-        t.wait_for("all work is saved")
-        os.rename(inner, fx.p("moved"))
-        os.symlink(fx.p("moved"), inner)
-        t.press("j ")
-        t.wait_for("is a symlink")
-        t.press("k")
-        t.wait_for("Kept: node_modules in it failed")
-        t.press(" ")
-        t.wait_for("holds a folder that was not deleted")
-        t.press("q")
-        t.wait()
-        self.assertTrue(exists(w))
+        for gone in False, True:  # but no longer than it is there
+            fx = self.fx("tui-failed")
+            w, = self.repository(fx, "w")
+            inner = os.path.dirname(fx.file("w/node_modules/x.js"))
+            t = Term(fx, "-p", "node,worktrees", "-s", "path")
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("all work is saved")
+            os.rename(inner, fx.p("moved"))
+            os.symlink(fx.p("moved"), inner)
+            t.press("j ")
+            t.wait_for("is a symlink")
+            t.press("k")
+            t.wait_for("Kept: node_modules in it failed")
+            if gone:
+                os.remove(inner)
+            t.press(" ")
+            t.wait_for("✓ " if gone else "holds a folder that was not deleted")
+            t.press("q")
+            t.wait()
+            self.assertEqual(exists(w), not gone)
 
     def test_a_worktree_in_a_folder_that_cannot_be_read_keeps_the_build_folder(self):
         fx = self.fx("wt-closed")

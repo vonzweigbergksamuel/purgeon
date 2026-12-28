@@ -199,7 +199,7 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
         let lost: Vec<str> = []
         for r in batch {
             // For a worktree, exactly what a yes agrees to.
-            let what: Option<str> = if r.grounds is .Worktree { agreed: .Some(agreed) } { .Some(agreed.clone()) } else { t.items[r.id].unsaved() }
+            let what = if r.grounds is .Worktree { agreed } && !agreed.is_empty() { lost_text(agreed) } else { t.items[r.id].unsaved() }
             if what is .Some(w) { lost.push(w) }
         }
         if lost.len() == 1 { b.put("1;31", " ⚠ Unsaved work: ${lost[0]}.") }

@@ -96,7 +96,7 @@ priv fn DemoScan.run(move d: DemoScan) needs { std.sys.Clock } {
             tell(out, .Worktree { id, tree: Worktree { path: path.clone(), repo: join(DEMO_ROOT, "webshop/.git"), branch, mtime } })
             nap(150)
             tell(out, .Known { id, path, sig: 0, bytes: t.at.mb * MB, mtime })
-            tell(out, .Checked { id, work: if t.lost.is_empty() { .Saved } else { .Unsaved(t.lost.clone()) } })
+            tell(out, .Checked { id, work: if t.lost.is_empty() { .Saved } else { .Unsaved([Loss.of(t.lost)]) } })
             id += 1
         }
     }

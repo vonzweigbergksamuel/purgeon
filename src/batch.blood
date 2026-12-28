@@ -40,13 +40,13 @@ pub fn collect_all(o: Options) -> Collected
             .Worktree { id, tree } => {
                 let risk = worktree_risk(text(tree.path), o.scan.what.home)
                 // Until git has said something else, it may lose anything.
-                let of = HitTree { branch: tree.branch.clone(), unsaved: .Some("not checked") }
+                let of = HitTree { branch: tree.branch.clone(), unsaved: [Loss.of("not checked")] }
                 found.insert(id, FoundHit { hit: Hit { path: tree.path.clone(), bytes: 0, mtime: tree.mtime, risk, tree: .Some(of) }, sig: 0 })
             },
             .Checked { id, work } => {
                 let .Some(f) = found.lookup(id) else { continue }
                 let .Some(of) = f.hit.tree else { continue }
-                let unsaved: Option<str> = match work { .Saved => .None, .Unsaved(what) => .Some(what.clone()), .Checking => of.unsaved.clone() }
+                let unsaved: Vec<Loss> = match work { .Saved => [], .Unsaved(what) => what.clone(), .Checking => of.unsaved.clone() }
                 found.insert(id, FoundHit { hit: Hit { tree: .Some(HitTree { branch: of.branch.clone(), unsaved }), ..f.hit }, sig: f.sig })
             },
             .Known { id, bytes, mtime, .. } => {
@@ -119,7 +119,7 @@ pub fn run_scan(o: Options) -> u8
                 out.push_bytes(h.path)
                 if h.risk is .Some(_) { out.push_str("  \u{26A0}") }
                 if h.tree is .Some(t) {
-                    let lost = match t.unsaved { .Some(what) => ", unsaved work: $what", .None => "" }
+                    let lost = match lost_text(t.unsaved) { .Some(what) => ", unsaved work: $what", .None => "" }
                     out.push_str("  (worktree, ${t.branch ?? "no branch"}$lost)")
                 }
                 out.push_str("\n")
@@ -148,7 +148,7 @@ priv fn worktree_to_delete(o: Options, by: LastCheck, path: [u8]) -> Option<Resu
     }
     if !o.force && worktree_risk(text(path), o.scan.what.home) is .Some(_) { return .Some(.Err(RISKY)) }
     let lost = unsaved_with(w, by.trees)
-    if !o.force && lost is .Some(what) { return .Some(.Err("unsaved work: $what (use --force to lose it)")) }
+    if !o.force && lost_text(lost) is .Some(what) { return .Some(.Err("unsaved work: $what (use --force to lose it)")) }
     .Some(.Ok(HitTree { branch: w.branch.clone(), unsaved: lost }))
 }
 

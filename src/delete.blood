@@ -10,7 +10,7 @@ pub enum Grounds {
     AnyFolder
     /// A linked git worktree. `agreed`: the unsaved work that the user was told about, and agreed to
     /// lose. Any other unsaved work keeps it.
-    Worktree { agreed: Option<str> }
+    Worktree { agreed: Vec<Loss> }
 }
 
 /// A folder to delete, not checked yet: `cleared.check` makes a `Cleared` of it, and only that can

@@ -27,7 +27,7 @@ The deletion rules are the product's core promise. Keep them intact:
   - `walk`, `lister`, `scan`, `cache`: search and measure. `fsevents`, `planner`, `index`: rescans from the change journal.
   - `delete`, `cleared`, `trash`, `turns`, `remove`, `leave`: everything that removes files goes through these. The deletion rules above live here.
   - `batch`, `report`: the command line output. `tui/`, `term`, `demo`: the interactive mode.
-  - `worktree`, `project`, `risk`: git worktrees, project age, folders that apps need.
+  - `worktree`, `loss`, `project`, `risk`: git worktrees, what deleting one would lose, project age, folders that apps need.
   - `src/tests/`: the unit tests.
 - **Names are shared by the whole package.** All files are in the namespace `varney`, so a type or function name can only be used once. The exception is `varney.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
 - **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.

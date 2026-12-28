@@ -28,6 +28,8 @@ fn Tree.project(t: Tree, rel: str, packages: u64) -> Vec<u8> needs { std.sys.Fs 
     t.b("$rel/node_modules")
 }
 
+fn not_committed(n: u64) -> Loss { Loss.count(n, "file not committed", "files not committed") }
+
 /// As if there were 4 CPUs, no terminal, and the tree were the home folder.
 fn Tree.setting(t: Tree) -> Setting {
     Setting { cpus: 4, home: t.dir.clone(), xdg_cache: t.p("cache"), exe: .None, interactive: false }

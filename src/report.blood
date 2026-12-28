@@ -15,11 +15,11 @@ pub struct HitTree {
     /// None: on no branch
     branch: Option<str>,
     /// what deleting it would lose
-    unsaved: Option<str>,
+    unsaved: Vec<Loss>,
 }
 
 /// What it would lose, if it is a worktree with unsaved work.
-pub fn Hit.unsaved(h: Hit) -> Option<str> { match h.tree { .Some(t) => t.unsaved.clone(), .None => .None } }
+pub fn Hit.unsaved(h: Hit) -> Option<str> { match h.tree { .Some(t) => lost_text(t.unsaved), .None => .None } }
 
 /// `--min-size` and `--older-than`. `now` is in seconds since 1970.
 pub fn Options.passes(o: Options, bytes: u64, mtime: Option<i64>, now: i64) -> bool {
@@ -104,7 +104,7 @@ pub fn Hit.json(h: Hit, mut out: std.bytes.Bytes, now: i64, start: str) {
         out.push_str(",\"branch\":")
         text_or_null(mut out, t.branch)
         out.push_str(",\"unsaved\":")
-        text_or_null(mut out, t.unsaved)
+        text_or_null(mut out, h.unsaved())
     }
     out.push_str("}")
 }

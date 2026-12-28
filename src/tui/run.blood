@@ -111,6 +111,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
         let sort = false
         let next: Option<Event> = match events.recv_timeout(80_000_000) { .Ok(ev) => .Some(move ev), .Err(_) => .None }
         t.now = now_secs()
+        dirty = t.look_at_failed() || dirty
         while next is .Some(ev) {
             let redraw = t.apply(ev)
             urgent = urgent || redraw.now

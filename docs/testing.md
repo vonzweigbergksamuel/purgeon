@@ -3,8 +3,8 @@
 ```bash
 ./ci.sh                        # exactly what CI runs: check, lint, unit tests, npm script types, all suites
 ./ci.sh PROGRAM                # only the tests of a built program
-blood test                     # 61 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
-tests/cli.py PROGRAM [TEST...] # 98 tests of the command line, deleting, the background process and the TUI
+blood test                     # 62 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
+tests/cli.py PROGRAM [TEST...] # 101 tests of the command line, deleting, the background process and the TUI
 tests/incremental.py PROGRAM   # 23 macOS tests against the real FSEvents journal
 tests/parity.py PROGRAM        # 10 parity tests against npkill 1.0.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: varney vs npkill vs rm -rf
