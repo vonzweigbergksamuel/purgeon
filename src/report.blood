@@ -32,13 +32,17 @@ pub fn total_of(hits: Vec<Hit>) -> u64 {
     total
 }
 
+/// A path in JSON, which must be UTF-8: other bytes become U+FFFD, as in purgeon.
+/// (`std.json.push_str_bytes` writes them as they are.)
+pub fn json_path(mut out: std.bytes.Bytes, p: [u8]) { std.json.push_str(mut out, text(p)) }
+
 /// One result as purgeon writes it. `start` is how the object begins.
 pub fn Hit.json(h: Hit, mut out: std.bytes.Bytes, now: i64, start: str) {
     out.push_str(start)
     out.push_str("\"path\":")
-    std.json.push_str_bytes(mut out, h.path)
+    json_path(mut out, h.path)
     out.push_str(",\"target\":")
-    std.json.push_str_bytes(mut out, leaf(h.path) ?? [])
+    json_path(mut out, leaf(h.path) ?? [])
     out.push_str(",\"bytes\":${h.bytes},\"size\":\"${human(h.bytes)}\",\"risky\":${h.risk is .Some(_)}")
     let mtime = match h.mtime { .Some(t) => "$t", .None => "null" }
     let age = match age_days(h.mtime, now) { .Some(d) => "$d", .None => "null" }
@@ -61,7 +65,7 @@ pub enum Deletion { NotTried, Success, Trouble(str) }
 /// One result in the shape of npkill 1.0.
 pub fn Hit.npkill(h: Hit, mut out: std.bytes.Bytes, deletion: Deletion) {
     out.push_str("{\"path\":")
-    std.json.push_str_bytes(mut out, h.path)
+    json_path(mut out, h.path)
     let mtime = match h.mtime { .Some(t) => "${t * 1000}", .None => "null" }
     out.push_str(",\"size\":${h.bytes},\"projectModificationTime\":$mtime,\"riskAnalysis\":{\"isSensitive\":")
     match h.risk {

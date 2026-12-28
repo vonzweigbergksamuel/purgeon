@@ -74,7 +74,7 @@ pub fn run_scan(o: Options) -> u8
     match o.format {
         .Json => {
             out.push_str("{\"root\":")
-            std.json.push_str_bytes(mut out, o.scan.root)
+            json_path(mut out, o.scan.root)
             out.push_str(",\"target\":")
             std.json.push_str(mut out, target_names(o.scan.what.targets))
             out.push_str(",\"count\":${c.hits.len()},\"total_bytes\":$total,\"total\":\"${human(total)}\"")
@@ -248,7 +248,7 @@ priv fn delete_and_report(
     out.push_str(",\"refused\":[")
     for i in 0..refused.len() {
         out.push_str(if i > 0 { ",{\"path\":" } else { "{\"path\":" })
-        std.json.push_str_bytes(mut out, refused[i].path)
+        json_path(mut out, refused[i].path)
         out.push_str(",\"reason\":")
         std.json.push_str(mut out, refused[i].why)
         out.push_str("}")
@@ -259,7 +259,7 @@ priv fn delete_and_report(
         let .Some(e) = done.trouble[i] else { continue }
         out.push_str(if first { "{\"path\":" } else { ",{\"path\":" })
         first = false
-        std.json.push_str_bytes(mut out, candidates[i].path)
+        json_path(mut out, candidates[i].path)
         out.push_str(",\"error\":")
         std.json.push_str(mut out, e)
         out.push_str("}")

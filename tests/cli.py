@@ -161,6 +161,24 @@ class Cli(Case):
         j, _ = fx.json("scan", "-t", "node_modules")
         self.assertEqual(paths(j["results"]), [p])
 
+    def test_paths_that_are_not_utf8_are_valid_json(self):
+        fx = self.fx("lossy")
+        j, code = fx.json("delete", b"caf\xe9/node_modules", b"\xe2\x82-\xff\xfe")
+        self.assertEqual(code, 1)
+        self.assertEqual(paths(j["refused"]), [fx.p("\ufffd-\ufffd\ufffd"), "caf\ufffd/node_modules"])
+        if LINUX:  # macOS refuses to create such a folder
+            fx.project(os.fsdecode(b"caf\xe9"))
+            shown = fx.p("caf\ufffd/node_modules")
+            j, _ = fx.json("scan", "-d", b"caf\xe9")
+            self.assertEqual((j["root"], paths(j["results"])), (fx.p("caf\ufffd"), [shown]))
+            j, _ = fx.json("scan", "--npkill-format")
+            self.assertEqual(paths(j["results"]), [shown])
+            for args in ([], ["--npkill-format"]):
+                line = parse(fx.run("scan", "--ndjson", *args).stdout.splitlines()[0])
+                self.assertEqual((line["result"] if args else line)["path"], shown)
+            j, code = fx.json("delete", b"caf\xe9/node_modules")
+            self.assertEqual((paths(j["deleted"]), code), ([shown], 0))
+
     # ───────────── filters, sorting, output ─────────────
 
     def test_sort_min_size_limit(self):
