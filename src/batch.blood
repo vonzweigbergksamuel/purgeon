@@ -213,8 +213,13 @@ priv fn delete_and_report(
         for i in 0..candidates.len() {
             how.push(if i < done.trouble.len() && done.trouble[i] is .Some(e) { .Trouble(e.clone()) } else { .Success })
         }
-        let _ = say(npkill_document(candidates, how, took_ms))
-        return if code == 130 || !failed.is_empty() { code } else { 0 }
+        let all = candidates.clone()
+        for r in refused {
+            how.push(.Trouble(r.why.clone()))
+            all.push(Hit { path: r.path.clone(), bytes: 0, mtime: .None, risk: risk_reason(text(r.path), o.home) })
+        }
+        let _ = say(npkill_document(all, how, took_ms))
+        return code
     }
     let gone = [candidates[i].clone() for i in 0..done.gone.len() if done.gone[i]]
     let out = std.bytes.Bytes.new()

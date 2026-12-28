@@ -249,6 +249,21 @@ class Cli(Case):
         j, _ = fx.json("scan", fx.p("repo/packages"), "--older-than", "90")
         self.assertEqual(j["results"], [])
 
+    def test_a_refusal_in_the_npkill_format_is_a_failure(self):
+        fx = self.fx("npkill-refused")
+        nm = fx.project("a")
+        src = fx.dir("a/src")
+        for dry_run in ["--dry-run"], []:
+            j, code = fx.json("delete", "--npkill-format", *dry_run, nm, src)
+            self.assertEqual(code, 1)
+            self.assertEqual([r["path"] for r in j["results"]], [nm, src])
+            taken, refused = (r["deletion"] for r in j["results"])
+            self.assertIs(taken["success"], True)
+            self.assertIs(refused["success"], False)
+            self.assertIn("not one of the targets", refused["error"])
+        self.assertTrue(exists(src))
+        self.assertFalse(exists(nm))
+
     def test_json_schema_scan(self):
         fx = self.fx("schema")
         fx.project("a", 1, 1)
