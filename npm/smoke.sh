@@ -22,10 +22,8 @@ mkdir -p "$tmp/work/a/node_modules/x"
 echo '{}' >"$tmp/work/a/package.json"
 echo x >"$tmp/work/a/node_modules/x/f"
 "$bin" scan "$tmp/work" --json | grep -q '"count":1,'
-if [ -z "${WITHOUT_DELETE:-}" ]; then # deleting is not ported yet
-  "$bin" delete "$tmp/work/a/node_modules" --json | grep -q '"failed":\[\]'
-  [ ! -e "$tmp/work/a/node_modules" ]
-fi
+"$bin" delete "$tmp/work/a/node_modules" --json | grep -q '"failed":\[\]'
+[ ! -e "$tmp/work/a/node_modules" ]
 [ -f "$tmp/work/a/package.json" ]
 code=0; "$bin" --no-such-option 2>/dev/null || code=$?
 [ "$code" = 2 ] # exit codes come through

@@ -77,11 +77,6 @@ KIND=$("${S[@]}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.s
 time_it "varney scan (index: $KIND)"                  warm find "${S[@]}"
 time_it "varney scan --no-index (size cache only)"    warm find "${S[@]}" --no-index
 [ -n "$NPKILL" ] && time_it "npkill --json (keeps no state)" warm find "$NPKILL" -d "$R" -t node_modules --json
-mkdir "$BENCH/empty"
-if ! "$VARNEY" delete-all "$BENCH/empty" -t node_modules -y --json >/dev/null 2>&1; then
-  echo "== delete-all: not measured, this program cannot delete yet"
-  exit
-fi
 echo "== delete-all: until the command returns and the disk space is free"
 time_it "varney delete-all"                           cold delete "${D[@]}"
 time_it "varney delete-all, after a scan"             warm delete "${D[@]}"

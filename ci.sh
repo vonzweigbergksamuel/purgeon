@@ -21,6 +21,16 @@ if [ -z "$varney" ]; then
   npm --prefix npm run --silent check
 fi
 [ "$("$varney" --version)" = "varney $version" ] || { echo "VERSION in src/options.blood is not $version"; exit 1; }
-# Against npkill 1.0.0: npm install --global --ignore-scripts npkill@1.0.0
-python3 tests/parity.py "$varney"
+# parity compares with npkill 1.0.0: npm install --global --ignore-scripts npkill@1.0.0
+suites=(cli parity)
+[ "$(uname)" = Darwin ] && suites+=(incremental) # the change journal
+pids=()
+for s in "${suites[@]}"; do python3 "tests/$s.py" "$varney" >"$tmp/$s.log" 2>&1 & pids+=($!); done
+failed=
+for i in "${!suites[@]}"; do
+  wait "${pids[$i]}" || failed="$failed ${suites[$i]}"
+  echo "== tests/${suites[$i]}.py"
+  cat "$tmp/${suites[$i]}.log"
+done
+[ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
 echo "all green"
