@@ -1,0 +1,175 @@
+/// What the unit tests share, and those of the command line, the walker and the report. All of
+/// them work in fresh temporary folders that they make themselves.
+namespace varney
+
+struct Tree { dir: str }
+
+fn Tree.p(t: Tree, rel: str) -> str { std.path.join(t.dir, rel) }
+fn Tree.b(t: Tree, rel: str) -> Vec<u8> { bytes(t.p(rel)) }
+fn Tree.has(t: Tree, rel: str) -> bool needs { std.os.Libc } { there(t.p(rel)) }
+
+fn Tree.file(t: Tree, rel: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = t.p(rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, Vec.filled<u8>(size, 120u8))?
+}
+
+fn Tree.lock_folder(t: Tree, rel: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_bytes(t.b(rel))?
+    defer std.os.DirFd.close_quiet(move dir)
+    std.os.fchmod(dir.raw_fd(), 0o555)?
+}
+
+/// A fake npm project. Returns its node_modules.
+fn Tree.project(t: Tree, rel: str, packages: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    t.file("$rel/package.json", 20)?
+    for i in 0..packages { t.file("$rel/node_modules/pkg$i/index.js", 1000 + i * 4096)? }
+    t.file("$rel/node_modules/.package-lock.json", 50)?
+    t.b("$rel/node_modules")
+}
+
+/// As if there were 4 CPUs, no terminal, and the tree were the home folder.
+fn Tree.setting(t: Tree) -> Setting {
+    Setting { cpus: 4, home: t.dir.clone(), xdg_cache: t.p("cache"), exe: .None, interactive: false }
+}
+
+fn Tree.options(t: Tree, args: Vec<str>) -> Options fails { Usage, Info } {
+    let o = parse([bytes(a) for a in args], t.setting())?
+    o.scan.root = bytes(t.dir)
+    o
+}
+
+struct Seen { path: Vec<u8>, bytes: u64, mtime: Option<i64> }
+
+/// Everything a search reports, sorted by path. No folder is reported twice.
+fn all_of(start: Start, what: Search, threads: u64) -> Vec<Seen>
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.test.Asserts } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    search(start, what, Map.new<Vec<u8>, Size>(), threads, to)
+    std.sync.Sink.release(move to)
+    let paths = Map.new<u64, Vec<u8>>()
+    let out: Vec<Seen> = []
+    while events.try_recv() is .Ok(ev) {
+        match move ev {
+            .Found { id, path, .. } => { assert paths.lookup(id) is .None; paths.insert(id, path) },
+            .Sized { id, bytes } => {
+                let path = paths.lookup(id) ?? []
+                out.push(Seen { mtime: project_mtime(path), path: move path, bytes })
+            },
+            .Known { id: _, path, sig: _, bytes, mtime } => out.push(Seen { path, bytes, mtime }),
+            _ => (),
+        }
+    }
+    std.sync.Channel.release(move events)
+    out.sort_by { a, b => order(a.path, b.path) }
+    for i in 1..out.len() { assert !same(out[i - 1].path, out[i].path) }
+    out
+}
+
+/// The found paths below the tree with their sizes, sorted.
+fn Tree.scan(t: Tree, args: Vec<str>) -> Vec<str>
+    needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.test.Asserts } fails { Usage, Info } {
+    let o = t.options(args)?
+    ["${text(s.path.view_of()[t.dir.len() + 1..])} ${s.bytes}" for s in all_of(.Tree(bytes(t.dir)), o.scan.what, o.scan.threads)]
+}
+
+test "finds outer targets with their size and skips everything else" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.file("app/node_modules/a/index.js", 5000)?
+        t.file("app/node_modules/a/node_modules/b/index.js", 1)?
+        t.file("checkout/node_modules/.git", 1)?
+        t.file("editor/.vscode/x/node_modules/f", 1)?
+        t.file(".purgeon-trash/node_modules/f", 1)?
+        t.file("other/target/f", 1)?
+        std.sys.Fs.make_dir_all(t.p("empty/node_modules"))?
+        std.sys.Fs.symlink("../app/node_modules", t.p("other/node_modules"))?
+        for threads in 1..=8u64 {
+            assert t.scan(["-t", "node_modules", "-j", "$threads"])? == ["app/node_modules 12288", "empty/node_modules 0"]
+        }
+        assert t.scan(["-t", "target,node_modules"])?.len() == 3
+    }
+}
+
+test "the command line" {
+    let t = Tree { dir: "/h" }
+    let o = t.options(["scan", "/x", "-t", "target, .venv", "-j", "3", "--min-size", "1.5KB"])?
+    assert text(o.dir) == "/x" && o.scan.threads == 3 && o.min_size == 1536 && o.at.threads == .Some(3)
+    assert o.scan.what.targets == [Target.plain("target"), Target.plain(".venv")]
+    assert t.options([])?.scan.threads == 4 && t.options([])?.mode is .Scan
+    assert text(t.options(["-f"])?.dir) == "/h"
+    assert t.options(["rm", "a", "b"])?.paths.len() == 2 && t.options(["delete-all"])?.mode is .DeleteAll
+    let bad: Vec<Vec<str>> = [
+        ["-t"], ["-t", ","], ["-j", "0"], ["-j", "x"], ["--nope"], ["a", "b"], ["-p", "cobol"],
+        ["--min-size", "big"], ["-s", "colour"], ["delete"], ["--demo"],
+    ]
+    for args in bad {
+        let refused = try { let _ = t.options(args)?; false } catch { Usage { .. } => true, Info { .. } => false }
+        assert refused
+    }
+}
+
+test "the TUI looks for everything, a scan for the default" {
+    let at = Tree { dir: "/h" }.setting()
+    at.interactive = true
+    let tui = parse([], at)?
+    assert tui.mode is .Tui && tui.scan.worktrees && tui.scan.recent == .Some(RECENT_SECS)
+    assert tui.scan.what.targets.len() == profile_targets("all").len()
+    assert parse([bytes("--older-than"), bytes("30")], at)?.scan.recent == .Some(30 * 86400)
+    let named = parse([bytes("-t"), bytes("dist")], at)?
+    assert !named.scan.worktrees && named.scan.what.targets.len() == 1
+    let scan = parse([bytes("scan")], at)?
+    assert !scan.scan.worktrees && scan.scan.recent is .None
+}
+
+test "the same target in two profiles gets the rules of both" {
+    let all = profile_targets("all")
+    let targets: Vec<str> = [t.describe() for t in all if t.name == "target"]
+    assert targets == ["target (next to pom.xml | next to Cargo.toml | next to build.sbt | next to build.properties)"]
+    add_target(mut all, Target.plain("target"))
+    assert [t.describe() for t in all if t.name == "target"] == ["target"]
+    assert profile_targets("cobol").is_empty()
+}
+
+test "sizes as text" {
+    assert human(1023) == "1023 B" && human(1024) == "1.0 KB" && human(1536) == "1.5 KB"
+    assert human(1280) == "1.2 KB" && human(1408) == "1.4 KB" && human(3002368) == "2.9 MB"
+    assert human(1048575) == "1024.0 KB" && human(1099511627776) == "1.0 TB"
+    assert span(12) == "12ms" && span(1499) == "1s" && span(1500) == "2s"
+}
+
+test "paths compare folder by folder" {
+    let sorted = [bytes("/a"), bytes("/a/b"), bytes("/a/b/c"), bytes("/a-b"), bytes("/b")]
+    for i in 1..sorted.len() { assert order(sorted[i - 1], sorted[i]) is .Less }
+    assert !within(bytes("/a-b"), bytes("/a"))
+    assert within(bytes("/a"), bytes("/a")) && within(bytes("/a"), bytes("/")) && !within(bytes("/ab"), bytes("/a"))
+}
+
+test "a path that is not UTF-8 survives as an argument" {
+    let odd: Vec<u8> = ['/', 255u8, 'a']
+    assert from_plain_or_hex(bytes(plain_or_hex(odd))) == odd
+    assert plain_or_hex(bytes("/x")) == "/x" && from_plain_or_hex(bytes("/x")) == bytes("/x")
+}
+
+test "the size cache keeps what other scans measured" {
+    provide { std.sys.Host, std.os.Libc, BulkSys } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cache: Option<Vec<u8>> = .Some(bytes(tmp.path()))
+        let one: Vec<Measured> = [Measured { path: bytes("/a/x"), size: Size { sig: 7, bytes: 1 } }]
+        save_sizes(cache, bytes("/a"), one)
+        save_sizes(cache, bytes("/b"), [
+            Measured { path: bytes("/b/y"), size: Size { sig: 8, bytes: 2 } },
+            Measured { path: bytes("/b/no-signature"), size: Size { sig: 0, bytes: 3 } },
+            Measured { path: bytes("/b/tab\there"), size: Size { sig: 9, bytes: 4 } },
+        ])
+        assert load_sizes(cache).len() == 2
+        save_sizes(cache, bytes("/a"), [])
+        let left = load_sizes(cache)
+        assert left.len() == 1 && (left.lookup(bytes("/b/y")) is .Some(s) && s.sig == 8 && s.bytes == 2)
+        assert load_sizes(.None).len() == 0
+    }
+}

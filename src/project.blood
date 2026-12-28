@@ -1,6 +1,9 @@
 /// How long ago somebody worked in a project.
 namespace varney
 
+/// Safe leaves projects alone that were changed this recently.
+pub const RECENT_SECS: u64 = 604_800
+
 priv const FILES: [str; 6] = [
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
 ]
@@ -20,12 +23,4 @@ pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
         newest = .Some(t)
     }
     newest
-}
-
-priv fn mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
-    try {
-        let st = std.os.stat_bytes(path)?
-        let t = std.sys.stat_mtime(st)
-        if t.sec < 0 { .None } else { .Some(t.sec) }
-    } catch { std.os.Errno { .. } => .None }
 }

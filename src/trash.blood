@@ -1,0 +1,483 @@
+/// Trash folders are named `.purgeon-trash` and hold a marker file of the same name. Only
+/// entries of a folder that has both are ever emptied.
+///
+/// The names are purgeon's: a folder that one of them left behind is finished by the other.
+namespace varney
+
+pub const TRASH: str = ".purgeon-trash"
+
+pub shareable extern service ModeSys {
+    priv fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flag: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+}
+
+priv const NOTE: str = "purgeon: everything else in this folder is being deleted\n"
+/// Second line of the marker file when the reaper had to give up.
+priv const STUCK: str = "stuck: "
+/// Where macOS keeps extended attributes on disks without them (exFAT, some network disks): file
+/// `x` gets a companion `._x`. Entries of a trash folder never start so.
+priv const APPLE_DOUBLE: str = "._"
+
+/// Where varney keeps its own files, and how it starts itself again.
+pub struct Place {
+    /// `~/.cache/purgeon`. None: there is no home folder.
+    cache: Option<Vec<u8>>,
+    /// this program
+    exe: Option<str>,
+    /// `-j`, passed on to the background process
+    threads: Option<u64>,
+}
+
+/// A trash folder, held open. Only a real directory (not a symlink) with the right name that
+/// holds a regular marker file (not a symlink) is one; anything else is never touched.
+///
+/// It is checked once, on the open directory, and everything after that happens relative to it:
+/// whoever swaps the path for something else changes nothing here.
+pub linear struct TrashDir { path: Vec<u8>, dir: std.os.DirFd }
+
+pub fn TrashDir.open(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
+    if !(leaf(path) is .Some(name) && same(name, TRASH)) { fail std.os.Errno { code: std.os.EINVAL } }
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let fd = marker(dir, std.os.O_RDONLY)?
+    close_file(move fd)
+    TrashDir { path: path.to_vec(), dir: move dir }
+}
+
+/// Open `path` as a trash folder, making it one first if needed.
+priv fn TrashDir.ensure(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
+    make_folders(path)?
+    make_marker(path)?
+    TrashDir.open(path)?
+}
+
+priv fn make_marker(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    // O_EXCL never follows or overwrites anything that is already there
+    let how = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = try { dir.open_at_bytes(TRASH, how, 0o644)? } catch {
+        std.os.Errno { code } => { if code == std.os.EEXIST { return } else { fail std.os.Errno { code } } },
+    }
+    defer close_file(move fd)
+    std.os.write_all(fd, NOTE)?
+}
+
+pub fn TrashDir.close(move t: TrashDir) needs { std.os.Libc } {
+    let TrashDir { path: _, dir } = move t
+    std.os.DirFd.close_quiet(move dir)
+}
+
+/// The marker file, if it is a regular file. Never follows a symlink and never blocks on a fifo.
+priv fn marker(dir: std.os.DirFd, how: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(TRASH, how | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+    errdefer close_file(move fd)
+    if !(kind_of(fd.fstat()?) is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+    fd
+}
+
+priv fn TrashDir.is_marked(t: TrashDir) -> bool needs { std.os.Libc } {
+    try { let fd = marker(t.dir, std.os.O_RDONLY)?; close_file(move fd); true }
+        catch { std.os.Errno { .. } => false }
+}
+
+priv fn TrashDir.note(t: TrashDir) -> str needs { std.os.Libc } {
+    let fd = try { marker(t.dir, std.os.O_RDONLY)? } catch { std.os.Errno { .. } => return "" }
+    defer close_file(move fd)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n: u64 = try { fd.pread(mut buf.slice_mut(0, 4096), 0)? } catch { std.os.Errno { .. } => 0 }
+    text(buf.view_range(0, n))
+}
+
+priv fn TrashDir.set_note(t: TrashDir, note: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = marker(t.dir, std.os.O_WRONLY)?
+    defer close_file(move fd)
+    if std.sys.stat_nlink(fd.fstat()?) != 1 { return } // a hard link to some other file: not ours to change
+    std.os.ftruncate(mut fd, 0)?
+    std.os.write_all(fd, note)?
+}
+
+/// One thing in a trash folder.
+priv struct Entry { name: Vec<u8>, is_dir: bool }
+
+/// Everything in it but the marker, and but AppleDouble files unless `all`.
+priv fn TrashDir.entries(t: TrashDir, all: bool) -> Vec<Entry> needs { std.os.Libc, BulkSys } {
+    let out: Vec<Entry> = []
+    // Opened anew: listing a directory moves the position of its fd.
+    let dir = try { t.dir.open_dir_at_nofollow(".")? } catch { std.os.Errno { .. } => return out }
+    defer std.os.DirFd.close_quiet(move dir)
+    let l = Listing.new()
+    let _ = try { l.read(dir, .Files)?; true } catch { std.os.Errno { .. } => false }
+    for n in l.dirs { if all || !apple_double(l.name(n)) { out.push(Entry { name: l.name(n).to_vec(), is_dir: true }) } }
+    for n in l.files {
+        if same(l.name(n), TRASH) || (!all && apple_double(l.name(n))) { continue }
+        out.push(Entry { name: l.name(n).to_vec(), is_dir: false })
+    }
+    out
+}
+
+priv fn apple_double(name: [u8]) -> bool { name.len() >= 2 && same(name[0..2], APPLE_DOUBLE) }
+
+priv fn home_trash(at: Place) -> Option<Vec<u8>> {
+    match at.cache { .Some(c) => .Some(join(c, TRASH)), .None => .None }
+}
+
+/// Trash folders outside the cache folder are remembered, one small file each, so a later run
+/// can finish them.
+@overflow(wrap)
+priv fn registered(at: Place, trash: [u8]) -> Option<Vec<u8>> {
+    let .Some(cache) = at.cache else { return .None }
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in trash { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    .Some(join(join(cache, "trashes"), hex16(h)))
+}
+
+pub fn hex16(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 { let d = (n >> ((15 - i) * 4)) & 15; out.push(digits[d..d + 1]) }
+    out
+}
+
+priv fn register(at: Place, trash: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(file) = registered(at, trash) else { fail std.os.Errno { code: std.os.ENOENT } }
+    if read_file(file) is .Some(old) && same(old, trash) { return }
+    write_whole(file, trash)?
+}
+
+priv fn unregister(at: Place, trash: [u8]) needs { std.os.Libc } {
+    if registered(at, trash) is .Some(file) { std.os.unlink_bytes_quiet(file) }
+}
+
+/// Whoever empties an entry holds a lock on it; the system releases it if they die.
+/// False: someone else has it.
+priv fn lock(fd: i32) -> bool needs { std.os.Libc } {
+    try { let _ = std.os.Libc.flock(fd, std.os.flock_flags(.ExclusiveNonBlocking))?; true }
+        catch { std.os.Errno { .. } => false }
+}
+
+/// The folder in a trash folder that holds everything one delete moved there. It is locked as a
+/// whole until it is closed: one open file, however many folders.
+pub struct Batch {
+    trash: Vec<u8>,
+    priv path: Vec<u8>,
+    /// itself, open until `close`
+    priv dir: i32,
+    priv count: u64,
+}
+
+priv fn Batch.new(trash: TrashDir) -> Batch needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let at = std.sys.Clock.wall().ns
+    let name = ""
+    while true {
+        name = "${std.os.current_pid()}-$at"
+        try { trash.dir.mkdir_at_bytes(name, 0o700)?; break } catch {
+            std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } },
+        }
+        at += 1 // another delete of this process, in the same nanosecond
+    }
+    errdefer { let _ = try { trash.dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR)?; true } catch { std.os.Errno { .. } => false } }
+    let dir = trash.dir.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if !lock(dir.raw_fd()) { fail std.os.Errno { code: std.os.EAGAIN } }
+    Batch { trash: trash.path.clone(), path: join(trash.path, name), dir: std.os.DirFd.into_raw(move dir), count: 0 }
+}
+
+/// Lets go of the lock, so that a background process may take what is left.
+pub fn Batch.close(move b: Batch) needs { std.os.Libc } {
+    let _ = try { std.os.rmdir_bytes(b.path)?; true } catch { std.os.Errno { .. } => false } // only works once it is empty
+    std.os.DirFd.close_quiet(std.os.DirFd.from_raw(b.dir))
+}
+
+/// A trash folder on the same disk as `p` (rename cannot cross disks): the one in the cache
+/// folder, or else one next to `p` (only if it can be remembered: a trash folder that nobody
+/// finishes would hide the space).
+priv fn dir_for(at: Place, p: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(up) = parent(p) else { fail std.os.Errno { code: std.os.EINVAL } }
+    let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
+    if home_trash(at) is .Some(home) {
+        if on_disk(home, device) is .Some(t) { return t }
+    }
+    let path = join(up, TRASH)
+    register(at, path)?
+    errdefer unregister(at, path)
+    TrashDir.ensure(path)?
+}
+
+priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc } {
+    let t = try { TrashDir.ensure(path)? } catch { std.os.Errno { .. } => return .None }
+    let its: Option<u64> = try { .Some(std.sys.stat_dev(t.dir.fstatat(".", 0)?)) } catch { std.os.Errno { .. } => .None }
+    if its is .Some(d) && d == device { return .Some(move t) }
+    TrashDir.close(move t)
+    .None
+}
+
+/// Rename `p` into a trash folder, in this delete's batch there. Returns where it is now.
+pub fn move_in(at: Place, p: [u8], id: u64, mut batches: Vec<Batch>) -> Doomed
+    needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
+    let t = dir_for(at, p)?
+    let known: Option<u64> = .None
+    for i in 0..batches.len() { if same(batches[i].trash, t.path) { known = .Some(i) } }
+    let i = match known {
+        .Some(i) => i,
+        .None => {
+            let made = try Batch.new(t)
+            match move made {
+                .Ok(b) => batches.push(move b),
+                .Err(e) => {
+                    let path = t.path.clone()
+                    TrashDir.close(move t)
+                    tidy(at, path)
+                    fail e
+                },
+            }
+            batches.len() - 1
+        },
+    }
+    TrashDir.close(move t)
+    let name = "${batches[i].count}"
+    batches[i].count += 1
+    let to = Doomed { id, dir: batches[i].dir, path: join(batches[i].path, name), name: bytes(name) }
+    // rename(2) moves a symlink itself, never what it points to.
+    std.os.rename_bytes(p, to.path)?
+    to
+}
+
+/// Remove a trash folder next to a project once it is empty.
+pub fn tidy(at: Place, path: [u8]) needs { std.os.Libc, BulkSys } {
+    if home_trash(at) is .Some(home) && same(home, path) { return }
+    let t = try { TrashDir.open(path)? } catch { std.os.Errno { .. } => return }
+    defer TrashDir.close(move t)
+    if !t.entries(false).is_empty() { return }
+    unregister(at, path)
+    let _ = try { t.dir.unlink_at(TRASH, 0)?; true } catch { std.os.Errno { .. } => false }
+    for e in t.entries(true) { if !e.is_dir && apple_double(e.name) { let _ = try { t.dir.unlink_at_bytes(e.name, 0)?; true } catch { std.os.Errno { .. } => false } } }
+    let gone = try { std.os.rmdir_bytes(path)?; true } catch { std.os.Errno { .. } => !there(path) }
+    if gone { return }
+    // something was moved in just now: keep it a trash folder
+    let _ = try { register(at, path)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { make_marker(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Delete `list` (entries of trash folders), big files first, unlocking read-only folders when
+/// needed, and say how far each got. With `count`, reports `Freed`.
+pub fn free(
+    list: Vec<Doomed>, count: bool, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) -> Vec<State> needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys } {
+    let states: Vec<State> = [State.Open for _ in 0..list.len()]
+    let how = How { gone_ok: true, count, big_only: false }
+    for attempt in 0..3 {
+        let left = [i for i in 0..list.len() if !(states[i] is .Gone)]
+        if left.is_empty() || leave.with({ l => l.load(.SeqCst) }) { break }
+        let todo = [list[i].clone() for i in left]
+        if attempt == 0 {
+            let _ = remove(todo, How { big_only: true, ..how }, turns, leave, out)
+        } else {
+            for d in todo { unlock(d.dir, d.name) }
+        }
+        let now = remove(todo, how, turns, leave, out)
+        for k in 0..left.len() { states[left[k]] = now[k].clone() }
+    }
+    states
+}
+
+/// Make directory `name` in `dir`, and every directory below it, writable again so its entries
+/// can be unlinked. Only directories are touched (never files: they may have other hard links),
+/// and symlinks are not followed.
+priv fn unlock(dir: i32, name: [u8]) needs { std.os.Libc, BulkSys, ModeSys } {
+    let opened: Option<std.os.DirFd> = try { .Some(open_in(dir, name)?) } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EACCES { return }
+            // a directory we may not read (a file gives another error)
+            open_up(dir, name)
+            try { .Some(open_in(dir, name)?) } catch { std.os.Errno { .. } => .None }
+        },
+    }
+    let .Some(fd) = move opened else { return }
+    defer std.os.DirFd.close_quiet(move fd)
+    let st = try { fd.fstatat(".", 0)? } catch { std.os.Errno { .. } => return }
+    let _ = try { std.os.fchmod(fd.raw_fd(), (std.sys.stat_mode(st).to_u32() & 0o7777) | 0o700)?; true } catch { std.os.Errno { .. } => false }
+    let below: Vec<Vec<u8>> = subfolders(fd)
+    for n in below { unlock(fd.raw_fd(), n) }
+}
+
+priv fn open_up(dir: i32, name: [u8]) needs { ModeSys } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_bytes(name)? } catch { std.Malformed { .. } => return }
+        let _ = try { ModeSys.fchmodat(dir, c, 0o700, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// In a function of its own, so that the big buffer is freed before going deeper.
+priv fn subfolders(dir: std.os.DirFd) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys } {
+    let l = Listing.new()
+    let _ = try { l.read(dir, .Folders)?; true } catch { std.os.Errno { .. } => false }
+    [l.name(n).to_vec() for n in l.dirs]
+}
+
+/// The arguments of the background process: `__reap [-j N] DIR...`
+pub fn reaper(at: Place, dirs: Vec<Vec<u8>>) -> std.sys.Command fails { std.sys.IoError } {
+    let .Some(exe) = at.exe else { fail std.sys.io_of(std.os.ENOENT, "") }
+    let cmd = std.sys.command(exe)
+    cmd.args.push("__reap")
+    if at.threads is .Some(n) { cmd.args.push("-j"); cmd.args.push("$n") }
+    for d in dirs { cmd.args.push(plain_or_hex(d)) }
+    cmd
+}
+
+/// Arguments of a new process have to be UTF-8 here, and a path need not be.
+priv const HEX: str = "hex:"
+
+priv fn plain_or_hex(path: [u8]) -> str {
+    let plain: Option<str> = try { .Some(std.text.from_utf8_slice(path)?) } catch { std.Malformed { .. } => .None }
+    if move plain is .Some(p) { return p }
+    let out = HEX
+    for b in path { out.push(hex16(b.to_u64())[14..]) }
+    out
+}
+
+pub fn from_plain_or_hex(arg: [u8]) -> Vec<u8> {
+    if arg.len() < HEX.len() || !same(arg[0..HEX.len()], HEX) { return arg.to_vec() }
+    let out: Vec<u8> = []
+    let i = HEX.len()
+    while i + 1 < arg.len() { out.push(nibble(arg[i]) * 16 + nibble(arg[i + 1])); i += 2 }
+    out
+}
+
+priv fn nibble(c: u8) -> u8 { if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= '0' && c <= '9' { c - '0' } else { 0 } }
+
+/// Start a detached process that empties the trash folders `dirs` and outlives this one.
+pub fn spawn_reaper(at: Place, dirs: Vec<Vec<u8>>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(reaper(at, dirs)?, .{
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            std.sys.IoChild.abort(move child)
+            fail error
+        },
+    }
+}
+
+/// Finish what an earlier run left (e.g. after a reboot), in every trash folder we know of, and
+/// say so when an earlier attempt could not free some of it.
+pub fn resume_leftovers(at: Place) needs { std.os.Libc, BulkSys, std.sys.Process, std.sys.Stdio } {
+    let known: Vec<Vec<u8>> = []
+    if home_trash(at) is .Some(home) { known.push(home) }
+    if at.cache is .Some(cache) {
+        for file in paths_in(join(cache, "trashes")) {
+            let .Some(path) = read_file(file) else { continue }
+            // Forget it when it is gone, but not when its whole disk is not mounted.
+            if !there(path) && parent(path) is .Some(up) && there(up) { std.os.unlink_bytes_quiet(file); continue }
+            known.push(path)
+        }
+    }
+    let left: Vec<Vec<u8>> = []
+    for path in known {
+        let t = try { TrashDir.open(path)? } catch { std.os.Errno { .. } => continue }
+        let empty = t.entries(false).is_empty()
+        if !empty {
+            for line in t.note().lines() {
+                if !line.starts_with(STUCK) { continue }
+                std.sys.Stdio.eprintln("varney: some deleted folders in ${text(path)} still take up space (${line[STUCK.len()..]}); trying again")
+                break
+            }
+            // One background process per trash folder is enough.
+            if t.nobody_empties() { left.push(path.clone()) }
+        }
+        TrashDir.close(move t)
+        if empty { tidy(at, path) }
+    }
+    if left.is_empty() { return }
+    try { spawn_reaper(at, left)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("varney: could not start freeing the space of deleted folders: ${io_reason(kind)}"),
+    }
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code } => reason(code),
+        .NotFound => reason(std.os.ENOENT),
+        .Denied => reason(std.os.EACCES),
+        _ => "it could not be started",
+    }
+}
+
+priv fn TrashDir.nobody_empties(t: TrashDir) -> bool needs { std.os.Libc } {
+    let fd = try { marker(t.dir, std.os.O_RDONLY)? } catch { std.os.Errno { .. } => return false }
+    defer close_file(move fd)
+    lock(fd.borrow().raw_fd())
+}
+
+/// The background process: empty the trash folders `dirs`. Returns the exit code.
+pub fn reap(at: Place, dirs: Vec<Vec<u8>>, turns: std.sync.Shared<Turns>) -> u8
+    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys } {
+    let code: u8 = 0
+    for d in dirs { if !reap_one(at, d, turns) { code = 1 } }
+    code
+}
+
+priv fn reap_one(at: Place, path: [u8], turns: std.sync.Shared<Turns>) -> bool
+    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys } {
+    let first = try { TrashDir.open(path)? } catch { std.os.Errno { .. } => return true }
+    let held: Option<std.os.Fd> = try { .Some(marker(first.dir, std.os.O_RDONLY)?) } catch { std.os.Errno { .. } => .None }
+    TrashDir.close(move first)
+    let .Some(fd) = move held else { return true }
+    defer close_file(move fd)
+    // One at a time; the other may be about to finish, so wait for our turn.
+    let _ = try { std.os.flock(fd, .Exclusive)?; true } catch { std.os.Errno { .. } => false }
+    // It may have removed the folder, and a new one may be there by now.
+    let t = try { TrashDir.open(path)? } catch { std.os.Errno { .. } => return true }
+    let stuck = t.empty(turns)
+    // The next run tells the user when space could not be freed.
+    let note = NOTE
+    if stuck is .Some(why) { note.push(STUCK); note.push(why.replace("\n", " ")); note.push("\n") }
+    let _ = try { t.set_note(note)?; true } catch { std.os.Errno { .. } => false }
+    TrashDir.close(move t)
+    tidy(at, path)
+    stuck is .None
+}
+
+/// Delete everything in `t` until nothing is left that is ours to delete, or say what is in the way.
+pub fn TrashDir.empty(t: TrashDir, turns: std.sync.Shared<Turns>) -> Option<str>
+    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys } {
+    let stuck: Option<str> = .None
+    let nobody: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let out = nobody.sink()
+    let leave = std.sync.Shared.new_atomic<bool>(false)
+    while stuck is .None && t.is_marked() {
+        let mine: Vec<Doomed> = []
+        let locks = Vec.new_linear<std.os.DirFd>()
+        for e in t.entries(false) {
+            let path = join(t.path, e.name)
+            if !e.is_dir {
+                try { t.dir.unlink_at_bytes(e.name, 0)? } catch {
+                    std.os.Errno { code } => {
+                        if code != std.os.ENOENT && stuck is .None { stuck = .Some("${text(path)}: ${reason(code)}") }
+                    },
+                }
+                continue
+            }
+            let fd: Option<std.os.DirFd> = try { .Some(t.dir.open_dir_at_nofollow_bytes(e.name)?) }
+                catch { std.os.Errno { .. } => .None } // cannot be opened, so nobody else holds it either
+            if move fd is .Some(f) {
+                let ours = lock(f.raw_fd())
+                locks.push_linear(move f)
+                if !ours { continue } // another varney is emptying it
+            }
+            mine.push(Doomed { id: 0, dir: t.dir.raw_fd(), name: e.name.clone(), path: move path })
+        }
+        let states = free(mine, false, turns, leave, out)
+        locks.drain_with { move f => std.os.DirFd.close_quiet(move f) }
+        if mine.is_empty() { break }
+        for i in 0..mine.len() {
+            if states[i] is .Failed(why) && stuck is .None { stuck = .Some("${text(mine[i].path)}: $why") }
+        }
+    }
+    std.sync.Shared.release_atomic(move leave)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move nobody)
+    stuck
+}

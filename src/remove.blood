@@ -1,0 +1,256 @@
+/// Deletes whole folders on several threads: unlinks the files of a directory, then its
+/// subdirectories, then the directory itself.
+///
+/// Everything happens relative to open directories, opened with O_NOFOLLOW, so swapping a folder
+/// on the way there cannot redirect it. Symlinks are unlinked, never followed.
+namespace varney
+
+/// A folder to delete: its name in an open directory, which the caller keeps open.
+pub struct Doomed {
+    /// what the caller calls it, in events
+    id: u64,
+    dir: i32,
+    name: Vec<u8>,
+    /// where it is, for messages
+    path: Vec<u8>,
+}
+
+/// How far a folder got. `Open`: some of it is left, because the user left first.
+@derive(Eq)
+pub enum State { Open, Gone, Failed(str) }
+
+@derive(Copy)
+pub struct How {
+    /// Something already being gone is fine (trash: another varney may be helping).
+    gone_ok: bool,
+    /// Report the bytes of the files that were deleted.
+    count: bool,
+    /// Only unlink the big files. In real installs half of the bytes sit in well under 1 % of the
+    /// files, so this gives most of the space back long before every small file is unlinked.
+    /// Errors are left to the full pass.
+    big_only: bool,
+}
+
+/// Files at least this big go first when the trash is emptied.
+priv const BIG_FILE: u64 = 262_144
+
+/// One directory being deleted. It is removed once all of its children are gone.
+priv struct Node {
+    /// the number of the doomed folder it is part of
+    tree: u64,
+    /// The open folder that contains it, and its name there. The folder stays open as long as
+    /// `up` has children, or is the caller's.
+    dir: i32,
+    name: Vec<u8>,
+    /// itself, once opened
+    fd: i32,
+    /// children still being deleted, + 1 for its own files
+    pending: u64,
+    /// the number of the node above it
+    up: Option<u64>,
+}
+
+/// The directories that are not gone yet, by number. Numbers are used again.
+priv struct Nodes { all: Vec<Node>, free: Vec<u64> }
+
+priv fn Nodes.add(mut n: Nodes, move node: Node) -> u64 {
+    if last_of(mut n.free) is .Some(i) { n.all[i] = move node; return i }
+    n.all.push(move node)
+    n.all.len() - 1
+}
+
+/// Take the last one.
+priv fn last_of(mut v: Vec<u64>) -> Option<u64> { try { .Some(v.pop()?) } catch { NotFound { .. } => .None } }
+
+priv struct Removal {
+    nodes: std.sync.Mutex<Nodes>,
+    queue: std.sync.Channel<u64>,
+    pending: std.sync.Atomic<u64>,
+    idle: std.sync.Atomic<u32>,
+    how: How,
+    /// by the number of a doomed folder: its id, and the turns it takes
+    ids: Vec<u64>,
+    disks: Vec<u64>,
+    turns: std.sync.Shared<Turns>,
+    states: std.sync.Mutex<Vec<State>>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>,
+    out: std.sync.Sink<Event>,
+}
+
+/// Delete the folders of `list`, all at once, and say how far each got. Reports `Freed`, and
+/// `Deleted` for each that is gone. Setting `leave` stops it at the next file.
+pub fn remove(
+    list: Vec<Doomed>, how: How, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) -> Vec<State> needs { std.sys.Threads, std.os.Libc, BulkSys } {
+    if list.is_empty() { return [] }
+    let limit = turns.with { t => t.limit }
+    let disks: Vec<u64> = []
+    for d in list { let device = device_of(d.dir); disks.push(turns.with { t => t.disk(device) }) }
+    let nodes = Nodes { all: [], free: [] }
+    let queue: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    for i in 0..list.len() {
+        let _ = queue.send(nodes.add(Node { tree: i, dir: list[i].dir, name: list[i].name.clone(), fd: -1, pending: 1, up: .None }))
+    }
+    let shared = std.sync.Shared.new(Removal {
+        nodes: std.sync.Mutex.new<Nodes>(move nodes),
+        queue: move queue,
+        pending: std.sync.Atomic.new<u64>(list.len()),
+        idle: std.sync.Atomic.new<u32>(0u32),
+        how,
+        ids: [d.id for d in list],
+        disks: move disks,
+        turns: turns.share(),
+        states: std.sync.Mutex.new<Vec<State>>([State.Open for _ in 0..list.len()]),
+        leave: leave.share(),
+        out: out.share(),
+    })
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..limit {
+        match std.sys.Thread.spawn(shared.share(), { move r => help(move r) }) {
+            .Ok(t) => threads.push_linear(move t),
+            // too many threads already: this one does the work
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; help(move arg); break },
+        }
+    }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    let states = shared.with { r => r.states.with { mut s => std.mem.take(mut s) } }
+    drop_removal(move shared)
+    states
+}
+
+priv fn drop_removal(move r: std.sync.Shared<Removal>) {
+    std.sync.Shared.release_with(move r) { move r =>
+        let Removal { nodes, queue, turns, states, leave, out, .. } = move r
+        let _ = std.sync.Mutex.into_inner(move nodes)
+        std.sync.Channel.release(move queue)
+        std.sync.Shared.release(move turns)
+        let _ = std.sync.Mutex.into_inner(move states)
+        std.sync.Shared.release_atomic(move leave)
+        std.sync.Sink.release(move out)
+    }
+}
+
+priv fn help(move shared: std.sync.Shared<Removal>) needs { std.os.Libc, BulkSys } {
+    shared.with { r => r.work() }
+    drop_removal(move shared)
+}
+
+priv fn Removal.leaving(r: Removal) -> bool { r.leave.with { l => l.load(.Relaxed) } }
+
+priv fn Removal.work(r: Removal) needs { std.os.Libc, BulkSys } {
+    let list = Listing.new()
+    let local: Vec<u64> = []
+    while true {
+        let .Some(node) = r.next(mut local) else { break }
+        if !r.leaving() {
+            let (tree, dir, name) = r.nodes.with { mut n => (n.all[node].tree, n.all[node].dir, n.all[node].name.clone()) }
+            let disk = r.disks[tree]
+            r.turns.with { t => t.take(disk) }
+            r.clear(node, tree, dir, name, mut list, mut local)
+            r.turns.with { t => t.give_back(disk) }
+        }
+        r.finish(node)
+        if r.pending.fetch_sub(1, .SeqCst) == 1 { r.queue.close() }
+        if local.len() > 1 && r.idle.load(.Relaxed) > 0 {
+            // the oldest half: the biggest subtrees
+            let away = local.len() / 2
+            for i in 0..away { let _ = r.queue.send(local[i]) }
+            local = local[away..].to_vec()
+        }
+    }
+}
+
+priv fn Removal.next(r: Removal, mut local: Vec<u64>) -> Option<u64> {
+    if last_of(mut local) is .Some(n) { return .Some(n) }
+    let _ = r.idle.fetch_add(1, .SeqCst)
+    let got: Option<u64> = try { .Some(r.queue.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+    let _ = r.idle.fetch_sub(1, .SeqCst)
+    got
+}
+
+/// Unlink the files of one directory, and line up its subdirectories.
+priv fn Removal.clear(
+    r: Removal, node: u64, tree: u64, dir: i32, name: [u8], mut list: Listing, mut local: Vec<u64>,
+) needs { std.os.Libc, BulkSys } {
+    let fd = try { open_in(dir, name)? } catch { std.os.Errno { code } => { r.failed(tree, name, code); return } }
+    let sizes = r.how.count || r.how.big_only
+    try { list.read(fd, if sizes { .Sizes } else { .Files })? } catch { std.os.Errno { code } => r.failed(tree, name, code) }
+    let freed: u64 = 0
+    for f in list.files {
+        if r.how.big_only && f.bytes < BIG_FILE { continue }
+        if r.leaving() { break }
+        try { fd.unlink_at_bytes(list.name(f), 0)?; freed += f.bytes }
+            catch { std.os.Errno { code } => r.failed(tree, list.name(f), code) }
+    }
+    if r.how.count && freed > 0 { tell(r.out, .Freed { id: r.ids[tree], bytes: freed }) }
+    let itself = std.os.DirFd.into_raw(move fd) // `finish` closes it
+    let _ = r.pending.fetch_add(list.dirs.len(), .SeqCst)
+    r.nodes.with { mut n =>
+        n.all[node].fd = itself
+        n.all[node].pending += list.dirs.len()
+        for d in list.dirs {
+            local.push(n.add(Node { tree, dir: itself, name: list.name(d).to_vec(), fd: -1, pending: 1, up: .Some(node) }))
+        }
+    }
+}
+
+/// One part of `node` is done. When it was the last, the directory goes, and that was a part of
+/// the one above it.
+priv fn Removal.finish(r: Removal, node: u64) needs { std.os.Libc } {
+    let at: Option<u64> = .Some(node)
+    while true {
+        let .Some(i) = at else { return }
+        let last: Option<Node> = r.nodes.with { mut n =>
+            n.all[i].pending -= 1
+            if n.all[i].pending > 0 { return .None }
+            n.free.push(i)
+            Option.Some(n.all[i].clone())
+        }
+        let .Some(n) = last else { return }
+        r.remove_empty(n)
+        at = n.up
+    }
+}
+
+priv fn Removal.remove_empty(r: Removal, n: Node) needs { std.os.Libc } {
+    if n.fd >= 0 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(n.fd)) }
+    if r.leaving() { return }
+    if !r.how.big_only {
+        try { unlink_in(n.dir, n.name, std.os.AT_REMOVEDIR)? }
+            catch { std.os.Errno { code } => r.failed(n.tree, n.name, code) }
+    }
+    if n.up is .Some(_) { return }
+    let gone = r.states.with { mut s =>
+        if s[n.tree] is .Open { s[n.tree] = .Gone }
+        s[n.tree] is .Gone
+    }
+    if gone && !r.how.big_only { tell(r.out, .Deleted { id: r.ids[n.tree], trouble: .None }) }
+}
+
+/// The first thing that went wrong in a tree is the one that is told.
+priv fn Removal.failed(r: Removal, tree: u64, what: [u8], code: i32) {
+    if r.how.big_only || (r.how.gone_ok && code == std.os.ENOENT) { return }
+    r.states.with { mut s => if s[tree] is .Open { s[tree] = .Failed("${text(what)}: ${reason(code)}") } }
+}
+
+priv fn device_of(dir: i32) -> u64 needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(dir)
+    let device: u64 = try { std.sys.stat_dev(d.fstatat(".", 0)?) } catch { std.os.Errno { .. } => 0 } // unknown disks share one
+    let _ = std.os.DirFd.into_raw(move d)
+    device
+}
+
+/// "Is it a real directory, not a symlink?" and the open are one system call, so nothing can be
+/// swapped in between.
+pub fn open_in(dir: i32, name: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.from_raw(dir)
+    defer { let _ = std.os.DirFd.into_raw(move d) }
+    d.open_dir_at_nofollow_bytes(name)?
+}
+
+pub fn unlink_in(dir: i32, name: [u8], flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.from_raw(dir)
+    defer { let _ = std.os.DirFd.into_raw(move d) }
+    d.unlink_at_bytes(name, flags)?
+}

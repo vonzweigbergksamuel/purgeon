@@ -2,82 +2,34 @@
 """Parity tests: npkill 1.0 is the oracle. Each test builds a fixture, runs npkill and varney
 on it, and compares what they report and delete. The same tests as purgeon's tests/parity.rs.
 
-usage: tests/parity.py VARNEY
+usage: tests/parity.py PROGRAM [TEST_NAME...]
 npkill is taken from $PURGEON_NPKILL or PATH; without it the tests fail."""
-import io, json, os, shutil, subprocess, sys, tempfile, unittest
-from concurrent.futures import ThreadPoolExecutor
+import os, shutil, sys, unittest
 
-VARNEY = os.path.abspath(sys.argv.pop(1)) if len(sys.argv) > 1 else sys.exit(__doc__)
+from harness import PROGRAM, Case, du, listing, main, parse
+
 NPKILL = os.environ.get("PURGEON_NPKILL") or shutil.which("npkill")
 if not NPKILL:
     sys.exit("npkill not found: npm install --global --ignore-scripts npkill@1.0.0")
 
 
-def du(path):
-    """Allocated bytes of the files below `path`, and the number of folders below it."""
-    size = folders = 0
-    for e in os.scandir(path):
-        if e.is_dir(follow_symlinks=False):
-            s, f = du(e.path)
-            size, folders = size + s, folders + f + 1
-        else:
-            size += e.stat(follow_symlinks=False).st_blocks * 512
-    return size, folders
-
-
-def listing(root):
-    return sorted(
-        os.path.relpath(os.path.join(d, n), root) for d, ds, fs in os.walk(root) for n in ds + fs
-    )
-
-
-class Parity(unittest.TestCase):
-    maxDiff = None
-
+class Parity(Case):
     def setUp(self):
-        """Everything happens in a fresh folder, and HOME and the cache are inside it too."""
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix="varney-parity-"))
-        open(os.path.join(self.root, ".purgeon-fixture"), "w").close()
-        self.addCleanup(self.remove)
-        self.work, self.home, self.sandbox = (os.path.join(self.root, d) for d in ("work", "home", "np-cwd"))
-        for d in (self.work, self.home, self.sandbox):
-            os.mkdir(d)
-
-    def remove(self):
-        if os.path.isfile(os.path.join(self.root, ".purgeon-fixture")):
-            shutil.rmtree(self.root)
-
-    def p(self, rel):
-        return os.path.join(self.work, rel)
-
-    def dir(self, *rels):
-        for rel in rels:
-            os.makedirs(self.p(rel), exist_ok=True)
-
-    def file(self, rel, size=2):
-        os.makedirs(os.path.dirname(self.p(rel)), exist_ok=True)
-        with open(self.p(rel), "wb") as f:
-            f.write(b"x" * size)
-
-    def project(self, rel, packages=1, files=1):
-        self.file(f"{rel}/package.json", 20)
-        for k in range(packages):
-            for f in range(files):
-                self.file(f"{rel}/node_modules/pkg{k}/lib/f{f}.js", 1000 + f * 37)
-        self.file(f"{rel}/node_modules/.package-lock.json", 50)
+        self.fixture = fx = self.fx("parity")
+        self.work, self.home = fx.work, fx.home
+        self.p, self.dir, self.file, self.project = fx.p, fx.dir, fx.file, fx.project
 
     def run_tool(self, args):
-        # In the sandbox there is no .npkillrc, and npkill's log files stay in the fixture.
-        env = dict(os.environ, HOME=self.home, TMPDIR=self.sandbox, XDG_CACHE_HOME=os.path.join(self.home, "cache"))
-        out = subprocess.run(args, cwd=self.sandbox, env=env, capture_output=True, text=True)
+        # In `tmp` there is no .npkillrc, and npkill's log files stay in the fixture.
+        out = self.fixture.command(args, cwd=self.fixture.tmp)
         self.assertEqual(out.returncode, 0, out.stderr)
-        return json.loads(out.stdout)
+        return parse(out.stdout)
 
     def npkill(self, root, *args):
         return self.run_tool([NPKILL, "-d", root, *args, "--json"])
 
     def varney(self, command, root, *args):
-        return self.run_tool([VARNEY, command, root, *args, "--json", "--npkill-format"])
+        return self.run_tool([PROGRAM, command, root, *args, "--json", "--npkill-format"])
 
     def compare(self, *args, root=None):
         """The same folders and the same flags; each tool's sizes follow its own formula."""
@@ -185,9 +137,6 @@ class Parity(unittest.TestCase):
                     lambda d: d["results"][0]["riskAnalysis"]):
             self.assertEqual(*(sorted(get(d)) for d in docs))
 
-    # Deleting is not ported yet. When it is, this test passes, and then the run fails until
-    # the next line is taken away.
-    @unittest.expectedFailure
     def test_delete_all_same_result(self):
         trees = [self.p("for-npkill"), self.p("for-varney")]
         for t in trees:
@@ -211,17 +160,5 @@ class Parity(unittest.TestCase):
         self.assertNotIn("p1/node_modules", listing(trees[1]))
 
 
-def run(test):
-    out = io.StringIO()
-    result = unittest.TextTestRunner(out, verbosity=0).run(test)
-    state = "expected failure" if result.expectedFailures else "ok" if result.wasSuccessful() else "FAILED"
-    return result.wasSuccessful(), f"{test.id().split('.')[-1]}: {state}", out.getvalue()
-
-
 if __name__ == "__main__":
-    # npkill takes seconds per run, so the tests run side by side, each in its own folder.
-    with ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(run, unittest.defaultTestLoader.loadTestsFromTestCase(Parity)))
-    for ok, line, details in results:
-        print(line if ok else f"{line}\n{details}")
-    sys.exit(not all(ok for ok, _, _ in results))
+    main(Parity)

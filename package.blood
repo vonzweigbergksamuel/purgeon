@@ -3,5 +3,5 @@ Package {
     version: "0.2.0"
     src: "src"
     entry: "varney.main"
-    ffi: Ffi { symbols: ["getattrlistbulk"] }
+    ffi: Ffi { symbols: ["getattrlistbulk", "fchmodat", "signal", "realpath", "getrlimit", "setrlimit"] }
 }

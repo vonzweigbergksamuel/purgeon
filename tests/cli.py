@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""Black-box tests of the program: the command line, the JSON, every rule for deleting, the
+background process, Ctrl-C and the TUI. The same tests as purgeon's tests/cli.rs.
+
+usage: tests/cli.py PROGRAM [TEST_NAME...]"""
+import os, shlex, shutil, signal, subprocess, tempfile, time, unittest
+
+from harness import (
+    LINUX, MACOS, PROGRAM, WAIT, Case, Term, du_files, exists, main, parse, paths, read, trash_entries,
+    wait_gone, wait_trash_empty, wait_until, write,
+)
+
+MODES = (), ("--background",)
+
+
+def order(j):
+    return [r["path"] for r in j["results"]]
+
+
+class Cli(Case):
+
+    # ───────────── finding ─────────────
+
+    def test_finds_node_modules_and_reports_exact_du_size(self):
+        fx = self.fx("find")
+        a = fx.project("a", 5, 7)
+        b = fx.project("deep/er/b", 3, 4)
+        j, code = fx.json("scan", "-t", "node_modules")
+        self.assertEqual(code, 0)
+        self.assertEqual(paths(j["results"]), [a, b])
+        for r in j["results"]:
+            self.number(r["bytes"], du_files(r["path"]), f"size of {r['path']}")
+        self.number(j["total_bytes"], du_files(a) + du_files(b))
+
+    def test_does_not_report_nested_targets(self):
+        fx = self.fx("nested")
+        nm = fx.project("a", 2, 2)
+        fx.file("a/node_modules/pkg0/node_modules/inner/index.js", 10)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.assertEqual(paths(j["results"]), [nm])
+        # … but the nested one is counted in the parent's size
+        self.number(j["results"][0]["bytes"], du_files(nm))
+
+    def test_empty_tree_gives_empty_result(self):
+        fx = self.fx("empty")
+        j, code = fx.json("scan")
+        self.assertEqual(code, 0)
+        self.number(j["count"], 0)
+        self.assertEqual(j["results"], [])
+
+    def test_many_projects_are_all_found_with_correct_sizes(self):
+        fx = self.fx("many")
+        want = sorted(fx.project(f"g{i % 7}/p{i}", 3, 3) for i in range(60))
+        for threads in ("1", "3", "16"):
+            j, _ = fx.json("scan", "-t", "node_modules", "-j", threads)
+            self.assertEqual(paths(j["results"]), want, f"threads={threads}")
+            self.number(j["total_bytes"], sum(map(du_files, want)), f"threads={threads}")
+
+    def test_multiple_targets_and_shortcut(self):
+        fx = self.fx("targets")
+        nm = fx.project("web", 1, 1)
+        fx.file("web/turbo.json", 2)  # npkill rule: .turbo only next to turbo.json(c)
+        turbo = fx.dir("web/.turbo")
+        next_ = fx.dir("web/.next")
+        j, _ = fx.json("scan", "-t", ".turbo,.next")
+        self.assertEqual(paths(j["results"]), sorted([turbo, next_]))
+        j, _ = fx.json("scan", "--node-modules")
+        self.assertEqual(paths(j["results"]), [nm])
+        j, _ = fx.json("scan")  # the default profile, node, has all three
+        self.number(j["count"], 3)
+
+    def test_profiles_and_marker_files(self):
+        fx = self.fx("profiles")
+        fx.dir("rs/target/release")
+        fx.file("rs/Cargo.toml", 5)
+        fx.dir("notrust/target/x")  # no Cargo.toml: must not match
+        pyc = fx.dir("py/__pycache__")
+        j, _ = fx.json("scan", "-p", "rust,python")
+        self.assertEqual(paths(j["results"]), sorted([fx.p("rs/target"), pyc]))
+        self.assertEqual(fx.run("scan", "-p", "nope").returncode, 2)
+
+    def test_contains_rules_dotnet_and_vite(self):
+        fx = self.fx("contains")
+        obj = fx.dir("app/obj")
+        fx.file("app/obj/project.assets.json", 5)
+        fx.dir("other/obj/x")  # no project.assets.json inside: not a build folder
+        j, _ = fx.json("scan", "-p", "dotnet")
+        self.assertEqual(paths(j["results"]), [obj])
+        fx.dir("web/.vite/deps")
+        fx.dir("web2/.vite/other")
+        j, _ = fx.json("scan", "-t", ".vite", "-p", "node")  # last wins: node profile
+        self.assertIn(fx.p("web/.vite"), paths(j["results"]))
+        self.assertFalse([p for p in paths(j["results"]) if "web2" in p])
+
+    def test_failed_candidate_is_scanned_as_a_normal_folder(self):
+        # npkill R21: `coverage` without a coverage file is entered like any folder
+        fx = self.fx("r21")
+        inner = fx.project("coverage/x", 1, 1)
+        j, _ = fx.json("scan")
+        self.assertEqual(paths(j["results"]), [inner])
+
+    def test_symlinks_are_never_followed_or_reported(self):
+        fx = self.fx("symlink")
+        real = fx.project("real", 1, 1)
+        outside = self.fx("symlink-outside")
+        out_nm = outside.project("x", 1, 1)
+        os.symlink(outside.p("x"), fx.p("link-to-outside"))  # dir symlink: not followed
+        fx.dir("proj")
+        os.symlink(out_nm, fx.p("proj/node_modules"))  # a symlink *named* node_modules
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.assertEqual(paths(j["results"]), [real])
+
+    def test_excludes_hidden_and_default_ignores(self):
+        fx = self.fx("exclude")
+        a = fx.project("a", 1, 1)
+        b = fx.project("skipme/b", 1, 1)
+        h = fx.project(".hidden/c", 1, 1)
+        g = fx.project("repo/.git/d", 1, 1)
+        j, _ = fx.json("scan", "-t", "node_modules", "-E", "skipme")
+        self.assertEqual(paths(j["results"]), sorted([a, h]))
+        j, _ = fx.json("scan", "-t", "node_modules", "-x")
+        self.assertEqual(paths(j["results"]), sorted([a, b]))
+        j, _ = fx.json("scan", "-t", "node_modules", "--no-ignore-default")
+        self.assertIn(g, paths(j["results"]))
+
+    def test_sensitive_paths_hidden_unless_included(self):
+        fx = self.fx("sensitive")
+        ok = fx.project("code/a", 1, 1)
+        app = fx.project("Thing.app/Contents/Resources/app", 1, 1)
+        ext = fx.project("editor/extensions/foo", 1, 1)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.assertEqual(paths(j["results"]), [ok])
+        j, _ = fx.json("scan", "-t", "node_modules", "--include-sensitive")
+        self.assertIn(app, paths(j["results"]))
+        self.assertIn(ext, paths(j["results"]))
+        for r in j["results"]:
+            self.assertIs(r["risky"], r["path"] != ok, r["path"])
+
+    def test_home_library_is_skipped(self):
+        fx = self.fx("library")
+        fx.dir(f"{fx.home}/Library/Application Support/x/node_modules/a", f"{fx.home}/code/p/node_modules/a")
+        j, _ = fx.json("scan", "-t", "node_modules", cwd=fx.home)
+        self.assertEqual(paths(j["results"]), [f"{fx.home}/code/p/node_modules"])
+
+    def test_unreadable_directories_do_not_break_the_scan(self):
+        fx = self.fx("perm")
+        a = fx.project("a", 1, 1)
+        locked = fx.dir("locked")
+        fx.project("locked/b", 1, 1)
+        os.chmod(locked, 0o000)
+        try:
+            j, code = fx.json("scan", "-t", "node_modules")
+        finally:
+            os.chmod(locked, 0o755)
+        self.assertEqual(code, 0)
+        self.assertIn(a, paths(j["results"]))
+
+    def test_weird_names_are_valid_json(self):
+        fx = self.fx("names")
+        p = fx.project('spaces and "quotes" \\ ünïcødé 🚀/x', 1, 1)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.assertEqual(paths(j["results"]), [p])
+
+    # ───────────── filters, sorting, output ─────────────
+
+    def test_sort_min_size_limit(self):
+        fx = self.fx("sort")
+        small = fx.project("small", 1, 1)
+        big = fx.project("big", 10, 10)
+        mid = fx.project("mid", 4, 4)
+        j, _ = fx.json("scan", "-t", "node_modules", "-s", "size")
+        self.assertEqual(order(j), [big, mid, small])
+        j, _ = fx.json("scan", "-t", "node_modules", "-s", "path")
+        self.assertEqual(order(j), [big, mid, small])  # big < mid < small alphabetically too
+        j, _ = fx.json("scan", "-t", "node_modules", "--limit", "1")
+        self.assertEqual(paths(j["results"]), [big])
+        j, _ = fx.json("scan", "-t", "node_modules", "--min-size", str(du_files(mid)))
+        self.assertEqual(paths(j["results"]), sorted([big, mid]))
+
+    def test_min_size_units(self):
+        fx = self.fx("units")
+        fx.project("a", 1, 1)
+        for arg, n in (("1KB", 1), ("100MB", 0), ("0.5k", 1), ("1GiB", 0)):
+            j, _ = fx.json("scan", "-t", "node_modules", "--min-size", arg)
+            self.number(j["count"], n, arg)
+        self.assertEqual(fx.run("scan", "--min-size", "lots").returncode, 2)
+
+    def test_older_than_and_age_sort(self):
+        fx = self.fx("age")
+        old = fx.project("old", 1, 1)
+        fx.project("new", 1, 1)
+        subprocess.run(["touch", "-t", "202501010000", fx.p("old"), fx.p("old/package.json")], check=True)
+        j, _ = fx.json("scan", "-t", "node_modules", "--older-than", "90")
+        self.assertEqual(paths(j["results"]), [old])
+        self.assertIs(type(j["results"][0]["age_days"]), int)
+        self.assertGreaterEqual(j["results"][0]["age_days"], 90)
+        j, _ = fx.json("scan", "-t", "node_modules", "-s", "age")
+        self.assertEqual(order(j)[0], old)
+
+    def test_json_schema_scan(self):
+        fx = self.fx("schema")
+        fx.project("a", 1, 1)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        for k in ("root", "target", "count", "total_bytes", "total", "elapsed_ms", "index", "results"):
+            self.assertIn(k, j)
+        # first run: a full walk that writes an index (macOS), or no index at all (Linux)
+        self.assertEqual(j["index"], "full" if MACOS else "off")
+        j, _ = fx.json("scan", "-t", "node_modules", "--no-index")
+        self.assertEqual(j["index"], "off")
+        r = j["results"][0]
+        for k in ("path", "target", "bytes", "size", "risky", "project_mtime", "age_days"):
+            self.assertIn(k, r)
+        self.assertEqual(r["target"], "node_modules")
+
+    def test_ndjson_streams_one_valid_object_per_line(self):
+        fx = self.fx("ndjson")
+        for i in range(5):
+            fx.project(f"p{i}", 1, 1)
+        out = fx.run("scan", "-t", "node_modules", "--ndjson")
+        lines = [parse(line) for line in out.stdout.splitlines()]
+        self.assertEqual([line["event"] for line in lines], ["result"] * 5 + ["done"])
+        self.number(lines[5]["count"], 5)
+
+    def test_text_output_when_not_a_tty(self):
+        fx = self.fx("text")
+        a = fx.project("a", 1, 1)
+        out = fx.run()  # no subcommand + no TTY → scan as text, never the TUI
+        self.assertEqual(out.returncode, 0)
+        self.assertIn(os.fsencode(a), out.stdout)
+
+    def test_bad_usage_exits_2(self):
+        fx = self.fx("usage")
+        for args in (["--nope"], ["scan", "a", "b"], ["delete"], ["scan", "-j", "0"], ["scan", "/does/not/exist"]):
+            self.assertEqual(fx.run(*args).returncode, 2, args)
+        self.assertEqual(fx.run("--help").returncode, 0)
+        self.assertEqual(fx.run("--version").returncode, 0)
+
+    # ───────────── deleting ─────────────
+
+    def test_delete_removes_exactly_the_given_folder(self):
+        fx = self.fx("del")
+        a = fx.project("a", 3, 3)
+        b = fx.project("b", 3, 3)
+        size = du_files(a)
+        j, code = fx.json("delete", a)
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(a))
+        self.assertTrue(exists(b) and exists(fx.p("a/package.json")))
+        self.number(j["freed_bytes"], size)
+        self.assertEqual(paths(j["deleted"]), [a])
+
+    def test_delete_accepts_relative_paths(self):
+        fx = self.fx("rel")
+        a = fx.project("a", 1, 1)
+        _, code = fx.json("delete", "a/node_modules")
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(a))
+
+    def test_delete_refuses_everything_unsafe(self):
+        fx = self.fx("refuse")
+        src = fx.dir("proj/src")
+        file = fx.file("proj/node_modules_file", 10)
+        notrust = fx.dir("x/target")
+        risky = fx.project("Thing.app/Contents/app", 1, 1)
+        outside = self.fx("refuse-outside")
+        target_out = outside.project("o", 1, 1)
+        fx.dir("y")
+        link = fx.p("y/node_modules")
+        os.symlink(target_out, link)
+        for p, why in (
+            (src, "not one of the targets"),
+            (file, "not a directory"),
+            (fx.p("missing/node_modules"), "cannot access"),
+            (link, "symlink"),
+            (risky, "risky"),
+        ):
+            j, code = fx.json("delete", p)
+            self.assertEqual(code, 1, p)
+            self.assertIn(why, j["refused"][0]["reason"], p)
+        j, _ = fx.json("delete", "-p", "rust", notrust)
+        self.assertIn("Cargo.toml", j["refused"][0]["reason"])
+        for p in (src, file, notrust, risky, target_out):
+            self.assertTrue(exists(p), f"touched: {p}")
+        self.assertTrue(os.path.islink(link))
+
+    def test_force_allows_risky_but_never_symlinks(self):
+        fx = self.fx("force")
+        risky = fx.project("Thing.app/Contents/app", 1, 1)
+        outside = self.fx("force-outside")
+        o = outside.project("o", 1, 1)
+        fx.dir("y")
+        os.symlink(o, fx.p("y/node_modules"))
+        _, code = fx.json("delete", "--force", risky)
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(risky))
+        _, code = fx.json("delete", "--force", fx.p("y/node_modules"))
+        self.assertEqual(code, 1)
+        self.assertTrue(exists(o))
+
+    def test_deleting_never_follows_symlinks_inside_the_folder(self):
+        # The single most important safety property: content reachable through a symlink inside
+        # node_modules must survive, when we wait for the space and when the background
+        # process frees it.
+        for mode in MODES:
+            fx = self.fx("inner-link")
+            nm = fx.project("a", 2, 2)
+            keep = self.fx("inner-link-keep")
+            precious_dir = keep.dir("precious")
+            precious_file = keep.file("precious/data.txt", 100)
+            precious_single = keep.file("single.txt", 100)
+            os.symlink(precious_dir, f"{nm}/linked-dir")
+            os.symlink(precious_dir, f"{nm}/pkg0/lib/linked-dir")
+            os.symlink(precious_single, f"{nm}/pkg1/linked-file")
+            _, code = fx.json("delete", nm, *mode)
+            self.assertEqual(code, 0)
+            self.assertFalse(exists(nm))
+            self.assertTrue(wait_trash_empty(fx.trash), "the trash was not emptied")
+            self.assertTrue(exists(precious_file) and exists(precious_single),
+                            f"symlink target was deleted! {mode}")
+
+    def test_deleting_with_hardlinks_keeps_the_other_link(self):
+        for mode in MODES:
+            fx = self.fx("hardlink")
+            nm = fx.project("a", 1, 1)
+            keep = self.fx("hardlink-keep")
+            original = keep.file("store/file.js", 500)
+            os.link(original, f"{nm}/pkg0/lib/hard.js")
+            _, code = fx.json("delete", nm, *mode)
+            self.assertEqual(code, 0)
+            self.assertTrue(wait_trash_empty(fx.trash), "the trash was not emptied")
+            self.assertEqual(len(read(original)), 500, mode)
+
+    def test_dry_run_deletes_nothing(self):
+        fx = self.fx("dry")
+        a = fx.project("a", 2, 2)
+        j, code = fx.json("delete", "--dry-run", a)
+        self.assertEqual(code, 0)
+        self.assertTrue(exists(a))
+        self.assertEqual(paths(j["would_delete"]), [a])
+        self.assertIs(j["dry_run"], True)
+        j, _ = fx.json("delete-all", "--dry-run", "-t", "node_modules")
+        self.assertTrue(exists(a))
+        self.assertEqual(paths(j["would_delete"]), [a])
+
+    def test_delete_all_needs_yes_and_respects_filters(self):
+        fx = self.fx("delall")
+        small = fx.project("small", 1, 1)
+        big = fx.project("big", 10, 10)
+        risky = fx.project("Thing.app/Contents/app", 1, 1)
+        self.assertEqual(fx.run("delete-all", "-t", "node_modules").returncode, 2)
+        self.assertTrue(exists(small) and exists(big))
+        j, code = fx.json("delete-all", "-y", "-t", "node_modules", "--min-size", str(du_files(big)))
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(big))
+        self.assertTrue(exists(small) and exists(risky))
+        self.assertEqual(paths(j["deleted"]), [big])
+        _, code = fx.json("delete-all", "-y", "-t", "node_modules", "--include-sensitive")
+        self.assertEqual(code, 1)  # the risky one is refused without --force
+        self.assertFalse(exists(small))
+        self.assertTrue(exists(risky))
+
+    @unittest.skipUnless(MACOS, "only macOS lets a normal user make a file undeletable")
+    def test_space_that_cannot_be_freed_is_reported(self):
+        fx = self.fx("stuck")
+
+        def chflags(flag, path):
+            subprocess.run(["chflags", "-R", flag, path], check=True)
+
+        a = fx.project("a", 2, 2)
+        b = fx.project("b", 1, 1)
+        self.addCleanup(chflags, "nouchg", fx.root)  # or the fixture cannot be removed
+        chflags("uchg", f"{a}/pkg0/lib/f0.js")
+        j, code = fx.json("delete", a, b)
+        left = trash_entries(fx.trash)
+        # The background process cannot either; it leaves a note, and the next run says so.
+        fx.run("__reap", fx.trash)
+        next_ = fx.run("scan")
+        chflags("nouchg", fx.trash)
+        self.assertEqual(code, 1)
+        self.assertEqual(paths(j["deleted"]), [b])
+        self.assertEqual(paths(j["failed"]), [a])
+        self.assertIn("could not be freed", j["failed"][0]["error"])
+        self.assertEqual(len(left), 1)
+        self.assertIn(b"still take up space", next_.stderr)
+        fx.run("__reap", fx.trash)  # or the fixture waits for it
+
+    # ───────────── deleting in the background (trash + reaper) ─────────────
+
+    def test_background_flag_returns_early_and_the_reaper_frees_the_space(self):
+        fx = self.fx("bg")
+        a = fx.project("a", 5, 20)
+        b = fx.project("b", 2, 2)
+        size = du_files(a)
+        j, code = fx.json("delete", "--background", a)
+        self.assertEqual(code, 0)
+        self.assertIs(j["background"], True)
+        # nothing is claimed as freed that is not
+        self.number(j["freed_bytes"], 0)
+        self.number(j["pending_bytes"], size)
+        # gone from the project right away …
+        self.assertFalse(exists(a))
+        self.assertTrue(exists(fx.p("a/package.json")) and exists(b))
+        # … moved into the trash folder in the (fixture) cache, which has a marker file …
+        self.assertTrue(os.path.isfile(f"{fx.trash}/.purgeon-trash"))
+        # … and the detached reaper empties it.
+        self.assertTrue(wait_trash_empty(fx.trash), "trash not emptied")
+        self.assertTrue(exists(b) and du_files(b) > 0)
+        # no trash folder is ever left next to the project in this case
+        self.assertFalse(exists(fx.p("a/.purgeon-trash")))
+
+    def test_delete_all_in_background(self):
+        fx = self.fx("bg-all")
+        ps = [fx.project(f"p{i}", 2, 3) for i in range(8)]
+        j, code = fx.json("delete-all", "-y", "-t", "node_modules", "--background")
+        self.assertEqual(code, 0)
+        self.assertIs(j["background"], True)
+        self.assertEqual(len(j["deleted"]), 8)
+        self.assertFalse(any(map(exists, ps)))
+        self.assertTrue(wait_trash_empty(fx.trash))
+        # a scan afterwards finds nothing (and never reports the trash)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.number(j["count"], 0)
+
+    def test_delete_all_without_sizes(self):
+        fx = self.fx("bg-nosize")
+        a = fx.project("a", 2, 2)
+        size = du_files(a)
+        j, code = fx.json("delete-all", "-y", "-t", "node_modules", "--no-size")
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(a))
+        self.assertTrue(exists(fx.p("a/package.json")))
+        self.assertEqual(paths(j["deleted"]), [a])
+        self.number(j["freed_bytes"], size, "counted while deleting")
+
+    def test_delete_returns_when_the_space_is_free(self):
+        # --wait is the default; it stays accepted.
+        for mode in ((), ("--wait",)):
+            fx = self.fx("wait")
+            a = fx.project("a", 3, 3)
+            fx.file("a/node_modules/pkg0/big.node", 1_000_000)
+            size = du_files(a)
+            j, code = fx.json("delete", a, *mode)
+            # no waiting here: everything must be gone already
+            self.assertEqual(trash_entries(fx.trash), [])
+            self.assertEqual(code, 0)
+            self.assertIs(j["background"], False)
+            self.number(j["freed_bytes"], size)
+            self.number(j["pending_bytes"], 0)
+            self.assertFalse(exists(a))
+            self.assertTrue(exists(fx.p("a/package.json")))
+            self.assertFalse(exists(fx.p("a/.purgeon-trash")))
+
+    def test_many_folders_with_few_file_handles(self):
+        # Open files must not grow with the number of folders (macOS allows 256 by default).
+        for mode in ("", "--background"):
+            fx = self.fx("many")
+            for i in range(300):
+                fx.project(f"p{i}", 1, 1)
+            sh = f"ulimit -n 128; exec {shlex.quote(PROGRAM)} delete */node_modules --no-size --json {mode}"
+            out = fx.command(["sh", "-c", sh])
+            j = parse(out.stdout)
+            self.assertEqual(out.returncode, 0, j["failed"])
+            self.assertEqual(len(j["deleted"]), 300)
+            self.assertTrue(wait_trash_empty(fx.trash))
+
+    def test_ctrl_c_hands_the_rest_to_the_background(self):
+        def attempt():
+            fx = self.fx("ctrl-c")
+            ps = [fx.project(f"p{i}", 15, 50) for i in range(4)]
+            child = fx.start("delete-all", "-y", "-t", "node_modules", "--json", "-j", "1", stdout=subprocess.PIPE)
+            for p in ps:
+                self.assertTrue(wait_gone(p))
+            child.send_signal(signal.SIGINT)
+            j = parse(child.communicate(timeout=WAIT)[0])
+            if child.returncode == 0:
+                return False
+            self.assertEqual(child.returncode, 130, j)
+            self.assertIs(j["background"], True)
+            self.assertEqual(len(j["deleted"]), 4)
+            self.assertGreater(j["pending_bytes"], 0)
+            # no project is left with half a folder, and the reaper finishes the job
+            self.assertFalse(any(map(exists, ps)))
+            self.assertTrue(wait_trash_empty(fx.trash))
+            return True
+
+        self.in_time(attempt)
+
+    def test_a_repeated_term_or_hangup_does_not_break_the_handover(self):
+        # `kill` on a process group reaches the program twice when a launcher (npx) passes it on.
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            def attempt():
+                fx = self.fx("twice")
+                a = fx.project("a", 40, 50)
+                child = fx.start("delete", a, "--no-size", "-j", "1")
+                self.assertTrue(wait_gone(a))
+                end = time.monotonic() + WAIT
+                while child.poll() is None:
+                    self.assertLess(time.monotonic(), end, "does not end")
+                    child.send_signal(sig)
+                if child.returncode == 0:
+                    return False
+                self.assertEqual(child.returncode, 130, sig)
+                self.assertTrue(wait_trash_empty(fx.trash), sig)
+                return True
+
+            self.in_time(attempt)
+
+    # ───────────── the TUI ─────────────
+
+    def to_the_list(self, t):
+        """From "How much" (where `-t` starts) to the list, once everything is found."""
+        t.wait_for("scanned in")
+        t.press("m")
+        t.wait_for("space delete this")
+
+    def tui_deleting(self, fx):
+        """A TUI that is freeing the space of one big deleted folder."""
+        a = fx.project("a", 40, 50)
+        t = Term(fx, "-t", "node_modules", "-j", "1")
+        self.to_the_list(t)
+        t.press(" ")
+        self.assertTrue(wait_gone(a))
+        return t
+
+    def test_the_tui_deletes_the_selection_after_a_yes(self):
+        fx = self.fx("tui-select")
+        a, b, c = (fx.project(p, n, 5) for p, n in (("a", 9), ("b", 6), ("c", 3)))
+        t = Term(fx, "-t", "node_modules")
+        self.to_the_list(t)
+        t.press("tt ")
+        t.wait_for("Delete 2 folders")
+        t.press("n")
+        t.wait_for("space delete 2 selected")
+        self.assertTrue(exists(a) and exists(b) and exists(c), "nothing without a yes")
+        t.press(" y")
+        self.assertTrue(wait_gone(a) and wait_gone(b))
+        t.wait_for(" freed")
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        t.wait_for("deleted 2 folder(s), freed")
+        self.assertTrue(exists(c), "not selected")
+
+    def test_the_demo_looks_at_no_file_and_deletes_none(self):
+        fx = self.fx("tui-demo")
+        a = fx.project("a", 3, 5)
+        # left over from an interrupted delete: a real run would finish the job
+        os.makedirs(f"{fx.trash}/1-0")
+        write(f"{fx.trash}/.purgeon-trash", "")
+        write(f"{fx.trash}/1-0/file", "x")
+
+        def everything():
+            return fx.command(["ls", "-lAR", fx.root]).stdout.decode()
+
+        before = everything()
+        t = Term(fx, "--demo")
+        t.wait_for("DEMO, nothing is real")
+        t.wait_for("scanned in")
+        t.press("a\ru\r")
+        t.wait_for("(demo)")
+        t.press("y")
+        t.wait_for("freeing")
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        t.wait_for("(demo: nothing was)")
+        self.assertFalse(t.shows("a/node_modules"))
+        self.assertTrue(exists(a))
+        self.assertEqual(everything(), before)
+
+        out = fx.run("delete-all", "-y", "--demo")
+        self.assertEqual(out.returncode, 2, "a demo is never a real delete")
+        self.assertEqual(everything(), before)
+        shutil.rmtree(fx.trash)  # or the fixture waits for it
+
+    def test_safe_keeps_projects_in_use_and_unsaved_work(self):
+        fx = self.fx("tui-safe")
+        old, edited, wanted = (fx.project(p, 2, 3) for p in ("old", "edited", "zz-old"))
+        fx.file("edited/src/index.js", 10)
+        main = fx.dir("main")
+        fx.file("main/pubspec.yaml", 10)  # `build` next to it is a build folder
+        fx.git(main, "init", "-q", "-b", "trunk")
+        fx.git(main, "commit", "-q", "--allow-empty", "-m", "a")
+
+        def tree(path):
+            fx.git(main, "worktree", "add", "-q", f"{main}/{path}")
+            return f"{main}/{path}"
+
+        saved = tree(".claude/worktrees/saved")
+        fx.file("main/.claude/worktrees/saved/package.json", 10)
+        fx.file("main/.claude/worktrees/saved/node_modules/a.js", 5000)
+        write(f"{main}/.git/info/exclude", "node_modules\n.cache\n")
+        fx.git(saved, "add", ".")
+        fx.git(saved, "commit", "-q", "-m", "b")
+        unsaved = tree(".claude/worktrees/unsaved")
+        build = tree("build")
+        outer = tree(".claude/worktrees/outer")
+        inner = fx.dir(f"{outer}/.cache/clone")  # neither the scan nor git looks in there
+        fx.git(inner, "init", "-q")
+        for d in (unsaved, build, inner):
+            write(f"{d}/idea.txt", "only here")
+        fx.age()
+        fx.file("edited/src/index.js", 11)  # the time of its folder stays as it was
+
+        t = Term(fx)
+        t.wait_for("scanned in")
+        t.press("a\r")
+        t.wait_for("How much of it should go?")
+        t.press("\r")
+        t.wait_for("in 3 of 3 folders will be deleted")
+        t.press("/zz-\r ")  # unchoose one
+        t.wait_for("Nothing chosen, 1 folder left")
+        t.press("\x1b")
+        t.wait_for("in 2 of 3 folders will be deleted")
+        t.press("\r")
+        t.wait_for("Delete 2 folders")
+        self.assertTrue(exists(old) and exists(saved), "nothing without a yes")
+        t.press("y")
+        self.assertTrue(wait_gone(old) and wait_gone(saved))
+        t.wait_for("✓ ")
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        # the node_modules in the worktree went along: it is not one more
+        t.wait_for("deleted 2 folder(s)")
+        self.assertTrue(exists(edited), "changed today")
+        self.assertTrue(exists(wanted), "unchosen")
+        for d in (unsaved, build, inner):
+            self.assertTrue(exists(f"{d}/idea.txt"), f"unsaved work in {d}")
+        # git knows it is gone, and its branch is still there: it can be checked out again.
+        self.assertFalse(exists(f"{main}/.git/worktrees/saved"))
+        fx.git(main, "checkout", "-q", "saved")
+
+    def test_a_repository_that_appears_after_the_scan_keeps_its_worktree(self):
+        fx = self.fx("tui-late")
+        main = fx.dir("main")
+        fx.git(main, "init", "-q", "-b", "trunk")
+        write(f"{main}/.gitignore", ".cache\n")
+        fx.git(main, "add", ".")
+        fx.git(main, "commit", "-q", "-m", "a")
+        fx.git(main, "worktree", "add", "-q", fx.p("tree"))
+        fx.age()
+        t = Term(fx)
+        t.wait_for("scanned in")
+        t.press("a\r\r")
+        t.wait_for("in 1 of 1 folder will be deleted")
+        clone = fx.dir("tree/.cache/clone")
+        fx.git(clone, "init", "-q")
+        t.press("\r")
+        t.wait_for("There is no undo")
+        t.press("y")
+        t.wait_for("1 failed: kept, it has unsaved work now")
+        t.press("q")
+        t.wait()
+        self.assertTrue(exists(clone))
+
+    def test_a_checkout_named_like_a_target_is_not_a_target(self):
+        fx = self.fx("checkout-target")
+        real = fx.project("a", 1, 1)
+        checkout = fx.project("b", 1, 1)
+        fx.git(checkout, "init", "-q")
+        j, _ = fx.json("scan")
+        self.assertEqual(paths(j["results"]), [real])
+        j, code = fx.json("delete", checkout)
+        self.assertEqual(code, 1)
+        self.assertIn("is a git checkout", j["refused"][0]["reason"])
+        self.assertTrue(exists(checkout))
+        _, code = fx.json("delete", "--force", checkout)
+        self.assertEqual(code, 0)
+        self.assertFalse(exists(checkout))
+
+    def test_the_tui_respects_filters_and_refuses_a_limit(self):
+        fx = self.fx("tui-filters")
+        fx.project("small", 1, 1)
+        fx.file("big/node_modules/blob", 3_000_000)
+        t = Term(fx, "-t", "node_modules", "--min-size", "2MB")
+        self.to_the_list(t)
+        t.wait_for("can be freed in 1 folder")
+        t.press("q")
+        t.wait()
+        t = Term(fx, "--limit", "1")
+        t.wait_for("--limit works with scan and delete-all")
+        self.assertEqual(t.wait(), 2)
+
+    def test_a_dry_run_in_the_tui_deletes_nothing(self):
+        fx = self.fx("tui-dry")
+        a = fx.project("a", 3, 5)
+        t = Term(fx, "-t", "node_modules", "--dry-run")
+        t.wait_for("DRY RUN, nothing is deleted")
+        self.to_the_list(t)
+        t.press(" ")
+        t.wait_for("Would have been deleted")
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        self.assertTrue(exists(f"{a}/.package-lock.json"))
+
+    def test_leaving_the_tui_hands_the_rest_to_the_background(self):
+        def attempt():
+            fx = self.fx("tui-q")
+            t = self.tui_deleting(fx)
+            t.press("q")
+            self.assertEqual(t.wait(), 0)
+            t.wait_for("deleted 1 folder(s), freed")
+            t.wait_for(".\r\n")  # the whole line
+            if not t.shows("the rest is being freed in the background"):
+                return False
+            self.assertTrue(wait_trash_empty(fx.trash))
+            return True
+
+        self.in_time(attempt)
+
+    def test_a_closed_terminal_hands_the_rest_to_the_background(self):
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            fx = self.fx("tui-hup")
+            t = self.tui_deleting(fx)
+            t.child.send_signal(sig)
+            self.assertEqual(t.wait(), 130, sig)
+            self.assertTrue(wait_trash_empty(fx.trash), f"{sig}: space lost")
+            self.assertTrue(exists(fx.p("a/package.json")))
+
+    # ───────────── unusual cache folders, disks and leftovers ─────────────
+
+    def test_an_interrupted_delete_in_place_is_reported(self):
+        def attempt():
+            # Without a trash folder nothing can finish the job: say so, and say what was not begun.
+            fx = self.fx("in-place-int")
+            a = fx.project("a", 40, 50)
+            bogus = f"{fx.root}/not-a-dir"
+            write(bogus, "x")
+            child = fx.start("delete", a, "--no-size", "--json", "-j", "1",
+                             env={"XDG_CACHE_HOME": bogus}, stdout=subprocess.PIPE)
+            self.assertTrue(wait_gone(f"{a}/.package-lock.json"))  # it has begun
+            child.send_signal(signal.SIGINT)
+            j = parse(child.communicate(timeout=WAIT)[0])
+            if not j["failed"]:
+                # Done before the signal, or (exit code 130) just as it arrived.
+                self.assertFalse(exists(a), j)
+                return False
+            self.assertEqual(child.returncode, 130, j)
+            self.assertIn("interrupted while deleting", j["failed"][0]["error"])
+            return True
+
+        self.in_time(attempt)
+
+    def test_an_empty_or_relative_cache_setting_counts_as_not_set(self):
+        for setting in ("", "rel/cache"):
+            fx = self.fx("xdg")
+            a = fx.project("a", 1, 1)
+            out = fx.run("delete", a, "--json", env={"XDG_CACHE_HOME": setting})
+            self.assertEqual(out.returncode, 0)
+            self.assertFalse(exists(a))
+            self.assertFalse(exists(fx.p("purgeon")) or exists(fx.p("rel")))
+            trash = f"{fx.home}/.cache/purgeon/.purgeon-trash"
+            self.assertTrue(os.path.isdir(trash))
+            self.assertEqual(trash_entries(trash), [])
+
+    def test_paths_need_not_be_utf8(self):
+        fx = self.fx("bytes")
+        trash = fx.dir("ok/.purgeon-trash")
+        fx.file("ok/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("ok/.purgeon-trash/1-old/x.js", 10)
+        odd = fx.p(os.fsdecode(b"bad\xff/.purgeon-trash"))
+        # (macOS refuses to create such a folder; naming it must still not stop the reaper)
+        try:
+            os.makedirs(f"{odd}/1-old")
+        except OSError:
+            self.assertTrue(MACOS)
+        else:
+            write(f"{odd}/.purgeon-trash", "marker")
+        out = fx.run("__reap", odd, trash)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertFalse(exists(trash) or exists(odd))
+
+    def test_apple_double_files_do_not_keep_a_trash_folder(self):
+        # On disks without extended attributes, macOS puts `._x` next to `x`.
+        fx = self.fx("apple-double")
+        t = fx.dir("a/.purgeon-trash")
+        fx.file("a/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("a/.purgeon-trash/._.purgeon-trash", 5)
+        os.makedirs(fx.trashes)
+        write(f"{fx.trashes}/1", t)
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertFalse(exists(t), "left behind")
+
+    @unittest.skipUnless(MACOS, "needs hdiutil (macOS)")
+    def test_nothing_is_left_behind_on_an_exfat_disk(self):
+        for mode in MODES:
+            fx = self.fx("exfat")
+            disk = self.disk(fx, "disk", "ExFAT")
+            a = fx.project("disk/a", 2, 3)
+            j, code = fx.json("delete", a, *mode)
+            self.assertEqual(code, 0, j)
+            self.assertFalse(exists(a))
+            self.assertTrue(exists(f"{disk.at}/a/package.json"))
+            self.assertTrue(wait_gone(fx.p("disk/a/.purgeon-trash")), "left")
+            self.assertEqual(os.listdir(fx.trashes), [])
+
+    def test_unusable_cache_folder_means_delete_in_place(self):
+        # A trash folder next to the project could not be remembered for a later run, so
+        # none is made.
+        fx = self.fx("no-cache-dir")
+        a = fx.project("a", 3, 5)
+        b = fx.project("b", 1, 1)
+        size = du_files(a)
+        bogus = f"{fx.root}/not-a-dir"
+        write(bogus, "x")
+        j, code = fx.json("delete", "--background", a, env={"XDG_CACHE_HOME": bogus})
+        self.assertEqual(code, 0)
+        self.assertIs(j["background"], False)
+        self.number(j["freed_bytes"], size)
+        self.assertFalse(exists(a) or exists(fx.p("a/.purgeon-trash")))
+        self.assertTrue(exists(fx.p("a/package.json")) and exists(b))
+        self.assertEqual(read(bogus), b"x")
+
+    @unittest.skipUnless(LINUX, "needs /dev/shm, another disk than that of the project (Linux)")
+    def test_other_disk_uses_a_trash_next_to_the_folder(self):
+        cache = self.fx("other-disk-cache", parent="/dev/shm").root
+        for mode in MODES:
+            fx = self.fx("other-disk")
+            a = fx.project("a", 3, 5)
+            j, code = fx.json("delete", a, *mode, env={"XDG_CACHE_HOME": cache})
+            self.assertEqual(code, 0)
+            # moved, not deleted in place (which --background cannot hand over)
+            self.assertIs(j["background"], bool(mode))
+            self.assertFalse(exists(a))
+            self.assertTrue(exists(fx.p("a/package.json")))
+            self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")), "sibling trash not removed")
+            self.assertEqual(os.listdir(f"{cache}/purgeon/trashes"), [], "still remembered")
+
+    def test_leftovers_next_to_a_project_are_resumed_too(self):
+        fx = self.fx("resume-sibling")
+        keep = self.fx("resume-sibling-keep")
+        precious = keep.file("precious.txt", 100)
+        os.makedirs(fx.trashes)
+        # an interrupted run's trash next to a project
+        t = fx.dir("a/.purgeon-trash")
+        fx.file("a/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("a/.purgeon-trash/111-0/lib/x.js", 5000)
+        os.symlink(precious, f"{t}/111-0/link")
+        write(f"{fx.trashes}/1", t)
+        # a remembered path that is not a trash folder is never touched …
+        fx.file("b/node_modules/x.js", 10)
+        write(f"{fx.trashes}/2", fx.p("b/node_modules"))
+        # … one that is gone is forgotten, one on a disk that is not mounted is kept
+        write(f"{fx.trashes}/3", fx.p("b/.purgeon-trash"))
+        write(f"{fx.trashes}/4", fx.p("unmounted/c/.purgeon-trash"))
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertTrue(wait_gone(t), "leftovers not resumed")
+        self.assertEqual(len(read(precious)), 100)
+        self.assertTrue(exists(fx.p("b/node_modules/x.js")))
+        self.assertFalse(exists(f"{fx.trashes}/3"))
+        self.assertTrue(exists(f"{fx.trashes}/4"))
+
+    def test_an_earlier_failure_to_free_space_is_announced(self):
+        fx = self.fx("announce")
+        t = fx.trash
+        marker = f"{t}/.purgeon-trash"
+        os.makedirs(f"{t}/1-old")
+        write(marker, "purgeon\nstuck: disk on fire\n")
+        self.assertIn(b"still take up space (disk on fire)", fx.run("scan").stderr)
+        # it worked this time, so the note goes away
+        self.assertTrue(wait_trash_empty(t))
+        self.assertTrue(wait_until(lambda: not exists(marker) or b"stuck" not in read(marker)), "note not removed")
+        self.assertEqual(fx.run("scan").returncode, 0)
+
+    def test_scans_never_report_or_enter_trash_folders(self):
+        fx = self.fx("skip-trash")
+        t = fx.dir("a/.purgeon-trash")
+        write(f"{t}/.purgeon-trash", "marker")
+        fx.project("a/.purgeon-trash/123", 1, 1)
+        fx.dir("a/.purgeon-trash/node_modules")
+        j, _ = fx.json("scan", "-t", "node_modules", "--no-ignore-default")
+        self.number(j["count"], 0)
+
+    def test_reaper_never_touches_a_folder_without_the_marker(self):
+        fx = self.fx("reap-safety")
+        # right name, no marker
+        no_mark = fx.dir("x/.purgeon-trash")
+        fx.file("x/.purgeon-trash/keep/a.js", 10)
+        # marker, wrong name
+        wrong = fx.dir("y/trash")
+        fx.file("y/trash/.purgeon-trash", 5)
+        fx.file("y/trash/keep/b.js", 10)
+        # marker is a symlink to a file, not a file
+        fake = fx.dir("z/.purgeon-trash")
+        real_file = fx.file("z/realfile", 5)
+        os.symlink(real_file, f"{fake}/.purgeon-trash")
+        fx.file("z/.purgeon-trash/keep/c.js", 10)
+        # the trash folder itself is a symlink to a real trash folder
+        real = fx.dir("w/real")
+        fx.file("w/real/.purgeon-trash", 5)
+        fx.file("w/real/keep/d.js", 10)
+        link = fx.p("w/.purgeon-trash")
+        os.symlink(real, link)
+        for d in (no_mark, wrong, fake, link):
+            self.assertEqual(fx.run("__reap", d).returncode, 0, d)
+        for f in ("x/.purgeon-trash/keep/a.js", "y/trash/keep/b.js", "z/.purgeon-trash/keep/c.js",
+                  "z/realfile", "w/real/keep/d.js"):
+            self.assertTrue(exists(fx.p(f)), f)
+
+    def test_reaper_unlinks_symlinks_in_the_trash_without_following_them(self):
+        fx = self.fx("reap-links")
+        keep = self.fx("reap-links-keep")
+        precious = keep.file("precious/data.txt", 100)
+        t = fx.dir("t/.purgeon-trash")
+        write(f"{t}/.purgeon-trash", "marker")
+        os.symlink(keep.p("precious"), f"{t}/1-dirlink")
+        os.symlink(precious, f"{t}/2-filelink")
+        fx.file("t/.purgeon-trash/3-dir/x.js", 10)
+        os.symlink(keep.p("precious"), f"{t}/3-dir/inner-link")
+        # the way a run with `-j 1` starts it
+        self.assertEqual(fx.run("__reap", "-j", "1", t).returncode, 0)
+        self.assertEqual(trash_entries(t), [])
+        self.assertEqual(len(read(precious)), 100)
+
+    def test_reaper_big_files_first_keeps_links_targets_and_hard_links(self):
+        # Big files are unlinked in a pass of their own: it must be as careful as the full one.
+        big = 2_000_000
+        fx = self.fx("reap-big")
+        keep = self.fx("reap-big-keep")
+        behind_dir = keep.file("precious/big.bin", big)
+        behind_file = keep.file("single.bin", big)
+        shared = keep.file("store/shared.bin", big)
+        nm = fx.project("a", 2, 2)
+        fx.file("a/node_modules/pkg0/native.node", big)
+        os.symlink(keep.p("precious"), f"{nm}/pkg0/dirlink")
+        os.symlink(behind_file, f"{nm}/pkg1/filelink")
+        os.link(shared, f"{nm}/pkg1/hard.bin")
+        _, code = fx.json("delete", "--background", nm)
+        self.assertEqual(code, 0)
+        self.assertTrue(wait_trash_empty(fx.trash))
+        for f in (behind_dir, behind_file, shared):
+            self.assertEqual(len(read(f)), big, f)
+
+    def test_read_only_folders_inside_are_unlocked(self):
+        for mode in MODES:
+            fx = self.fx("reap-ro")
+            a = fx.project("a", 2, 2)
+            for d in ("pkg0/lib", "pkg0", "pkg1/lib"):
+                os.chmod(f"{a}/{d}", 0o555)
+            j, code = fx.json("delete", a, *mode)
+            self.assertEqual(code, 0, j)
+            self.assertFalse(exists(a))
+            if mode:
+                self.assertTrue(wait_trash_empty(fx.trash), "left in trash")
+            self.assertEqual(trash_entries(fx.trash), [])
+
+    def test_read_only_top_folder_is_reported_not_lost(self):
+        # Moving a directory to another parent needs write access to it (Linux, and macOS at
+        # least on APFS). Then it is deleted in place, and what cannot be deleted is reported.
+        fx = self.fx("ro-top")
+        a = fx.project("a", 1, 1)
+        os.chmod(a, 0o555)
+        j, code = fx.json("delete", a)
+        if os.geteuid() == 0:
+            self.assertEqual(code, 0)
+        elif exists(a):  # it failed loudly
+            os.chmod(a, 0o755)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(j["failed"]), 1)
+        else:  # the system allows the move, and it was emptied
+            self.assertEqual(code, 0)
+            self.assertTrue(wait_trash_empty(fx.trash))
+
+    def test_leftovers_are_resumed_at_startup(self):
+        fx = self.fx("resume")
+        keep = self.fx("resume-keep")
+        precious = keep.file("precious.txt", 100)
+        t = fx.trash
+        os.makedirs(f"{t}/111-old/pkg/lib")
+        write(f"{t}/.purgeon-trash", "marker")
+        write(f"{t}/111-old/pkg/lib/a.js", b"x" * 5000)
+        os.symlink(precious, f"{t}/111-old/pkg/link")
+        # any normal command notices the leftovers and starts a reaper
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertTrue(wait_trash_empty(t), "leftovers not resumed")
+        self.assertTrue(os.path.isfile(f"{t}/.purgeon-trash"), "marker must stay")
+        self.assertEqual(len(read(precious)), 100)
+
+    def test_dry_run_never_moves_anything_to_the_trash(self):
+        fx = self.fx("dry-trash")
+        a = fx.project("a", 1, 1)
+        fx.json("delete-all", "-y", "--dry-run", "-t", "node_modules")
+        self.assertTrue(exists(a))
+        self.assertEqual(trash_entries(fx.trash), [])
+
+    # ───────────── size cache ─────────────
+
+    def test_cache_is_reused_and_invalidated_by_installs(self):
+        fx = self.fx("cache")
+        a = fx.project("a", 2, 2)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.assertTrue(exists(f"{fx.cache}/purgeon/sizes.tsv"))
+        first = j["total_bytes"]
+        # Change contents without touching any signature input: cached (stale) size is reused …
+        write(f"{a}/pkg0/lib/f0.js", b"y" * 200_000)
+        j, _ = fx.json("scan", "-t", "node_modules", "--no-index")
+        self.number(j["total_bytes"], first, "cache should be used")
+        # … unless the change journal (macOS) saw the change: then it is measured again …
+        if MACOS:
+            j, _ = fx.json("scan", "-t", "node_modules")
+            self.assertEqual(j["index"], "incremental")
+            self.number(j["total_bytes"], du_files(a))
+        # … --no-cache re-measures …
+        j, _ = fx.json("scan", "-t", "node_modules", "--no-cache")
+        self.number(j["total_bytes"], du_files(a))
+        # … and an "install" (the package manager rewrites its lockfile) invalidates it.
+        time.sleep(0.02)
+        write(f"{a}/.package-lock.json", '{"changed":true}')
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.number(j["total_bytes"], du_files(a))
+
+    def test_cache_ignores_folders_without_lockfiles(self):
+        fx = self.fx("nocache")
+        nm = fx.dir("a/node_modules/x")
+        fx.file("a/node_modules/x/i.js", 10)
+        fx.json("scan", "-t", "node_modules")
+        write(f"{nm}/big.js", b"z" * 100_000)
+        j, _ = fx.json("scan", "-t", "node_modules")
+        self.number(j["total_bytes"], du_files(fx.p("a/node_modules")))
+
+    def test_tests_never_write_the_real_cache(self):
+        # Guard for the test harness itself.
+        fx = self.fx("guard")
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertTrue(fx.root.startswith(os.path.realpath(tempfile.gettempdir()) + os.sep))
+
+
+if __name__ == "__main__":
+    main(Cli)

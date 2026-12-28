@@ -1,0 +1,138 @@
+/// Sizes of unchanged node_modules folders are remembered between runs, in the file that purgeon
+/// uses: `~/.cache/purgeon/sizes.tsv`.
+///
+/// The signature is the mtime of the folder plus the mtime of the lockfile the package manager
+/// writes *inside* node_modules on every install (npm, pnpm, yarn). Folders without such a
+/// lockfile are never cached.
+namespace varney
+
+priv const LOCKS: [str; 4] = [".package-lock.json", ".modules.yaml", ".yarn-state.yml", ".yarn-integrity"]
+priv const INNER_DIRS: [str; 5] = [".bin", ".vite", ".vite-temp", ".cache", ".vitest-cache"]
+priv const PROJECT_LOCKS: [str; 6] = [
+    "bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "npm-shrinkwrap.json",
+]
+
+@derive(Copy)
+pub struct Size { sig: u64, bytes: u64 }
+
+/// varney's own folder. The XDG spec: an empty or relative value counts as not set. The trash
+/// lives here too, so it must never depend on the current directory.
+pub fn cache_folder(xdg: str, home: str) -> Option<Vec<u8>> {
+    if xdg.starts_with("/") { return .Some(join(xdg, "purgeon")) }
+    if home.starts_with("/") { return .Some(join(join(home, ".cache"), "purgeon")) }
+    .None
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v) * 0x100_0000_01b3 }
+
+@overflow(wrap)
+priv fn stamp(h: u64, st: std.sys.CStat) -> u64 {
+    let t = std.sys.stat_mtime(st)
+    mix(mix(h, (t.sec.to_u64() << 32) ^ t.nsec.to_u64()), std.sys.stat_size(st).to_u64())
+}
+
+/// 0 = "don't cache". Only node_modules-style folders with a lockfile somewhere get a signature.
+pub fn signature(dir: [u8]) -> u64 needs { std.os.Libc } {
+    let .Some(st) = lstat(dir) else { return 0 }
+    let h = stamp(0xcbf2_9ce4_8422_2325, st)
+    let any_lock = false
+    for i in 0..LOCKS.len() + INNER_DIRS.len() {
+        let name = if i < LOCKS.len() { LOCKS[i] } else { INNER_DIRS[i - LOCKS.len()] }
+        let .Some(st) = lstat(join(dir, name)) else { continue }
+        if i < LOCKS.len() { any_lock = true }
+        h = stamp(mix(h, i + 1), st)
+    }
+    // Workspace packages / bun projects: use the nearest project lockfile up the tree.
+    let at = parent(dir)
+    for _ in 0..6 {
+        let .Some(up) = at else { break }
+        let found = false
+        for i in 0..PROJECT_LOCKS.len() {
+            let .Some(st) = lstat(join(up, PROJECT_LOCKS[i])) else { continue }
+            found = true
+            h = stamp(mix(h, 100 + i), st)
+        }
+        if found { any_lock = true; break }
+        at = parent(up)
+    }
+    if any_lock { std.num.max(h, 1u64) } else { 0 }
+}
+
+priv fn sizes_file(cache: [u8]) -> Vec<u8> { join(cache, "sizes.tsv") }
+
+pub fn load_sizes(cache: Option<Vec<u8>>) -> Map<Vec<u8>, Size> needs { std.os.Libc } {
+    let out = Map.new<Vec<u8>, Size>()
+    let .Some(dir) = cache else { return out }
+    let .Some(content) = read_file(sizes_file(dir)) else { return out }
+    for (from, to) in lines_of(content) {
+        let f = fields(content[from..to], 3)
+        if f.len() != 3 { continue }
+        let (sig, bytes) = (decimal(f[0]), decimal(f[1]))
+        if sig is .Some(sig) && bytes is .Some(bytes) { out.insert(f[2].clone(), Size { sig, bytes }) }
+    }
+    out
+}
+
+pub struct Measured { path: Vec<u8>, size: Size }
+
+/// Replace everything we knew below `root` with what this run measured.
+pub fn save_sizes(cache: Option<Vec<u8>>, root: [u8], measured: Vec<Measured>) needs { std.os.Libc } {
+    let .Some(dir) = cache else { return }
+    let out = std.bytes.Bytes.new()
+    let old = load_sizes(cache)
+    for path in old.keys_view() {
+        if within(path, root) { continue }
+        if old.get_view(path) is .Some(s) { put_size(mut out, path, s) }
+    }
+    for m in measured { if m.size.sig != 0 { put_size(mut out, m.path, m.size) } }
+    let _ = try { write_whole(sizes_file(dir), out)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn put_size(mut out: std.bytes.Bytes, path: [u8], s: Size) {
+    if !fits_a_field(path) { return }
+    out.push_u64(s.sig)
+    out.push_str("\t")
+    out.push_u64(s.bytes)
+    out.push_str("\t")
+    out.push_bytes(path)
+    out.push_str("\n")
+}
+
+/// Can `p` be written to a file of tab-separated lines, and be read back the same?
+pub fn fits_a_field(p: [u8]) -> bool {
+    for b in p { if b == '\n' || b == '\t' { return false } }
+    true
+}
+
+/// Where the lines of a file start and end.
+pub fn lines_of(content: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..content.len() {
+        if content[i] != '\n' { continue }
+        out.push((from, i))
+        from = i + 1
+    }
+    if from < content.len() { out.push((from, content.len())) }
+    out
+}
+
+/// `line` split at tabs into at most `most` parts; the last part keeps its tabs.
+pub fn fields(line: [u8], most: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..line.len() {
+        if out.len() + 1 == most { break }
+        if line[i] != '\t' { continue }
+        out.push(line[from..i].to_vec())
+        from = i + 1
+    }
+    out.push(line[from..].to_vec())
+    out
+}
+
+pub fn decimal(digits: [u8]) -> Option<u64> {
+    try { .Some(std.num.parse_u64(std.text.from_utf8_slice(digits)?)?) }
+        catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}

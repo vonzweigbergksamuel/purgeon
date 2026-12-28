@@ -1,0 +1,201 @@
+/// Deleting: the last check of what may go, then move to the trash and free the space.
+namespace varney
+
+/// Why a folder may be deleted, and so what must still hold right before it goes.
+@derive(Copy, Eq)
+pub enum Grounds {
+    /// a build folder: named like a target whose rules hold, and not a git checkout
+    BuildFolder
+    /// `delete --force`: any real directory
+    AnyFolder
+}
+
+/// A folder to delete. It carries its own grounds, so no caller can forget to check it.
+pub struct Request {
+    /// what the caller calls it, in events
+    id: u64,
+    path: Vec<u8>,
+    grounds: Grounds,
+}
+
+/// Why a folder may not be deleted.
+@derive(Eq)
+pub enum NotDeletable {
+    Missing(str)
+    Symlink
+    NotFolder
+    NotTarget
+    /// a target whose rules do not hold
+    RulesFail(str)
+    Checkout
+}
+
+pub fn NotDeletable.why(n: NotDeletable) -> str {
+    match n {
+        .Missing(e) => "cannot access: $e",
+        .Symlink => "is a symlink",
+        .NotFolder => "not a directory",
+        .NotTarget => "not one of the targets",
+        .RulesFail(needs_) => "does not look like a build folder: needs $needs_",
+        .Checkout => "is a git checkout, not a build folder",
+    }
+}
+
+/// For the last check before deleting, of a folder that was fine earlier.
+pub fn NotDeletable.changed(n: NotDeletable) -> str {
+    if n is .NotTarget | .RulesFail(_) { "no longer looks like a build folder" } else { n.why() }
+}
+
+/// The one check of what may be deleted: a real directory (never a symlink) whose grounds still
+/// hold. None: it may go.
+pub fn check_deletable(targets: Vec<Target>, r: Request) -> Option<NotDeletable> needs { std.os.Libc } {
+    let st = try { std.os.lstat_bytes(r.path)? } catch { std.os.Errno { code } => return .Some(.Missing(reason(code))) }
+    if kind_of(st) is .Symlink { return .Some(.Symlink) }
+    if !(kind_of(st) is .Folder) { return .Some(.NotFolder) }
+    if r.grounds is .AnyFolder { return .None }
+    let .Some(name) = leaf(r.path) else { return .Some(.NotTarget) }
+    let up = parent(r.path) ?? bytes(".")
+    let dir = try { std.os.DirFd.open_dir_bytes(up)? } catch { std.os.Errno { code } => return .Some(.Missing(reason(code))) }
+    defer std.os.DirFd.close_quiet(move dir)
+    for t in targets {
+        if !same(name, t.name) { continue }
+        if !t.holds(dir) { return .Some(.RulesFail(t.describe())) }
+        return if t.is_checkout(dir) { .Some(.Checkout) } else { .None }
+    }
+    .Some(.NotTarget)
+}
+
+pub struct Deleting {
+    targets: Vec<Target>,
+    at: Place,
+    /// `--background`: return once the folders are out of the projects
+    background: bool,
+    /// Leaving also stops deletes in place, which nothing can take over. (In the TUI, `q` waits
+    /// for them instead.)
+    stop_in_place: bool,
+}
+
+/// Delete the folders of `requests`. Each folder is first renamed into a trash folder on the same
+/// disk: all or nothing, so a project never ends up with half a folder. Then its space is freed,
+/// here (reporting progress) or by a detached background process (`background`, or when the user
+/// leaves). Folders that cannot be moved are deleted in place. Reports any number of `Freed`,
+/// then one `Deleted` or `Pending` per request.
+pub fn delete_folders(
+    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+    let in_place: Vec<Request> = []
+    let moved: Vec<Doomed> = []
+    let from: Vec<Vec<u8>> = [] // where each of `moved` was
+    let batches: Vec<Batch> = []
+    for r in requests {
+        let no: Option<str> = .None
+        if left(leave) {
+            no = .Some("interrupted, not deleted")
+        } else if check_deletable(how.targets, r) is .Some(why) {
+            // The results may be from a search that ran a while ago.
+            no = .Some(why.changed())
+        }
+        if no is .Some(why) { fail_one(out, r.id, "${text(r.path)}: $why"); continue }
+        match try move_in(how.at, r.path, r.id, mut batches) {
+            .Ok(d) => { moved.push(move d); from.push(r.path.clone()) },
+            .Err(_) => in_place.push(r.clone()),
+        }
+    }
+    let trashes = [b.trash.clone() for b in batches]
+    let states: Vec<State> = [State.Open for _ in 0..moved.len()]
+    if !how.background { states = free(moved, true, turns, leave, out) }
+    // Lets go of the locks, so a background process may take the entries.
+    for b in move batches { Batch.close(move b) }
+    for i in 0..moved.len() {
+        if states[i] is .Failed(e) {
+            fail_one(out, moved[i].id, "${text(from[i])}: moved to ${text(moved[i].path)}, but its space could not be freed: $e")
+        }
+    }
+    let open = [i for i in 0..moved.len() if states[i] is .Open]
+    if open.is_empty() {
+        for t in trashes { tidy(how.at, t) }
+    } else {
+        let trouble: Option<str> = try { spawn_reaper(how.at, trashes)?; .None }
+            catch { std.sys.IoError { kind, .. } => .Some(io_reason(kind)) }
+        for i in open {
+            match trouble {
+                .None => tell(out, .Pending { id: moved[i].id }),
+                .Some(e) => fail_one(out, moved[i].id, "${text(from[i])}: moved to the trash, but the background process that frees its space could not start ($e); the next varney run tries again"),
+            }
+        }
+    }
+    delete_in_place(how, in_place, turns, leave, out)
+}
+
+priv fn delete_in_place(
+    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) needs { std.sys.Threads, std.os.Libc, BulkSys } {
+    let list: Vec<Doomed> = []
+    let which: Vec<u64> = []
+    let folders = Vec.new_linear<std.os.DirFd>()
+    for i in 0..requests.len() {
+        let r = requests[i]
+        match (leaf(r.path), parent(r.path)) {
+            (.Some(name), .Some(up)) => match try std.os.DirFd.open_dir_nofollow_bytes(up) {
+                .Ok(dir) => {
+                    list.push(Doomed { id: r.id, dir: dir.raw_fd(), name: name.clone(), path: r.path.clone() })
+                    which.push(i)
+                    folders.push_linear(move dir)
+                },
+                .Err(e) => fail_one(out, r.id, "${text(r.path)}: ${reason(e.code)}"),
+            },
+            _ => fail_one(out, r.id, "${text(r.path)}: not deletable"),
+        }
+    }
+    let never = std.sync.Shared.new_atomic<bool>(false)
+    let started = !(how.stop_in_place && left(leave))
+    let mode = How { gone_ok: false, count: true, big_only: false }
+    let states = if how.stop_in_place { remove(list, mode, turns, leave, out) } else { remove(list, mode, turns, never, out) }
+    std.sync.Shared.release_atomic(move never)
+    folders.drain_with { move d => std.os.DirFd.close_quiet(move d) }
+    for k in 0..list.len() {
+        let path = text(requests[which[k]].path)
+        match states[k] {
+            .Gone => (), // told already
+            .Failed(e) => fail_one(out, list[k].id, "$path: $e"),
+            .Open => fail_one(out, list[k].id, "$path: ${if started { "interrupted while deleting" } else { "interrupted, not deleted" }}"),
+        }
+    }
+}
+
+pub fn left(leave: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { leave.with { l => l.load(.SeqCst) } }
+
+priv fn fail_one(out: std.sync.Sink<Event>, id: u64, move why: str) {
+    tell(out, .Deleted { id, trouble: .Some(move why) })
+}
+
+priv struct DeleteThread {
+    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+}
+
+/// `delete_folders` on a thread of its own. `Done` comes last.
+pub fn start_delete(
+    move how: Deleting, move requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) -> Option<std.sys.Thread<()>>
+    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+    let all = DeleteThread { how: move how, requests: move requests, turns: turns.share(), leave: leave.share(), out: out.share() }
+    match std.sys.Thread.spawn(move all, { move d => delete_all_of(move d) }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; delete_all_of(move arg); .None },
+    }
+}
+
+priv fn delete_all_of(move d: DeleteThread)
+    needs { std.sys.Threads, std.os.Libc, BulkSys, ModeSys, std.sys.Clock, std.sys.Process } {
+    let DeleteThread { how, requests, turns, leave, out } = move d
+    let from = std.perf.now_ns()
+    delete_folders(how, requests, turns, leave, out)
+    tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
+    std.sync.Shared.release(move turns)
+    std.sync.Shared.release_atomic(move leave)
+    std.sync.Sink.release(move out)
+}

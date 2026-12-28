@@ -37,40 +37,95 @@ priv const IGNORED: [str; 29] = [
     "venv",
 ]
 
-priv const HELP: str = r"varney - find node_modules and other build folders, fast.
+priv const HELP: str = r#"varney — find and delete node_modules folders, fast.
 
 USAGE
-  varney scan [DIR] [OPTIONS]   list folders and their sizes (`scan` can be left out)
+  varney [DIR] [OPTIONS]                interactive TUI (when run in a terminal)
+  varney scan [DIR] [OPTIONS]           list folders + sizes (default when not a TTY)
+  varney delete PATH... [OPTIONS]       delete specific folders (agent-safe)
+  varney delete-all [DIR] -y            delete every folder found under DIR
 
 WHAT TO FIND
-  -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php, ...
-                            or all (default: node). `-p` alone lists them.
-  -t, --targets A,B         Exact folder names instead of profiles
+  -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
+                            elixir, dart, haskell, zig, terraform, ... or all
+                            (default: node). `-p` alone lists them.
+  -t, --targets A,B         Exact folder names instead of profiles,
+                            e.g. -t node_modules  or  -t .turbo,.next
       --node-modules        Shortcut for -t node_modules
   -f, --full                Search from your home folder
   -E, --exclude A,B,...     Folder names not to descend into
   -x, --exclude-hidden-directories
                             Skip folders whose name starts with '.'
-      --no-ignore-default   Also look inside .git, .Trash, .cache etc.
+      --no-ignore-default   Also look inside .git, .Trash, Library/Caches etc.
       --include-sensitive   Also show folders apps need (inside ~/Library,
-                            .app bundles, editor extensions, global npm)
-      --no-size             Don't compute sizes (fastest)
+                            .app bundles, editor extensions, global npm); ⚠
+      --no-size             Don't compute sizes first (fastest)
+      --no-index            Walk the whole tree. Default on macOS: after a first
+                            scan, rescans only look at what the file system's
+                            change journal (FSEvents) says has changed
+      --no-cache            Re-measure everything (sizes of unchanged folders
+                            are normally reused from ~/.cache/purgeon; also
+                            turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
       --older-than DAYS     Only folders whose project was last touched DAYS+ ago
-      --limit N             Only the first N results (after sorting)
-  -j, --threads N           Worker threads (default: min(CPUs, 6))
+      --limit N             Only the first N results (after sorting; not in the TUI)
+  -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
+                            16 to delete, on macOS 4)
 
 OUTPUT
-      --json                One JSON document
-      --ndjson              One JSON event per line
+      --json                One JSON document (scan / delete / delete-all)
+      --ndjson              Stream one JSON event per line while scanning
       --npkill-format       With --json/--ndjson: emit npkill 1.0's JSON schema
-      --list                Plain text (the default)
+      --list                Plain text (default when not a TTY)
 
-Exit codes: 0 ok, 1 the folder cannot be opened, 2 bad usage.
-Nothing is deleted: `delete`, `delete-all` and the TUI are not ported from purgeon yet.
-"
+DELETE OPTIONS
+  -y, --yes                 Required by delete-all
+      --dry-run             Show what would be deleted, delete nothing
+      --force               delete: allow paths not named TARGET or flagged risky
+      --background          Return as soon as the folders are out of the projects
+                            and free the space in the background. Default: wait
+                            and show progress until the space is free (Ctrl-C
+                            hands the rest over to the background)
+
+AGENT USAGE
+  varney scan ~/code --json --min-size 50MB
+   varney delete ~/code/a/node_modules ~/code/b/node_modules --json
+  Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
+  Deletes return when the disk space is free; "freed_bytes" is what was really
+  deleted. With --background, "pending_bytes" is still being freed.
+  `delete` refuses anything that is not a real directory named like a TARGET, and
+  paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
+  unless --force is given. Symlinks are never followed.
+
+TUI OPTIONS
+  -a, --select-all          Start with every type chosen and every folder selected
+      --dry-run             Pretend to delete
+      --demo                Try the TUI on made-up folders: no file on your disk is
+                            looked at or deleted
+
+TUI STEPS
+  1 Types      Default (the types of the node profile) is chosen already, so Enter goes on.
+               Worktrees deletes whole git worktrees. -p and -t replace the types here
+  2 How much   Safe     keeps projects changed in the last 7 days (any file outside the
+                        build folders, or their git repository), and worktrees with
+                        unsaved work (not committed, or commits on no branch)
+               Unsafe   everything of the chosen types
+               Manual   every folder in one list, like npkill
+  3 Delete     Safe and Unsafe: a checklist of what goes. Space chooses, Enter asks and
+               deletes. Manual: space deletes right away (keys below)
+  Esc goes back a step
+
+TUI KEYS (list of Manual)
+  ↑/↓ k/j move · PgUp/PgDn · g/G top/bottom
+  t / v     select/unselect row        a  select / unselect all (visible)
+  space / d delete selected rows (or the current row if none) — asks first if >1, or
+            if a worktree has unsaved work;
+            q while deleting frees the rest of the space in the background
+  /         filter by path text        s  cycle sort (size/path/age/found)
+  o         open the project in Finder q  quit    ?  show the keys
+"#
 
 @derive(Copy)
 pub enum Format { Text, Json, Ndjson }
@@ -78,16 +133,69 @@ pub enum Format { Text, Json, Ndjson }
 @derive(Copy)
 pub enum Sort { Size, Path, Age, None }
 
+@derive(Copy, Eq)
+pub enum Mode {
+    Tui
+    Scan
+    Delete
+    DeleteAll
+    /// internal: free the space of folders moved into a trash folder
+    Reap
+}
+
+/// Who decided what to look for.
+@derive(Copy, Eq)
+pub enum TargetsFrom {
+    Default
+    /// `-p`
+    Profiles
+    /// `-t`
+    Names
+}
+
+/// What the TUI looks at, and what a delete does.
+@derive(Copy, Eq)
+pub enum World {
+    Disk
+    /// `--dry-run`: the real folders, but nothing is deleted
+    DryRun
+    /// `--demo`: made-up folders. No file is looked at or deleted
+    Demo
+}
+
 pub struct Options {
-    dir: str,
-    what: Search,
+    mode: Mode,
+    /// where to search, as given
+    dir: Vec<u8>,
+    scan: Scan,
+    /// of `delete`
+    paths: Vec<Vec<u8>>,
+    at: Place,
+    home: str,
+    targets_from: TargetsFrom,
+    world: World,
     format: Format,
     npkill: bool,
     sort: Sort,
     min_size: u64,
     older_than_days: Option<u64>,
     limit: Option<u64>,
-    threads: u64,
+    select_all: bool,
+    yes: bool,
+    force: bool,
+    background: bool,
+}
+
+/// What the command line is read in.
+pub struct Setting {
+    cpus: u64,
+    /// `$HOME` and `$XDG_CACHE_HOME`; empty when not set
+    home: str,
+    xdg_cache: str,
+    /// this program
+    exe: Option<str>,
+    /// stdin and stdout are a terminal
+    interactive: bool,
 }
 
 /// Why there are no options to go on with.
@@ -95,61 +203,106 @@ pub struct Usage { message: str }
 /// Print this and stop: help, the version, the profiles.
 pub struct Info { text: str }
 
-pub fn parse(args: Vec<str>, cpus: u64, home: str) -> Options fails { Usage, Info } {
-    let o = Options {
-        dir: ".",
-        what: Search {
-            targets: profile_targets("node"),
-            excludes: [],
-            ignored: [i.clone() for i in IGNORED],
-            exclude_hidden: false,
-            include_sensitive: false,
-            home_library: std.path.join(home, "Library"),
-            no_size: false,
+/// How many threads delete on one disk at the same time.
+pub fn Options.delete_threads(o: Options) -> u64 { o.at.threads ?? default_delete_threads() }
+
+/// Defaults before any argument is read.
+pub fn defaults(at: Setting) -> Options {
+    let cache = cache_folder(at.xdg_cache, at.home)
+    Options {
+        mode: if at.interactive { .Tui } else { .Scan },
+        dir: bytes("."),
+        scan: Scan {
+            root: [],
+            what: Search {
+                targets: profile_targets("node"),
+                excludes: [],
+                ignored: [i.clone() for i in IGNORED],
+                exclude_hidden: false,
+                include_sensitive: false,
+                home_library: std.path.join(at.home, "Library"),
+                no_size: false,
+                repos: false,
+                changed_since: .None,
+            },
+            threads: std.num.min(at.cpus, 6u64),
+            cache: cache.clone(),
+            no_cache: false,
+            no_index: false,
+            recent: .None,
+            worktrees: false,
         },
+        paths: [],
+        at: Place { cache: move cache, exe: at.exe.clone(), threads: .None },
+        home: at.home.clone(),
+        targets_from: .Default,
+        world: .Disk,
         format: .Text,
         npkill: false,
         sort: .Size,
         min_size: 0,
         older_than_days: .None,
         limit: .None,
-        threads: std.num.min(cpus, 6u64),
+        select_all: false,
+        yes: false,
+        force: false,
+        background: false,
     }
-    let dirs: Vec<str> = []
+}
+
+pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
+    let o = defaults(at)
+    let args = [text(a) for a in raw]
     let i: u64 = 0
+    if args.len() > 0 {
+        i = 1
+        match args[0] {
+            "scan" | "list" | "ls" => { o.mode = .Scan },
+            "delete" | "rm" => { o.mode = .Delete },
+            "delete-all" => { o.mode = .DeleteAll },
+            "__reap" => { o.mode = .Reap },
+            "tui" => { o.mode = .Tui },
+            _ => { i = 0 },
+        }
+    }
+    let dirs: Vec<Vec<u8>> = [] // any bytes: paths need not be UTF-8
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        if i == 1 {
-            if a == "scan" || a == "list" || a == "ls" { continue }
-            if a == "delete" || a == "rm" || a == "delete-all" || a == "tui" {
-                fail Usage { message: "`$a` is not ported from purgeon yet" }
-            }
-        }
         match a {
             "-h" | "--help" => fail Info { text: HELP },
             "-V" | "--version" => fail Info { text: "varney $VERSION\n" },
             "-t" | "--target" | "--targets" => {
-                o.what.targets = [Target.plain(n) for n in names(value(args, mut i, a)?)]
-                if o.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
+                o.scan.what.targets = [Target.plain(n) for n in names(value(args, mut i, a)?)]
+                if o.scan.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
+                o.targets_from = .Names
             },
-            "--node-modules" => { o.what.targets = [Target.plain("node_modules")] },
+            "--node-modules" => { o.scan.what.targets = [Target.plain("node_modules")]; o.targets_from = .Names },
             "-p" | "--profile" | "--profiles" => {
                 if i == args.len() || args[i].starts_with("-") { fail Info { text: list_profiles() } }
-                o.what.targets = []
+                o.scan.what.targets = []
                 for p in names(value(args, mut i, a)?) {
                     let more = profile_targets(p)
                     if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
-                    for t in move more { add_target(mut o.what.targets, move t) }
+                    for t in move more { add_target(mut o.scan.what.targets, move t) }
                 }
+                o.targets_from = .Profiles
             },
-            "-f" | "--full" => dirs.push(home.clone()),
-            "-d" | "--directory" => dirs.push(value(args, mut i, a)?),
-            "-E" | "--exclude" => { for n in names(value(args, mut i, a)?) { o.what.excludes.push(n.clone()) } },
-            "-x" | "--exclude-hidden-directories" => { o.what.exclude_hidden = true },
-            "--no-ignore-default" => { o.what.ignored = [] },
-            "--include-sensitive" => { o.what.include_sensitive = true },
-            "--no-size" | "--no-stats" => { o.what.no_size = true },
+            "-f" | "--full" => {
+                if at.home.is_empty() { fail Usage { message: "HOME not set" } }
+                dirs.push(bytes(at.home))
+            },
+            "-d" | "--directory" => { let _ = value(args, mut i, a)?; dirs.push(raw[i - 1].clone()) },
+            "-E" | "--exclude" => { for n in names(value(args, mut i, a)?) { o.scan.what.excludes.push(n.clone()) } },
+            "-x" | "--exclude-hidden-directories" => { o.scan.what.exclude_hidden = true },
+            "--no-ignore-default" => { o.scan.what.ignored = [] },
+            "--include-sensitive" => { o.scan.what.include_sensitive = true },
+            "-a" | "--select-all" => { o.select_all = true },
+            "--no-size" | "--no-stats" => { o.scan.what.no_size = true },
+            "--no-cache" => { o.scan.no_cache = true },
+            "--no-index" => { o.scan.no_index = true },
+            "--background" => { o.background = true },
+            "--wait" => { o.background = false }, // the default
             "-s" | "--sort" => {
                 let by = value(args, mut i, a)?
                 o.sort = match by {
@@ -158,12 +311,14 @@ pub fn parse(args: Vec<str>, cpus: u64, home: str) -> Options fails { Usage, Inf
                 }
             },
             "-j" | "--threads" => {
-                o.threads = number(value(args, mut i, a)?, a)?
-                if o.threads == 0 || o.threads > 256 { fail Usage { message: "bad thread count" } }
+                let n = number(value(args, mut i, a)?, "thread count")?
+                if n == 0 { fail Usage { message: "bad thread count" } }
+                o.scan.threads = std.num.min(n, MOST_THREADS)
+                o.at.threads = .Some(o.scan.threads)
             },
             "--min-size" => {
-                let .Some(bytes) = parse_size(value(args, mut i, a)?) else { fail Usage { message: "bad --min-size" } }
-                o.min_size = bytes
+                let .Some(size) = parse_size(value(args, mut i, a)?) else { fail Usage { message: "bad --min-size" } }
+                o.min_size = size
             },
             "--older-than" => { o.older_than_days = .Some(number(value(args, mut i, a)?, a)?) },
             "--limit" => { o.limit = .Some(number(value(args, mut i, a)?, a)?) },
@@ -171,18 +326,54 @@ pub fn parse(args: Vec<str>, cpus: u64, home: str) -> Options fails { Usage, Inf
             "--json" => { o.format = .Json },
             "--ndjson" | "--json-stream" => { o.format = .Ndjson },
             "--npkill-format" => { o.npkill = true },
-            // There is no cache and no change journal yet, so these change nothing.
-            "--no-cache" | "--no-index" | "-e" | "--hide-errors" => (),
+            "--delete-all" => { o.mode = .DeleteAll },
+            "-y" | "--yes" => { o.yes = true },
+            "--dry-run" => { if !(o.world is .Demo) { o.world = .DryRun } },
+            "--demo" => { o.world = .Demo },
+            "--force" => { o.force = true },
+            "-e" | "--hide-errors" => (),
             _ => {
                 if a.starts_with("-") && a.len() > 1 { fail Usage { message: "unknown option '$a'" } }
-                dirs.push(a)
+                dirs.push(raw[i - 1].clone())
             },
         }
     }
-    if dirs.len() > 1 { fail Usage { message: "only one directory can be given" } }
-    if dirs.len() == 1 { o.dir = dirs[0].clone() }
+    if o.world is .Demo {
+        if !(o.mode is .Tui) || !at.interactive {
+            fail Usage { message: "--demo only shows the TUI: run it in a terminal, without a command" }
+        }
+        o.scan.no_cache = true
+    }
+    if o.mode is .Tui && !at.interactive { o.mode = .Scan }
+    if o.mode is .Tui {
+        if o.limit is .Some(_) { fail Usage { message: "--limit works with scan and delete-all, not in the TUI" } }
+        o.scan.recent = .Some(std.num.max(std.num.min(o.older_than_days ?? 0, MOST_DAYS) * 86400, RECENT_SECS))
+        if o.targets_from is .Default {
+            // The first step of the TUI shows everything there is, and starts with the default.
+            o.scan.what.targets = profile_targets("all")
+            o.scan.worktrees = true
+        }
+    }
+    match o.mode {
+        .Reap => { o.paths = [from_plain_or_hex(d) for d in dirs] },
+        .Delete => {
+            if dirs.is_empty() { fail Usage { message: "delete needs at least one PATH" } }
+            o.paths = move dirs
+        },
+        _ => {
+            if dirs.len() > 1 { fail Usage { message: "only one directory can be given" } }
+            if dirs.len() == 1 { o.dir = dirs[0].clone() }
+        },
+    }
     o
 }
+
+/// More threads than this do not help anywhere.
+priv const MOST_THREADS: u64 = 256
+/// Older than the clock itself; keeps the seconds within a number.
+pub const MOST_DAYS: u64 = 100_000_000
+
+pub fn target_names(targets: Vec<Target>) -> str { std.text.join([t.name.clone() for t in targets], ",") }
 
 priv fn value(args: Vec<str>, mut i: u64, option: str) -> str fails { Usage } {
     if i == args.len() { fail Usage { message: "$option needs a value" } }
@@ -191,7 +382,7 @@ priv fn value(args: Vec<str>, mut i: u64, option: str) -> str fails { Usage } {
 }
 
 priv fn number(text: str, option: str) -> u64 fails { Usage } {
-    try { std.num.parse_u64(text)? } catch { _ => fail Usage { message: "bad $option" } }
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail Usage { message: "bad $option" } }
 }
 
 /// The parts between the commas.

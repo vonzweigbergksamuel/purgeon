@@ -1,0 +1,92 @@
+/// A whole scan: the walker together with the size cache, the change journal and project ages.
+namespace varney
+
+pub struct Scan {
+    /// where to search, without symlinks on the way there
+    root: Vec<u8>,
+    what: Search,
+    threads: u64,
+    /// varney's own folder
+    cache: Option<Vec<u8>>,
+    no_cache: bool,
+    /// always walk the whole tree, ignore the change journal
+    no_index: bool,
+    /// also look for files changed in this many last seconds (TUI only)
+    recent: Option<u64>,
+    /// also look for git worktrees (TUI only)
+    worktrees: bool,
+}
+
+pub fn Scan.uses_cache(s: Scan) -> bool { !s.no_cache && !s.what.no_size }
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv struct SearchThread { start: Start, what: Search, sizes: Map<Vec<u8>, Size>, threads: u64, out: std.sync.Sink<Event> }
+
+priv fn SearchThread.run(move s: SearchThread) needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let SearchThread { start, what, sizes, threads, out } = move s
+    let from = std.perf.now_ns()
+    search(start, what, sizes, threads, out)
+    tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
+    std.sync.Sink.release(move out)
+}
+
+/// `search` on a thread of its own. `Done` comes last.
+pub fn start_search(
+    move start: Start, move what: Search, move sizes: Map<Vec<u8>, Size>, threads: u64, out: std.sync.Sink<Event>,
+) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let all = SearchThread { start: move start, what: move what, sizes: move sizes, threads, out: out.share() }
+    match std.sys.Thread.spawn(move all, { move s => s.run() }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run(); .None },
+    }
+}
+
+/// Wait for a thread, if there is one.
+pub fn wait_for(move t: Option<std.sys.Thread<()>>) { match move t { .Some(one) => std.sys.Thread.join(move one), .None => () } }
+
+priv struct ScanThread { s: Scan, out: std.sync.Sink<Event> }
+
+/// Search `s.root` for target folders. Sends `Index` first, then `Found` and `Known` per folder
+/// (never `Sized`), then `Done`.
+pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+    match std.sys.Thread.spawn(ScanThread { s: s.clone(), out: out.share() }, { move t => t.run() }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run(); .None },
+    }
+}
+
+priv struct Pending { path: Vec<u8>, sig: u64 }
+
+priv fn ScanThread.run(move t: ScanThread) needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let ScanThread { s, out } = move t
+    let from = std.perf.now_ns()
+    tell(out, .Index { how: "off" })
+    let sizes = if s.uses_cache() { load_sizes(s.cache) } else { Map.new<Vec<u8>, Size>() }
+    let inner: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = inner.sink()
+    let walker = start_search(.Tree(s.root.clone()), s.what.clone(), move sizes, s.threads, to)
+    let waiting = Map.new<u64, Pending>()
+    while true {
+        let ev = try { inner.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        match move ev {
+            .Found { id, path, sig } => {
+                waiting.insert(id, Pending { path: path.clone(), sig })
+                tell(out, .Found { id, path: move path, sig })
+            },
+            .Sized { id, bytes } => {
+                let .Some(p) = waiting.remove(id) else { continue }
+                let mtime = project_mtime(p.path)
+                tell(out, .Known { id, path: p.path.clone(), sig: p.sig, bytes, mtime })
+            },
+            .Done { .. } => break,
+            other => tell(out, move other),
+        }
+    }
+    wait_for(move walker)
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move inner)
+    tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
+    std.sync.Sink.release(move out)
+}
