@@ -5,7 +5,7 @@ pub struct Collected {
     hits: Vec<Hit>,
     /// folders with a `.git` in them
     repos: Vec<Vec<u8>>,
-    /// git worktrees inside build folders
+    /// git worktrees seen while measuring
     nested: Vec<Vec<u8>>,
     took_ms: u64,
     seen: u64,
@@ -139,7 +139,7 @@ struct Refused { path: Vec<u8>, why: str }
 priv const RISKY: str = "risky location (use --force)"
 
 /// What `delete` does with the linked worktree at `path`. None: there is none that may be deleted.
-priv fn worktree_to_delete(o: Options, path: [u8]) -> Option<Result<HitTree, str>>
+priv fn worktree_to_delete(o: Options, by: LastCheck, path: [u8]) -> Option<Result<HitTree, str>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let .Some(w) = worktree_at(path) else { return .None }
     if !o.scan.worktrees {
@@ -147,7 +147,7 @@ priv fn worktree_to_delete(o: Options, path: [u8]) -> Option<Result<HitTree, str
         return if o.force { .None } else { .Some(.Err("is a git worktree (use -p worktrees, which checks it for unsaved work)")) }
     }
     if !o.force && worktree_risk(text(path), o.scan.what.home) is .Some(_) { return .Some(.Err(RISKY)) }
-    let lost = unsaved(w)
+    let lost = unsaved_with(w, by.trees)
     if !o.force && lost is .Some(what) { return .Some(.Err("unsaved work: $what (use --force to lose it)")) }
     .Some(.Ok(HitTree { branch: w.branch.clone(), unsaved: lost }))
 }
@@ -155,7 +155,7 @@ priv fn worktree_to_delete(o: Options, path: [u8]) -> Option<Result<HitTree, str
 /// What a delete of `folders` goes by.
 priv fn last_check(o: Options, folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>) -> LastCheck
     needs { std.os.Libc, BulkSys, PathSys } {
-    LastCheck { targets: o.scan.what.targets.clone(), home: o.scan.what.home.clone(), trees: worktrees_near(folders, repos, nested) }
+    LastCheck { targets: o.scan.what.targets.clone(), home: o.scan.what.home.clone(), trees: worktrees_near(folders, repos, nested), stay: [] }
 }
 
 /// Why a path must not be deleted. None: it may.
@@ -204,7 +204,7 @@ priv fn delete_now(
     let requests: Vec<Request> = []
     for i in 0..candidates.len() {
         let h = candidates[i]
-        requests.push(Request { id: i, path: h.path.clone(), grounds: h.grounds(any_folder), risky: h.risk is .Some(_) })
+        requests.push(Request { id: i, path: h.path.clone(), grounds: h.grounds(any_folder), risky: o.force && h.risk is .Some(_) })
     }
     let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
@@ -352,6 +352,28 @@ priv fn real_parent(path: [u8]) -> Vec<u8> needs { std.os.Libc, PathSys } {
     join(dir, name)
 }
 
+/// Whether `delete` may take the folder `path`, and what it is when it is a worktree.
+priv fn may_delete(o: Options, by: LastCheck, path: [u8]) -> Result<Option<HitTree>, str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match worktree_to_delete(o, by, path) {
+        .Some(.Ok(t)) => .Ok(.Some(t)),
+        .Some(.Err(why)) => .Err(why),
+        .None => match refuse_reason(o, by, path) { .Some(why) => .Err(why), .None => .Ok(.None) },
+    }
+}
+
+/// Whatever was refused also keeps the folders around it.
+priv fn refuse_around(mut hits: Vec<Hit>, mut refused: Vec<Refused>) needs { std.os.Libc } {
+    let stay = [r.path.clone() for r in refused if there(r.path)]
+    let rest: Vec<Hit> = []
+    for h in hits {
+        let inside = [p.clone() for p in stay if within(p, h.path)]
+        if inside.is_empty() { rest.push(h.clone()); continue }
+        refused.push(Refused { path: h.path.clone(), why: "holds a folder that was refused: ${text(inside[0])}" })
+    }
+    hits = move rest
+}
+
 pub fn run_delete(
     o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
@@ -366,15 +388,9 @@ pub fn run_delete(
     for given in o.paths {
         let path = real_parent(given)
         if ok.any({ p => same(p, path) }) { continue }
-        let tree: Option<HitTree> = .None
-        let why: Option<str> = match worktree_to_delete(o, path) {
-            .Some(.Ok(t)) => { tree = .Some(t); .None },
-            .Some(.Err(why)) => .Some(why),
-            .None => refuse_reason(o, by, path),
-        }
-        match why {
-            .Some(why) => refused.push(Refused { path: move path, why }),
-            .None => { ok.push(move path); trees.push(move tree) },
+        match may_delete(o, by, path) {
+            .Err(why) => refused.push(Refused { path: move path, why }),
+            .Ok(tree) => { ok.push(move path); trees.push(tree) },
         }
     }
     // Sizes: from the size cache when the folder is unchanged, else measured.
@@ -392,14 +408,20 @@ pub fn run_delete(
     by = last_check(o, ok, [], nested)
     let hits: Vec<Hit> = [] // without an age: the projects are not searched for that
     for i in 0..ok.len() {
-        if trees[i] is .None && nested.any({ w => within(w, ok[i]) }) && refuse_reason(o, by, ok[i]) is .Some(why) {
-            refused.push(Refused { path: ok[i].clone(), why })
-            continue
+        // Measuring took a while, and has shown which worktrees are in it.
+        if nested.any({ w => within(w, ok[i]) && !same(w, ok[i]) }) {
+            match may_delete(o, by, ok[i]) {
+                .Err(why) => { refused.push(Refused { path: ok[i].clone(), why }); continue },
+                .Ok(tree) => { trees[i] = tree },
+            }
         }
         let home = o.scan.what.home
         let risk = if trees[i] is .Some(_) { worktree_risk(text(ok[i]), home) } else { risk_reason(ok[i], home) }
+        if risk is .Some(_) && !o.force { refused.push(Refused { path: ok[i].clone(), why: RISKY }); continue }
         hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: .None, risk, tree: trees[i].clone() })
     }
+    // Whoever forces it has named the folder.
+    if !o.force { refuse_around(mut hits, mut refused) }
     delete_and_report(o, by, move hits, refused, o.force, leave, busy)
 }
 
@@ -422,6 +444,7 @@ pub fn run_delete_all(
             .None => safe.push(h.clone()),
         }
     }
+    refuse_around(mut safe, mut refused)
     delete_and_report(o, by, move safe, refused, false, leave, busy)
 }
 
@@ -431,5 +454,5 @@ priv fn keep_reason(o: Options, by: LastCheck, h: Hit) -> Option<str>
     if h.risk is .Some(_) && !o.force { return .Some(RISKY) }
     // One --force for everything is no agreement to lose the work in each.
     if h.unsaved() is .Some(what) { return .Some("unsaved work: $what (only `delete` with --force and its path deletes it)") }
-    if h.tree is .Some(_) { .None } else { kept_for_worktree(h.path, by.trees) }
+    kept_for_worktree(h.path, by.trees)
 }

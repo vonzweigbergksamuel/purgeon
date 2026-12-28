@@ -111,6 +111,22 @@ test "a build folder stays for the worktrees in it" {
         assert kept_for_worktree(other, near) is .None && kept_for_worktree(t.b("main/build/deep/w/build"), near) is .None
         t.git("main", ["worktree", "lock", t.p("other/build/v")])?
         assert kept_for_worktree(other, near) is .Some(why) && why.contains("locked")
+        // One in another worktree counts for that too, but none counts for itself.
+        assert unsaved_with(got(worktree_at(t.b("main/build/deep/w")))?, near) == .Some("1 file not committed")
+        t.git("main", ["worktree", "add", "-q", t.p("outer")])?
+        t.text("main/.git/info/exclude", "node_modules")?
+        let outer = got(worktree_at(t.b("outer")))?
+        let deep = t.b("outer/node_modules/w")
+        std.sys.Fs.make_dir_all(t.p("foreign"))?
+        t.git("foreign", ["init", "-q"])?
+        t.git("foreign", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "a"])?
+        t.git("foreign", ["worktree", "add", "-q", text(deep)])?
+        assert unsaved_with(outer, [deep.clone()]) is .None
+        t.text("outer/node_modules/w/idea", "x")?
+        assert unsaved(outer) is .None && unsaved_with(outer, [deep.clone()]) is .Some(why) && why == "holds a worktree with unsaved work: ${text(deep)}"
+        // the last check too, unless the user has agreed to it
+        assert check_worktree(t.b("outer"), .None, [deep.clone()]) is .Err(_) && check_worktree(t.b("outer"), .None, []) is .Ok(_)
+        assert check_worktree(t.b("outer"), unsaved_with(outer, [deep.clone()]), [deep]) is .Ok(_)
         // and one whose repository is gone
         t.rename("main", "moved")?
         assert kept_for_worktree(other, near) is .Some(_)
@@ -149,7 +165,7 @@ test "looking at a worktree runs no command from its repository" {
 /// What the last check says. "" for yes.
 priv fn Tree.last_check(t: Tree, rel: str, agreed: Option<str>) -> str
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    match check_worktree(t.b(rel), agreed) { .Ok(_) => "", .Err(why) => why.clone() }
+    match check_worktree(t.b(rel), agreed, []) { .Ok(_) => "", .Err(why) => why.clone() }
 }
 
 test "a repository inside a worktree counts as unsaved work" {

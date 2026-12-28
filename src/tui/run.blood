@@ -33,12 +33,13 @@ priv fn PretendDelete.run(move d: PretendDelete) needs { std.sys.Clock } {
 /// Delete the folders of `order`, all at once: selecting everything is as fast as `delete-all`.
 /// Only this and the start of the scan know whether the folders are real.
 priv fn carry_out(
-    o: Options, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>, move order: Order, turns: std.sync.Shared<Turns>,
+    o: Options, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>, stay: Vec<Vec<u8>>, move order: Order, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) -> Option<std.sys.Thread<()>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     if o.world is .Disk {
         let by = last_check(o, [r.path.clone() for r in order.requests], repos, nested)
+        by.stay = stay.clone()
         let how = Deleting { by, at: o.at.clone(), background: false, stop_in_place: false }
         return start_delete(move how, order.requests.clone(), turns, leave, out)
     }
@@ -118,7 +119,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
             next = match events.try_recv() { .Ok(more) => .Some(move more), .Err(_) => .None }
         }
         while !t.orders.is_empty() {
-            threads.push_linear(carry_out(o, t.repos, t.nested, t.orders[0].clone(), turns, leave, to))
+            threads.push_linear(carry_out(o, t.repos, t.nested, t.stay(), t.orders[0].clone(), turns, leave, to))
             t.orders = t.orders[1..].to_vec()
         }
         if t.reveal is .Some(project) { threads.push_linear(reveal(project)); t.reveal = .None }

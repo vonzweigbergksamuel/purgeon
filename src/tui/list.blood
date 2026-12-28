@@ -222,7 +222,7 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
             }
             match it.unsaved() {
                 .Some(what) => b.put("33", " ⚠ Unsaved work: $what"),
-                .None => if it.tree is .Some(_) { b.put("32", ", all work is saved") },
+                .None => if it.tree is .Some(_) && t.kept_for(id) is .None { b.put("32", ", all work is saved") },
             }
             if t.kept_for(id) is .Some(what) { b.put("33", " ⚠ Kept: $what") }
             if it.risk is .Some(why) { b.put("33", " ⚠ Apps may need this: $why") }

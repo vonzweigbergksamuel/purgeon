@@ -55,7 +55,7 @@ test "a trash folder swapped for a symlink redirects nothing" {
 }
 
 /// For a last check that only goes by these.
-fn only(targets: Vec<Target>) -> LastCheck { LastCheck { targets: targets.clone(), home: "", trees: [] } }
+fn only(targets: Vec<Target>) -> LastCheck { LastCheck { targets: targets.clone(), home: "", trees: [], stay: [] } }
 
 fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Option<NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {

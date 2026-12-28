@@ -162,7 +162,7 @@ priv fn ScanThread.run(move t: ScanThread)
 }
 
 /// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are
-/// done, with the git worktrees that are in them.
+/// done, with the git worktrees that they are or that are in them.
 pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size }) -> Vec<Vec<u8>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
     let nested: Vec<Vec<u8>> = []

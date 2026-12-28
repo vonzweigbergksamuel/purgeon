@@ -368,6 +368,17 @@ test "a build folder with an unsaved worktree in it is not offered" {
     assert t.items[2].status is .GoneAlong
 }
 
+test "a worktree is not offered when a folder in it could not be deleted" {
+    let t = tui([("tree", 10), ("tree/node_modules", 9), ("tree-2", 1)])?
+    t.make_tree(0, .Saved)
+    t.make_tree(2, .Saved)
+    assert in_order(t.preset(.Unsafe)) == [0, 2] && t.stay().is_empty()
+    let _ = t.apply(.Deleted { id: 1, trouble: .Some("is a symlink") })
+    assert t.preset(.Unsafe) == [2] && t.stay() == [bytes("/work/tree/node_modules")]
+    t.press("g")
+    assert t.screen(24, 100).contains("Kept: node_modules in it failed")
+}
+
 test "unsaved work is never deleted without a question" {
     let t = tui([("tree", 10), ("tree/node_modules", 9)])?
     t.make_tree(0, .Unsaved("x"))

@@ -11,7 +11,7 @@ pub enum Event {
     Known { id: u64, path: Vec<u8>, sig: u64, bytes: u64, mtime: Option<i64> }
     /// A folder with a `.git` in it (only with `Search.repos`).
     Repo { path: Vec<u8> }
-    /// A git worktree inside a found folder, seen while that was measured.
+    /// A git worktree in a folder, or that folder itself, seen while it was measured.
     Nested { path: Vec<u8> }
     /// A folder outside the build folders that could not be read, or not all of it (only with
     /// `Search.repos` or `Search.times`).

@@ -20,7 +20,7 @@ pub struct Request {
     id: u64,
     path: Vec<u8>,
     grounds: Grounds,
-    /// whoever asked knew that apps may need it
+    /// whoever asked knew that apps may need it, and agreed
     risky: bool,
 }
 
@@ -30,6 +30,8 @@ pub struct LastCheck {
     home: str,
     /// see `worktrees_near`
     trees: Vec<Vec<u8>>,
+    /// folders that had to stay earlier: nothing around them goes
+    stay: Vec<Vec<u8>>,
 }
 
 /// Why a folder may not be deleted.
@@ -78,7 +80,7 @@ pub fn check_deletable(by: LastCheck, r: Request) -> Result<Option<Worktree>, No
             if !r.risky && risk_reason(r.path, by.home) is .Some(why) { return .Err(.Kept("apps may need it now: $why")) }
             match kept_for_worktree(r.path, by.trees) { .Some(why) => .Err(.Kept(why)), .None => .Ok(.None) }
         },
-        .Worktree { agreed } => match check_worktree(r.path, agreed) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
+        .Worktree { agreed } => match check_worktree(r.path, agreed, by.trees) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
     }
 }
 
@@ -109,17 +111,17 @@ pub struct Deleting {
 /// Delete the folders of `requests`. Each folder is first renamed into a trash folder on the same
 /// disk: all or nothing, so a project never ends up with half a folder. Then its space is freed,
 /// here (reporting progress) or by a detached background process (`background`, or when the user
-/// leaves). Folders that cannot be moved are deleted in place. A folder around one that had to stay
-/// stays too. Reports any number of `Freed`, then one `Deleted` or `Pending` per request.
+/// leaves). Folders that cannot be moved are deleted in place, after another check. A folder around
+/// one that had to stay stays too. Reports any number of `Freed`, then one `Deleted` or `Pending` per request.
 pub fn delete_folders(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
-    let in_place: Vec<varney.cleared.Cleared> = []
+    let in_place: Vec<Request> = []
     let moved: Vec<Doomed> = []
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
     let batches = Vec.new_linear<Batch>()
-    let stays: Vec<Vec<u8>> = []
+    let stays = how.by.stay.clone()
     for r in requests {
         if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
         if in_place.any({ c => within(c.path, r.path) }) {
@@ -145,7 +147,7 @@ pub fn delete_folders(
                 from.push(r.path.clone())
                 if ok.tree is .Some(w) { forget_worktree(w) }
             },
-            .Err(_) => in_place.push(move ok),
+            .Err(_) => in_place.push(r.clone()),
         }
     }
     let trashes = [b.trash.clone() for b in batches]
@@ -174,11 +176,34 @@ pub fn delete_folders(
     let _ = delete_in_place(how, in_place, turns, leave, out)
 }
 
-/// Returns those that are still there.
+/// Delete folders that cannot be moved, none of which is in another. Each is checked again: others
+/// were checked and moved since. Build folders go together, and then each worktree right after its
+/// own check, as that takes a while and it can hold work. Returns those that are still there.
 priv fn delete_in_place(
+    how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
+) -> Vec<Vec<u8>> needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    let together: Vec<varney.cleared.Cleared> = []
+    for r in requests { if !(r.grounds is .Worktree { .. }) && still_cleared(how, r, leave, out) is .Some(c) { together.push(c) } }
+    remove_in_place(how, together, turns, leave, out)
+    for r in requests { if r.grounds is .Worktree { .. } && still_cleared(how, r, leave, out) is .Some(c) { remove_in_place(how, [c], turns, leave, out) } }
+    [r.path.clone() for r in requests if there(r.path)]
+}
+
+/// The check right before a delete in place. None: it stays, and the reason is told.
+priv fn still_cleared(how: Deleting, r: Request, leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>) -> Option<varney.cleared.Cleared>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    if how.stop_in_place && left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); return .None }
+    match varney.cleared.check(how.by, r) {
+        .Ok(c) => .Some(c),
+        .Err(why) => { fail_one(out, r.id, "${text(r.path)}: ${why.changed()}"); .None },
+    }
+}
+
+priv fn remove_in_place(
     how: Deleting, checked: Vec<varney.cleared.Cleared>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
-) -> Vec<Vec<u8>> needs { std.sys.Threads, std.os.Libc, BulkSys, std.sys.Process } {
+) needs { std.sys.Threads, std.os.Libc, BulkSys, std.sys.Process } {
     let list: Vec<Doomed> = []
     let which: Vec<u64> = []
     let folders = Vec.new_linear<std.os.DirFd>()
@@ -211,7 +236,6 @@ priv fn delete_in_place(
         }
     }
     for c in checked { if c.tree is .Some(w) { forget_worktree(w) } }
-    [c.path.clone() for c in checked if there(c.path)]
 }
 
 pub fn left(leave: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { leave.with { l => l.load(.SeqCst) } }

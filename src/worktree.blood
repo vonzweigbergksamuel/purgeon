@@ -89,12 +89,24 @@ pub fn git_activity(dir: [u8]) -> Option<i64> needs { std.os.Libc } {
 /// A worktree as its repository knows it.
 priv struct Linked { dir: Vec<u8>, locked: bool }
 
-/// The worktrees of the repository `git` (its `.git` folder) that exist.
+/// `path` without symlinks, as far as it can be followed. None: there is nothing there.
+priv fn real_as_far(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc, PathSys } {
+    try { .Some(real(path)?) } catch { std.os.Errno { code } => {
+        if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+        match (parent(path), leaf(path)) {
+            (.Some(up), .Some(name)) => if real_as_far(up) is .Some(dir) { .Some(join(dir, name)) } else { .None },
+            _ => .Some(path.to_vec()),
+        }
+    } }
+}
+
+/// The worktrees of the repository `git` (its `.git` folder) that exist, or may: also those in a
+/// folder that cannot be read.
 priv fn linked(git: [u8]) -> Vec<Linked> needs { std.os.Libc, BulkSys, PathSys } {
     let out: Vec<Linked> = []
     for admin in paths_in(join(git, "worktrees")) {
         let .Some(link) = pointer(join(admin, "gitdir"), "") else { continue }
-        let .Some(dir) = real_opt(parent(link)) else { continue }
+        let .Some(dir) = real_as_far(parent(link) ?? link) else { continue }
         out.push(Linked { dir, locked: there(join(admin, "locked")) })
     }
     out
@@ -126,15 +138,18 @@ pub fn find_worktrees(what: Search, root: [u8], repos: Vec<Vec<u8>>) -> Vec<Work
     out
 }
 
-/// Does the `.git` in `dir` say that it is a linked worktree?
+/// Does the `.git` in `dir` say that it is a linked worktree? One that cannot be read may.
 pub fn is_linked(dir: [u8]) -> bool needs { std.os.Libc } {
-    pointer(join(dir, ".git"), "gitdir: ") is .Some(admin) && parent(admin) is .Some(all)
+    let git = join(dir, ".git")
+    let st = try { std.os.lstat_bytes(git)? } catch { std.os.Errno { code } => return code != std.os.ENOENT && code != std.os.ENOTDIR }
+    if kind_of(st) is .File && read_file(git) is .None { return true }
+    pointer(git, "gitdir: ") is .Some(admin) && parent(admin) is .Some(all)
         && leaf(all) is .Some(n) && same(n, "worktrees")
 }
 
-/// The worktrees that may be in one of `folders`, also locked ones. The folders are not searched for
-/// them, which would take as long as measuring. Known are those of the repositories around them, of
-/// `repos`, which the scan has found, and `nested`, which it has seen in a build folder.
+/// The worktrees that may be in one of `folders`, also locked ones, sorted. The folders are not
+/// searched for them, which would take as long as measuring. Known are those of the repositories
+/// around them, of `repos`, which the scan has found, and `nested`, which were seen while measuring.
 pub fn worktrees_near(folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>) -> Vec<Vec<u8>>
     needs { std.os.Libc, BulkSys, PathSys } {
     let all = Map.new<Vec<u8>, bool>() // folder -> is it a repository?
@@ -147,16 +162,16 @@ pub fn worktrees_near(folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Ve
         }
     }
     all.retain({ _, is_repo => is_repo })
-    let out = worktrees_of(all.keys())
-    for w in nested { out.push(w.clone()) }
-    out
+    let out = Map.new<Vec<u8>, bool>()
+    for list in [worktrees_of(all.keys()), nested.clone()] { for w in list { out.insert(w.clone(), true) } }
+    sorted_paths(out)
 }
 
-/// Why the build folder `dir` must stay: one of `trees` is in it, and is locked or would lose work.
+/// Why the folder `dir` must stay: one of `trees` is in it, and is locked or would lose work.
 pub fn kept_for_worktree(dir: [u8], trees: Vec<Vec<u8>>) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     for path in trees {
-        if !within(path, dir) || !is_linked(path) { continue }
+        if !within(path, dir) || same(path, dir) || !is_linked(path) { continue }
         let why: Option<str> = match worktree_at(path) {
             .Some(w) => if unsaved(w) is .Some(_) { .Some("with unsaved work") } else { .None },
             .None => .Some("that is locked or that git cannot check"),
@@ -285,7 +300,24 @@ priv fn hidden_files(w: Worktree) -> Option<u64> needs { std.os.Libc, std.sys.Pr
 }
 
 /// What deleting `w` would lose. Anything unclear counts. None: nothing. The scan and the last
-/// check both ask this, so they cannot disagree.
+/// check both ask this, so they cannot disagree. `trees`: see `worktrees_near`. `git`
+/// says nothing about those in ignored folders, and `unsaved` nothing about those in build folders.
+pub fn unsaved_with(w: Worktree, trees: Vec<Vec<u8>>) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    and_inside(unsaved(w), w, trees)
+}
+
+/// `own`: what `unsaved` says of `w`.
+priv fn and_inside(own: Option<str>, w: Worktree, trees: Vec<Vec<u8>>) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match (own, kept_for_worktree(w.path, trees)) {
+        (.Some(a), .Some(b)) => .Some("$a, $b"),
+        (.Some(a), .None) => .Some(a.clone()),
+        (.None, inside) => inside.clone(),
+    }
+}
+
+/// The same, without the worktrees in its build folders.
 pub fn unsaved(w: Worktree) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let lost: Vec<str> = []
@@ -320,10 +352,10 @@ pub fn unsaved(w: Worktree) -> Option<str>
 }
 
 /// The last check, right before the worktree at `dir` is deleted. `agreed`: see `Grounds.Worktree`.
-pub fn check_worktree(dir: [u8], agreed: Option<str>) -> Result<Worktree, str>
+pub fn check_worktree(dir: [u8], agreed: Option<str>, trees: Vec<Vec<u8>>) -> Result<Worktree, str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let .Some(w) = worktree_at(dir) else { return .Err("no longer a worktree that can be deleted") }
-    let now = unsaved(w)
+    let now = unsaved_with(w, trees)
     if now is .None || now == agreed { return .Ok(w) }
     .Err("kept, it has unsaved work now: ${now ?? ""}")
 }
@@ -339,19 +371,19 @@ pub fn forget_worktree(w: Worktree) needs { std.os.Libc, std.sys.Process } {
 /// One of the threads that check worktrees with git.
 priv struct CheckThread {
     found: Vec<Worktree>,
-    first_id: u64,
     next: std.sync.Shared<std.sync.Atomic<u64>>,
     out: std.sync.Sink<Event>,
 }
 
+priv fn checked(lost: Option<str>) -> Checked { match lost { .Some(what) => .Unsaved(what.clone()), .None => .Saved } }
+
 priv fn CheckThread.run(move t: CheckThread)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    let CheckThread { found, first_id, next, out } = move t
+    let CheckThread { found, next, out } = move t
     while true {
         let i = next.with { n => n.fetch_add(1, .SeqCst) }
         if i >= found.len() { break }
-        let work = match unsaved(found[i]) { .Some(what) => Checked.Unsaved(what), .None => Checked.Saved }
-        tell(out, .Checked { id: first_id + i, work })
+        tell(out, .Checked { id: i, work: checked(unsaved(found[i])) })
     }
     std.sync.Shared.release_atomic(move next)
     std.sync.Sink.release(move out)
@@ -362,7 +394,7 @@ priv fn Worktree.tell_size(w: Worktree, id: u64, bytes: u64, out: std.sync.Sink<
 }
 
 /// Find, measure and check worktrees, with ids from `first_id`. Sends `Worktree`, then `Known` and
-/// `Checked` for each, and returns when all are done.
+/// `Checked` for each, with a `Nested` for each worktree seen in one, and returns when all are done.
 pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: u64, out: std.sync.Sink<Event>)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let found = find_worktrees(s.what, s.root, repos)
@@ -373,19 +405,33 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
     }
     if found.is_empty() { return }
     let next = std.sync.Shared.new_atomic<u64>(0u64)
+    let checks: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = checks.sink()
     let threads = Vec.new_linear<Option<std.sys.Thread<()>>>()
     for _ in 0..std.num.min(found.len(), 4u64) {
-        let t = CheckThread { found: found.clone(), first_id, next: next.share(), out: out.share() }
+        let t = CheckThread { found: found.clone(), next: next.share(), out: to.share() }
         match std.sys.Thread.spawn(move t, { move t => t.run() }) {
             .Ok(t) => threads.push_linear(.Some(move t)),
             .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run() },
         }
     }
+    let nested: Vec<Vec<u8>> = []
     if s.what.no_size {
         for i in 0..found.len() { found[i].tell_size(first_id + i, 0, out) }
     } else {
-        let _ = measure_each([w.path.clone() for w in found], s) { i, bytes => found[i].tell_size(first_id + i, bytes, out) }
+        nested = measure_each([w.path.clone() for w in found], s) { i, bytes => found[i].tell_size(first_id + i, bytes, out) }
     }
+    for w in nested { tell(out, .Nested { path: w.clone() }) }
     threads.drain_with { move t => wait_for(move t) }
     std.sync.Shared.release_atomic(move next)
+    // Only now is it known which worktrees are in their build folders.
+    let trees = worktrees_near([w.path.clone() for w in found], repos, nested)
+    while checks.try_recv() is .Ok(ev) {
+        if ev is .Checked { id, work } {
+            let own: Option<str> = if work is .Unsaved(what) { .Some(what.clone()) } else { .None }
+            tell(out, .Checked { id: first_id + id, work: checked(and_inside(own, found[id], trees)) })
+        }
+    }
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move checks)
 }

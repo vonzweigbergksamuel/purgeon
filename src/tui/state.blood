@@ -92,7 +92,7 @@ pub struct Tui {
     items: Vec<Item>,
     /// the items that are worktrees
     trees: Vec<u64>,
-    /// folders with a `.git` in them, and git worktrees inside build folders
+    /// folders with a `.git` in them, and git worktrees seen while measuring
     repos: Vec<Vec<u8>>,
     nested: Vec<Vec<u8>>,
     /// visible items, sorted
@@ -239,10 +239,14 @@ pub fn Tui.visible(t: Tui, i: u64) -> bool {
     t.filter.is_empty() || std.text.lower(text(t.items[i].path)).contains(std.text.lower(t.filter))
 }
 
-/// What a worktree would lose that somebody has put inside this build folder, as far as we know. The
-/// last check keeps such a folder, whatever the user says: the worktree has to go first.
+/// Why this folder will not go, as far as we know: a folder in it could not be deleted, or it is a
+/// build folder with a worktree in it that would lose work. The last check keeps such a folder,
+/// whatever the user says: what is in it has to go first.
 pub fn Tui.kept_for(t: Tui, i: u64) -> Option<str> {
-    if t.items[i].tree is .Some(_) { return .None }
+    if t.items[i].tree is .Some(_) {
+        for p in t.stay() { if within(p, t.items[i].path) { return .Some("${text(below(p, t.items[i].path))} in it failed") } }
+        return .None // what it would lose itself, it says itself
+    }
     for k in t.trees {
         let tree = t.items[k]
         if !(tree.status is .Idle) || !within(tree.path, t.items[i].path) { continue }
@@ -250,6 +254,9 @@ pub fn Tui.kept_for(t: Tui, i: u64) -> Option<str> {
     }
     .None
 }
+
+/// The folders that could not be deleted.
+pub fn Tui.stay(t: Tui) -> Vec<Vec<u8>> { [it.path.clone() for it in t.items if it.status is .Failed(_)] }
 
 pub fn Tui.deleting(t: Tui) -> u64 {
     let n: u64 = 0
