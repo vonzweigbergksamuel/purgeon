@@ -277,6 +277,17 @@ test "step 1 starts with the default chosen" {
     assert t.step is .Types && !t.quitting
 }
 
+test "step 1 has chosen all that -p asks for" {
+    let trees = empty_tui(["-p", "worktrees"])?
+    let s = trees.screen(24, 100)
+    assert s.contains("● Worktrees") && !s.contains("All types")
+    let both = empty_tui(["-p", "rust,worktrees"])?
+    let s = both.screen(24, 100)
+    assert s.contains("● All types") && s.contains("● Worktrees")
+    let rust = empty_tui(["-p", "rust"])?
+    assert !rust.screen(24, 100).contains("Worktrees")
+}
+
 test "step 1 says which store and which bundle" {
     let t = empty_tui([])?
     t.find("/x/pnpm/store", 100, .None)

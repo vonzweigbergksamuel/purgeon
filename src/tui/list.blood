@@ -150,7 +150,7 @@ pub fn Tui.list_body(mut t: Tui, h: u64, cols: u64) -> Vec<str> {
 }
 
 priv fn Tui.empty_body(t: Tui, cols: u64) -> Vec<str> {
-    let names = cut_right(target_names(t.o.scan.what.targets).replace(",", ", "), less(cols, 17))
+    let names = cut_right(t.o.scan.target_names().replace(",", ", "), less(cols, 17))
     if t.scanning { return [t.styled(cols, "2", "   Looking for $names")] }
     if !t.filter.is_empty() { return [t.styled(cols, "", "   No folder matches the filter. Press esc to clear it.")] }
     [

@@ -1,7 +1,25 @@
 /// One result of a scan, as text and as JSON, and which results count.
 namespace varney
 
-pub struct Hit { path: Vec<u8>, bytes: u64, mtime: Option<i64>, risk: Option<str> }
+pub struct Hit {
+    path: Vec<u8>,
+    bytes: u64,
+    /// when its project was last changed. None: unknown
+    mtime: Option<i64>,
+    risk: Option<str>,
+    /// set for a git worktree
+    tree: Option<HitTree>,
+}
+
+pub struct HitTree {
+    /// None: on no branch
+    branch: Option<str>,
+    /// what deleting it would lose
+    unsaved: Option<str>,
+}
+
+/// What it would lose, if it is a worktree with unsaved work.
+pub fn Hit.unsaved(h: Hit) -> Option<str> { match h.tree { .Some(t) => t.unsaved.clone(), .None => .None } }
 
 /// `--min-size` and `--older-than`. `now` is in seconds since 1970.
 pub fn Options.passes(o: Options, bytes: u64, mtime: Option<i64>, now: i64) -> bool {
@@ -26,10 +44,42 @@ pub fn age_days(mtime: Option<i64>, now: i64) -> Option<u64> {
     .Some(if now > t { (now - t).to_u64() / 86400 } else { 0 })
 }
 
+/// For each hit the place of the nearest other one that it lies in: a build folder in a worktree.
+priv fn outer_ones(hits: Vec<Hit>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = [Option.None for _ in hits]
+    let by_path = [i for i in 0..hits.len()]
+    by_path.sort_by { a, b => order(hits[a].path, hits[b].path) }
+    let above: Vec<u64> = [] // from the outside in
+    for i in by_path {
+        while above.len() > 0 && !within(hits[i].path, hits[above[above.len() - 1]].path) { above.truncate(above.len() - 1) }
+        if above.len() > 0 { out[i] = .Some(above[above.len() - 1]) }
+        above.push(i)
+    }
+    out
+}
+
+/// How big all are together. What lies in another one counts once.
 pub fn total_of(hits: Vec<Hit>) -> u64 {
+    let outer = outer_ones(hits)
     let total: u64 = 0
-    for h in hits { total += h.bytes }
+    for i in 0..hits.len() { if outer[i] is .None { total += hits[i].bytes } }
     total
+}
+
+/// The order to delete in: folders in a worktree before it, and each counts only what is left when
+/// its turn comes.
+pub fn inner_first(mut hits: Vec<Hit>) {
+    if !hits.any({ h => h.tree is .Some(_) }) { return } // build folders are never in each other
+    let outer = outer_ones(hits)
+    let sizes = [h.bytes for h in hits]
+    for i in 0..hits.len() { if outer[i] is .Some(o) { hits[o].bytes = less(hits[o].bytes, sizes[i]) } }
+    hits.sort_by { a, b => depth(b.path).cmp(depth(a.path)) }
+}
+
+priv fn depth(path: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in path { if b == '/' { n += 1 } }
+    n
 }
 
 /// A path in JSON, which must be UTF-8: other bytes become U+FFFD, as in purgeon.
@@ -42,11 +92,22 @@ pub fn Hit.json(h: Hit, mut out: std.bytes.Bytes, now: i64, start: str) {
     out.push_str("\"path\":")
     json_path(mut out, h.path)
     out.push_str(",\"target\":")
-    json_path(mut out, leaf(h.path) ?? [])
+    if h.tree is .Some(_) { out.push_str("\"worktree\"") } else { json_path(mut out, leaf(h.path) ?? []) }
     out.push_str(",\"bytes\":${h.bytes},\"size\":\"${human(h.bytes)}\",\"risky\":${h.risk is .Some(_)}")
     let mtime = match h.mtime { .Some(t) => "$t", .None => "null" }
     let age = match age_days(h.mtime, now) { .Some(d) => "$d", .None => "null" }
-    out.push_str(",\"project_mtime\":$mtime,\"age_days\":$age}")
+    out.push_str(",\"project_mtime\":$mtime,\"age_days\":$age")
+    if h.tree is .Some(t) {
+        out.push_str(",\"branch\":")
+        text_or_null(mut out, t.branch)
+        out.push_str(",\"unsaved\":")
+        text_or_null(mut out, t.unsaved)
+    }
+    out.push_str("}")
+}
+
+priv fn text_or_null(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s { .Some(t) => std.json.push_str(mut out, t), .None => out.push_str("null") }
 }
 
 /// The results between brackets.
@@ -68,7 +129,9 @@ pub fn Hit.npkill(h: Hit, mut out: std.bytes.Bytes, deletion: Deletion) {
     json_path(mut out, h.path)
     let mtime = match h.mtime { .Some(t) => "${t * 1000}", .None => "null" }
     out.push_str(",\"size\":${h.bytes},\"projectModificationTime\":$mtime,\"riskAnalysis\":{\"isSensitive\":")
-    match h.risk {
+    let risk = h.risk.clone()
+    if risk is .None && h.unsaved() is .Some(what) { risk = .Some("Unsaved work: $what") }
+    match risk {
         .Some(why) => { out.push_str("true,\"reason\":"); std.json.push_str(mut out, why) },
         .None => out.push_str("false"),
     }

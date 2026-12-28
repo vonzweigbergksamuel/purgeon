@@ -21,6 +21,15 @@ Output: `{"root","count","total_bytes","total","elapsed_ms","index","results":[{
 `age_days` counts any changed file outside the build folders, and activity in the git repository. It is `null` in the output of `delete`.
 `--ndjson` prints `{"event":"result",...}` per folder when the scan is done, and ends with `{"event":"done",...}`.
 
+## Git worktrees
+
+```bash
+varney scan ~/code --json -p worktrees             # only worktrees; -p node,worktrees for both
+varney delete ~/code/a-fix -p worktrees --json
+```
+
+Each result has `"target":"worktree"`, `"branch"` and `"unsaved"`: what deleting it would lose, or `null`. `delete` refuses unsaved work, and `delete-all` never takes it. Do not add `--force` for a worktree unless the user has seen what is unsaved and wants to lose exactly that. Files git ignores (such as `.env`) do not count as unsaved: mention them. Branches are kept.
+
 ## Delete
 
 Show the user the list (paths + sizes + total) and get their yes before deleting. Then pass the exact paths from the scan:

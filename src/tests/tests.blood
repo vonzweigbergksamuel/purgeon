@@ -152,6 +152,20 @@ test "the TUI looks for everything, a scan for the default" {
     assert parse([bytes("delete-all")], at)?.scan.ages && !parse([bytes("delete"), bytes("x")], at)?.scan.ages
 }
 
+test "worktrees are only looked for when asked" {
+    let at = Tree { dir: "/h" }.setting()
+    for (args, names) in [
+        (["-p", "worktrees"], "worktrees"), (["-p", "rust, worktrees"], "target,worktrees"),
+    ] { assert parse([bytes(a) for a in args], at)?.scan.target_names() == names }
+    for (args, names) in [(["-p", "worktrees", "-p", "rust"], "target"), (["-p", "worktrees", "-t", "dist"], "dist")] {
+        assert parse([bytes(a) for a in args], at)?.scan.target_names() == names // the last one counts
+    }
+    assert !parse([bytes("-p"), bytes("all")], at)?.scan.worktrees
+    at.interactive = true
+    let tui = parse([bytes("-p"), bytes("worktrees")], at)?
+    assert tui.scan.worktrees && tui.scan.what.targets.is_empty()
+}
+
 test "the same target in two profiles gets the rules of both" {
     let all = profile_targets("all")
     let targets: Vec<str> = [t.describe() for t in all if t.name == "target"]

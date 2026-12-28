@@ -188,13 +188,13 @@ priv fn brings_commands(dir: [u8]) -> Option<bool> needs { std.sys.Process } {
 
 /// Other repositories and worktrees inside `w`. git says nothing about those in ignored folders,
 /// where agents like to put worktrees, so this looks everywhere, whatever the scan was told to
-/// leave out. Only build folders are skipped: some package managers keep checkouts in them.
-/// None: a folder cannot be read.
-priv fn repos_inside(targets: Vec<Target>, w: Worktree) -> Option<u64>
+/// leave out and to look for, so that every command gives the same answer. Only build folders are
+/// skipped: some package managers keep checkouts in them. None: a folder cannot be read.
+priv fn repos_inside(w: Worktree) -> Option<u64>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys } {
     let .Some(dir) = real_opt(.Some(w.path.clone())) else { return .None }
     let what = Search {
-        targets: targets.clone(), excludes: [], ignored: [], exclude_hidden: false, include_sensitive: true,
+        targets: profile_targets("all"), excludes: [], ignored: [], exclude_hidden: false, include_sensitive: true,
         home: "", home_library: "", no_size: true, repos: true, times: false,
     }
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
@@ -228,10 +228,10 @@ priv fn say_count(mut lost: Vec<str>, n: u64, one: str, many: str) {
 
 /// What deleting `w` would lose. Anything unclear counts. None: nothing. The scan and the last
 /// check both ask this, so they cannot disagree.
-pub fn unsaved(targets: Vec<Target>, w: Worktree) -> Option<str>
+pub fn unsaved(w: Worktree) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let lost: Vec<str> = []
-    match repos_inside(targets, w) {
+    match repos_inside(w) {
         .Some(n) => say_count(mut lost, n, "other git repository inside", "other git repositories inside"),
         .None => return .Some("a folder in it cannot be read"),
     }
@@ -259,10 +259,10 @@ pub fn unsaved(targets: Vec<Target>, w: Worktree) -> Option<str>
 }
 
 /// The last check, right before the worktree at `dir` is deleted. `agreed`: see `Grounds.Worktree`.
-pub fn check_worktree(targets: Vec<Target>, dir: [u8], agreed: Option<str>) -> Result<Worktree, str>
+pub fn check_worktree(dir: [u8], agreed: Option<str>) -> Result<Worktree, str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     let .Some(w) = worktree_at(dir) else { return .Err("no longer a worktree that can be deleted") }
-    let now = unsaved(targets, w)
+    let now = unsaved(w)
     if now is .None || now == agreed { return .Ok(w) }
     .Err("kept, it has unsaved work now: ${now ?? ""}")
 }
@@ -277,7 +277,6 @@ pub fn forget_worktree(w: Worktree) needs { std.os.Libc, std.sys.Process } {
 
 /// One of the threads that check worktrees with git.
 priv struct CheckThread {
-    targets: Vec<Target>,
     found: Vec<Worktree>,
     first_id: u64,
     next: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -286,11 +285,11 @@ priv struct CheckThread {
 
 priv fn CheckThread.run(move t: CheckThread)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    let CheckThread { targets, found, first_id, next, out } = move t
+    let CheckThread { found, first_id, next, out } = move t
     while true {
         let i = next.with { n => n.fetch_add(1, .SeqCst) }
         if i >= found.len() { break }
-        let work = match unsaved(targets, found[i]) { .Some(what) => Checked.Unsaved(what), .None => Checked.Saved }
+        let work = match unsaved(found[i]) { .Some(what) => Checked.Unsaved(what), .None => Checked.Saved }
         tell(out, .Checked { id: first_id + i, work })
     }
     std.sync.Shared.release_atomic(move next)
@@ -315,7 +314,7 @@ pub fn report_worktrees(s: Scan, repos: Vec<Vec<u8>>, mut ages: Ages, first_id: 
     let next = std.sync.Shared.new_atomic<u64>(0u64)
     let threads = Vec.new_linear<Option<std.sys.Thread<()>>>()
     for _ in 0..std.num.min(found.len(), 4u64) {
-        let t = CheckThread { targets: s.what.targets.clone(), found: found.clone(), first_id, next: next.share(), out: out.share() }
+        let t = CheckThread { found: found.clone(), first_id, next: next.share(), out: out.share() }
         match std.sys.Thread.spawn(move t, { move t => t.run() }) {
             .Ok(t) => threads.push_linear(.Some(move t)),
             .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run() },

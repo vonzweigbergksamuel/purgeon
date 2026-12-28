@@ -136,7 +136,7 @@ pub fn Tui.new(o: Options, home: [u8], color: bool, now: i64) -> Tui {
         home: home.to_vec(), color, now, orders: [], reveal: .None,
     }
     t.make_groups()
-    for g in 0..if o.select_all { t.groups.len() } else { 1 } {
+    for g in 0..if o.select_all || o.targets_from is .Profiles { t.groups.len() } else { 1 } {
         for k in t.groups[g].types.clone() { t.chosen[k] = true }
     }
     t

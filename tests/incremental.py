@@ -305,6 +305,26 @@ class Incremental(Case):
         os.utime(fx.p("b/src/deep"), (0, 0))
         self.assertEqual(young("incremental"), ["a", "new-name", "repo/d"])
 
+    def test_worktrees_are_found_and_checked_again(self):
+        fx = self.fx("inc-worktrees")
+        fx.project("main")
+        fx.git("main", "init", "-q")
+        fx.git("main", "commit", "-q", "--allow-empty", "-m", "a")
+
+        def trees(index):
+            j, _ = fx.json("scan", "-p", "node,worktrees", "-s", "path")
+            self.assertEqual(j["index"], index)
+            return [(r["branch"], r["unsaved"]) for r in j["results"] if r["target"] == "worktree"]
+
+        self.assertEqual(trees("full"), [])
+        fx.git("main", "worktree", "add", "-q", fx.p("w"))
+        self.assertEqual(trees("incremental"), [("w", None)])
+        fx.file("w/idea.txt")
+        for _ in range(2):
+            self.assertEqual(trees("incremental"), [("w", "1 file not committed")])
+        _, code = fx.json("delete", "-p", "worktrees", "--force", fx.p("w"))
+        self.assertEqual((code, trees("incremental")), (0, []))
+
     def test_an_index_of_an_older_varney_is_ignored(self):
         fx = self.base("inc-format")
         fx.age()

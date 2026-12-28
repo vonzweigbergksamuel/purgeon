@@ -64,7 +64,7 @@ pub fn check_deletable(targets: Vec<Target>, r: Request) -> Result<Option<Worktr
     match r.grounds {
         .AnyFolder => .Ok(.None),
         .BuildFolder => match not_built(targets, r.path) { .Some(no) => .Err(no), .None => .Ok(.None) },
-        .Worktree { agreed } => match check_worktree(targets, r.path, agreed) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
+        .Worktree { agreed } => match check_worktree(r.path, agreed) { .Ok(w) => .Ok(.Some(w)), .Err(why) => .Err(.Kept(why)) },
     }
 }
 

@@ -327,6 +327,7 @@ class Cli(Case):
         listed = fx.run("--help").stdout.decode().split("Presets: ")[1].split(" (default")[0]
         names = [n.strip() for n in listed.split(",")]
         self.assertTrue({"ruby", "all"} < set(names), names)
+        names.append("worktrees")
         for name in names:
             self.assertEqual(fx.run("scan", "-p", name).returncode, 0, name)
         everything = fx.run("-p").stdout.decode()
@@ -430,6 +431,114 @@ class Cli(Case):
             os.chmod(locked, 0o755)
         j, code = fx.json("delete", "-p", "pnpm", "--dry-run", store)
         self.assertEqual((code, paths(j["would_delete"])), (0, [store]))
+
+    def repository(self, fx, *trees):
+        """A repository in `main` with these worktrees. Returns their paths."""
+        fx.dir("main")
+        fx.git("main", "init", "-q", "-b", "trunk")
+        write(fx.p("main/.gitignore"), "node_modules\n")
+        fx.git("main", "add", ".")
+        fx.git("main", "commit", "-q", "-m", "a")
+        for t in trees:
+            fx.git("main", "worktree", "add", "-q", fx.p(t))
+        return [fx.p(t) for t in trees]
+
+    def test_scan_lists_worktrees_and_what_they_would_lose(self):
+        fx = self.fx("wt-scan")
+        saved, unsaved = self.repository(fx, "saved", "unsaved")
+        fx.file("unsaved/idea.txt")
+        nm = fx.project("saved")
+        os.remove(f"{saved}/package.json")
+        j, code = fx.json("scan", "-p", "worktrees", "-s", "path")
+        self.assertEqual((code, order(j), j["target"]), (0, [saved, unsaved], "worktrees"))
+        a, b = j["results"]
+        self.assertEqual((a["target"], a["branch"], a["unsaved"]), ("worktree", "saved", None))
+        self.assertEqual((b["branch"], b["unsaved"]), ("unsaved", "1 file not committed"))
+        self.number(a["age_days"], 0)
+        self.assertEqual([r["bytes"] for r in (a, b)], [du_files(saved), du_files(unsaved)])
+        trees = j["total_bytes"]
+        self.assertEqual(trees, a["bytes"] + b["bytes"])
+        lines = [parse(line) for line in fx.run("scan", "-p", "worktrees", "-s", "path", "--ndjson").stdout.splitlines()]
+        self.assertEqual([line.get("unsaved") for line in lines], [None, "1 file not committed", None])
+        out = fx.run("scan", "-p", "worktrees").stdout.decode()
+        self.assertIn(f"{saved}  (worktree, saved)\n", out)
+        self.assertIn(f"{unsaved}  (worktree, unsaved, unsaved work: 1 file not committed)\n", out)
+        j, _ = fx.json("scan", "-p", "worktrees", "--npkill-format")
+        risks = {r["path"]: r["riskAnalysis"] for r in j["results"]}
+        self.assertIs(risks[saved]["isSensitive"], False)
+        self.assertEqual(risks[unsaved]["reason"], "Unsaved work: 1 file not committed")
+        # a build folder in a worktree is part of it: counted once
+        j, _ = fx.json("scan", "-p", "node,worktrees")
+        self.assertEqual(paths(j["results"]), [saved, nm, unsaved])
+        self.assertEqual(j["total_bytes"], trees)
+        # only when asked for
+        for p in "node", "all":
+            self.assertEqual(paths(fx.json("scan", "-p", p)[0]["results"]), [nm], p)
+
+    def test_delete_takes_worktrees_without_unsaved_work(self):
+        fx = self.fx("wt-delete")
+        saved, unsaved, locked = self.repository(fx, "saved", "unsaved", "locked")
+        fx.file("unsaved/idea.txt")
+        fx.git("main", "worktree", "lock", locked)
+        main = fx.p("main")
+        # without -p worktrees it says how, not "use --force"
+        j, code = fx.json("delete", saved)
+        self.assertEqual(code, 1)
+        why = j["refused"][0]["reason"]
+        self.assertIn("-p worktrees", why)
+        self.assertNotIn("--force", why)
+        j, code = fx.json("delete", "-p", "worktrees", saved, unsaved, main, locked)
+        self.assertEqual((code, paths(j["deleted"])), (1, [saved]))
+        self.assertEqual((j["deleted"][0]["branch"], j["deleted"][0]["unsaved"]), ("saved", None))
+        reasons = [r["reason"] for r in j["refused"]]
+        self.assertEqual(len(reasons), 3)
+        self.assertIn("unsaved work: 1 file not committed", reasons[0])
+        self.assertIn("main one", reasons[1])
+        self.assertIn("locked", reasons[2])
+        self.assertTrue(exists(f"{unsaved}/idea.txt") and exists(f"{main}/.git") and exists(locked))
+        # git knows it is gone, and its branch is still there
+        fx.git("main", "checkout", "-q", "saved")
+        j, code = fx.json("delete", "-p", "worktrees", "--force", unsaved)
+        self.assertEqual((code, paths(j["deleted"])), (0, [unsaved]))
+        self.assertFalse(exists(unsaved) or exists(f"{main}/.git/worktrees/unsaved"))
+
+    def test_delete_all_never_takes_unsaved_work(self):
+        fx = self.fx("wt-delete-all")
+        saved, unsaved = self.repository(fx, "saved", "unsaved")
+        around = fx.project("a")
+        fx.file(f"{around}/big.js", 60_000)
+        inside = f"{around}/pkg0/tree"  # would go along with node_modules
+        fx.git("main", "worktree", "add", "-q", inside)
+        for d in unsaved, inside:
+            fx.file(f"{d}/idea.txt")
+        inner = [os.path.dirname(fx.file(f"{d}/node_modules/x.js", 50_000)) for d in (saved, unsaved)]
+        args = "delete-all", "-p", "node,worktrees", "--force"
+        # `inside` is left out by the filter, and still keeps what is around it
+        dry, _ = fx.json(*args, "--dry-run", "--min-size", "45KB")
+        self.assertEqual(paths(dry["refused"]), sorted([unsaved, around]))
+        dry, _ = fx.json(*args, "--dry-run")
+        self.assertEqual(paths(dry["would_delete"]), sorted([saved, *inner]))
+        self.assertTrue(exists(inner[0]))
+        j, code = fx.json(*args, "-y")
+        self.assertEqual(code, 1)  # something was kept
+        self.assertEqual(paths(j["deleted"]), paths(dry["would_delete"]))
+        self.assertEqual(dry["would_free_bytes"], j["freed_bytes"])  # nothing is counted twice
+        self.assertEqual(paths(j["refused"]), sorted([unsaved, inside, around]))
+        self.assertTrue(exists(around))
+        self.assertFalse(exists(saved))
+        for d in unsaved, inside:
+            self.assertTrue(exists(f"{d}/idea.txt"), d)
+
+    def test_worktrees_that_apps_need_are_risky(self):
+        fx = self.fx("wt-risky")
+        self.repository(fx)
+        trees = [f"{fx.home}/{p}" for p in (".agents/w1", ".config/w2")]
+        for t in trees:
+            fx.git("main", "worktree", "add", "-q", t)
+        free, risky = trees
+        j, code = fx.json("delete", "-p", "worktrees", "--dry-run", *trees)
+        self.assertEqual((code, paths(j["would_delete"]), paths(j["refused"])), (1, [free], [risky]))
+        self.assertIn("risky location", j["refused"][0]["reason"])
 
     def test_delete_removes_exactly_the_given_folder(self):
         fx = self.fx("del")

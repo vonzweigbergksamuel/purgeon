@@ -52,7 +52,7 @@ test "finds linked worktrees and nothing else" {
 
 priv fn Tree.loses(t: Tree, rel: str) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } fails { NotFound } {
-    unsaved([], got(worktree_at(t.b(rel)))?)
+    unsaved(got(worktree_at(t.b(rel)))?)
 }
 
 test "knows what a worktree would lose" {
@@ -118,9 +118,9 @@ test "looking at a worktree runs no command from its repository" {
 }
 
 /// What the last check says. "" for yes.
-priv fn Tree.last_check(t: Tree, targets: Vec<Target>, rel: str, agreed: Option<str>) -> str
+priv fn Tree.last_check(t: Tree, rel: str, agreed: Option<str>) -> str
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    match check_worktree(targets, t.b(rel), agreed) { .Ok(_) => "", .Err(why) => why.clone() }
+    match check_worktree(t.b(rel), agreed) { .Ok(_) => "", .Err(why) => why.clone() }
 }
 
 test "a repository inside a worktree counts as unsaved work" {
@@ -152,25 +152,24 @@ test "a repository inside a worktree counts as unsaved work" {
         assert said == ["outer/ignored/inner: saved", "outer: $inside", "plain: saved"]
 
         // A repository may also be where a scan never looks. The last check finds it too.
-        let targets: Vec<Target> = [Target.plain("node_modules"), Target.plain("build")]
         for place in ["ignored/.hidden/a", "ignored/skip/a", "ignored/.cache/a", "ignored/build"] {
-            assert t.last_check(targets, "plain", .None) == ""
+            assert t.last_check("plain", .None) == ""
             std.sys.Fs.make_dir_all(t.p("plain/$place"))?
             t.git("plain/$place", ["init", "-q"])?
-            assert t.last_check(targets, "plain", .None).contains(inside)
+            assert t.last_check("plain", .None).contains(inside)
             std.sys.Fs.remove_tree(t.p("plain/ignored"))?
         }
         // what a package manager checked out can be fetched again
         std.sys.Fs.make_dir_all(t.p("plain/ignored/node_modules/x"))?
         t.git("plain/ignored/node_modules/x", ["init", "-q"])?
-        assert t.last_check(targets, "plain", .None) == ""
+        assert t.last_check("plain", .None) == ""
         // but a worktree of the same repository is known wherever it is
         let hidden = t.p("plain/ignored/node_modules/tree")
         t.git("main", ["worktree", "add", "-q", hidden.clone()])?
-        assert t.last_check(targets, "plain", .None) != "" && t.last_check(targets, "plain", .Some(inside.clone())) == ""
+        assert t.last_check("plain", .None) != "" && t.last_check("plain", .Some(inside.clone())) == ""
         // and a locked one keeps everything around it, also after a yes
         t.git("main", ["worktree", "lock", hidden])?
-        assert worktree_at(t.b("plain")) is .None && t.last_check(targets, "plain", .Some(inside)) != ""
+        assert worktree_at(t.b("plain")) is .None && t.last_check("plain", .Some(inside)) != ""
     }
 }
 

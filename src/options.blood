@@ -48,7 +48,8 @@ USAGE
 WHAT TO FIND
   -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
                             ruby, elixir, dart, haskell, zig, terraform, xcode,
-                            expo, astro, pnpm, all (default: node).
+                            expo, astro, pnpm, all (default: node), and worktrees
+                            (whole git worktrees; not part of all).
                             `-p` alone lists them.
   -t, --targets A,B         Exact folder names instead of profiles,
                             e.g. -t node_modules  or  -t .turbo,.next
@@ -85,7 +86,8 @@ OUTPUT
 DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
-      --force               delete: allow paths not named TARGET or flagged risky
+      --force               delete: allow paths not named TARGET or flagged risky, and
+                            worktrees (-p worktrees) with unsaved work
       --background          Return as soon as the folders are out of the projects
                             and free the space in the background. Default: wait
                             and show progress until the space is free (Ctrl-C
@@ -93,13 +95,17 @@ DELETE OPTIONS
 
 AGENT USAGE
   varney scan ~/code --json --min-size 50MB
-   varney delete ~/code/a/node_modules ~/code/b/node_modules --json
+  varney delete ~/code/a/node_modules ~/code/b/node_modules --json
   Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
   Deletes return when the disk space is free; "freed_bytes" is what was really
   deleted. With --background, "pending_bytes" is still being freed.
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
+  varney scan ~/code --json -p worktrees
+  varney delete ~/code/a-fix -p worktrees --json
+  "unsaved" says what deleting a worktree would lose (null = nothing). `delete`
+  refuses those without --force, and delete-all always keeps them.
 
 TUI OPTIONS
   -a, --select-all          Start with every type chosen and every folder selected
@@ -277,12 +283,19 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
                 o.scan.what.targets = [Target.plain(n) for n in names(value(raw, mut i, a)?)]
                 if o.scan.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
                 o.targets_from = .Names
+                o.scan.worktrees = false
             },
-            "--node-modules" => { o.scan.what.targets = [Target.plain("node_modules")]; o.targets_from = .Names },
+            "--node-modules" => {
+                o.scan.what.targets = [Target.plain("node_modules")]
+                o.targets_from = .Names
+                o.scan.worktrees = false
+            },
             "-p" | "--profile" | "--profiles" => {
                 if i == args.len() || args[i].starts_with("-") { fail Info { text: list_profiles() } }
                 o.scan.what.targets = []
+                o.scan.worktrees = false
                 for p in names(text(given(raw, mut i, a)?)) {
+                    if p == WORKTREES { o.scan.worktrees = true; continue }
                     let more = profile_targets(p)
                     if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
                     for t in move more { add_target(mut o.scan.what.targets, move t) }
@@ -372,7 +385,15 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
 /// More threads than this do not help anywhere.
 priv const MOST_THREADS: u64 = 256
 
-pub fn target_names(targets: Vec<Target>) -> str { std.text.join([t.name.clone() for t in targets], ",") }
+/// Given to `-p` like a profile. Not part of `all`: a worktree is not a build folder.
+priv const WORKTREES: str = "worktrees"
+
+/// What is searched for, with commas between.
+pub fn Scan.target_names(s: Scan) -> str {
+    let all = [t.name.clone() for t in s.what.targets]
+    if s.worktrees { all.push(WORKTREES.clone()) }
+    std.text.join(all, ",")
+}
 
 /// The value of `option`, as it was given.
 priv fn given(raw: Vec<Vec<u8>>, mut i: u64, option: str) -> Vec<u8> fails { Usage } {
@@ -423,6 +444,6 @@ priv fn list_profiles() -> str {
         for t in profile_targets(p.name) { out.push("             ${t.describe()}\n") }
         out.push("\n")
     }
-    out.push("  all        every profile above\n")
+    out.push("  all        every profile above\n  worktrees  whole git worktrees (not part of all)\n")
     out
 }

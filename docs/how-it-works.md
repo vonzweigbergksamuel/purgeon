@@ -1,6 +1,6 @@
 # How varney works
 
-varney is purgeon 0.1.1, rewritten in Blood. It follows the same rules, and it shares purgeon's cache and trash folders (`~/.cache/purgeon`), so each finishes what the other has left there. Only the index of the change journal is its own.
+varney is purgeon 0.1.1, rewritten in Blood, with more types of folders and git worktrees on the command line. It follows the same rules, and it shares purgeon's cache and trash folders (`~/.cache/purgeon`), so each finishes what the other has left there. Only the index of the change journal is its own.
 
 ## How it is fast
 
@@ -20,6 +20,7 @@ varney is purgeon 0.1.1, rewritten in Blood. It follows the same rules, and it s
 - **A git worktree can hold work that is nowhere else**, so other rules apply to it:
   - It is recognised by git's own link in both directions, never by name. The main checkout and locked worktrees are never offered, nor is a worktree with a locked one inside.
   - *Unsaved work* means files that are not committed, commits on no branch or tag, a merge or rebase in progress, another repository or worktree inside (also in ignored and hidden folders, but not in build folders), or anything git cannot check. Files that git ignores (such as `.env`) do **not** count, as with `git worktree remove`.
+  - On the command line they are only looked at with `-p worktrees` (not part of `-p all`). `delete` refuses unsaved work without `--force`, and `delete-all` always keeps it, also with `--force`. A build folder with such a worktree in it is kept too, when `delete-all` looks for both.
   - Safe never picks unsaved work. Unsafe and Manual ask first, and say so. Everything is checked again right before the delete, and a worktree is kept if it would lose anything the question did not mention.
   - Looking runs no command from the repository. When its own configuration defines filters, git is not asked, and the worktree counts as unsaved.
   - Branches stay in the repository.

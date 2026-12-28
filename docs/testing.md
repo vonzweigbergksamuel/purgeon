@@ -3,17 +3,17 @@
 ```bash
 ./ci.sh                        # exactly what CI runs: check, lint, unit tests, npm script types, all suites
 ./ci.sh PROGRAM                # only the tests of a built program
-blood test                     # 49 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
-tests/cli.py PROGRAM [TEST...] # 69 tests of the command line, deleting, the background process and the TUI
-tests/incremental.py PROGRAM   # 19 macOS tests against the real FSEvents journal
-tests/parity.py PROGRAM        # 9 parity tests against npkill 1.0.0 as the oracle (needs npkill)
+blood test                     # 55 unit tests (the incremental planner, worktrees, the TUI and safety, on every OS)
+tests/cli.py PROGRAM [TEST...] # 81 tests of the command line, deleting, the background process and the TUI
+tests/incremental.py PROGRAM   # 22 macOS tests against the real FSEvents journal
+tests/parity.py PROGRAM        # 10 parity tests against npkill 1.0.0 as the oracle (needs npkill)
 bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: varney vs npkill vs rm -rf
 bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
 - **Every test builds its own fixture trees** in a fresh temporary folder, with `HOME` and `XDG_CACHE_HOME` inside it, so no test ever reads your real files or cache. (One Linux test puts its cache in a folder of its own in `/dev/shm`, because it needs a second disk.)
-- **The tests are those of purgeon 0.1.1**, ported: `tests/*.py` from its `tests/*.rs`, and `src/tests/` from its unit tests.
+- **The tests started as those of purgeon 0.1.1**, ported: `tests/*.py` from its `tests/*.rs`, and `src/tests/` from its unit tests.
 - **The parity tests** run npkill and varney on the same fixture and compare the folders found, the sensitivity flags, the sizes, the JSON schema, and the tree that is left after `delete-all`.
 - **Safety tests:**
   - deletion never follows symlinks (content behind a symlink survives);

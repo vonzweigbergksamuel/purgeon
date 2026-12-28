@@ -13,7 +13,7 @@ pub struct Scan {
     no_index: bool,
     /// also find out when the files outside the build folders were changed (see `Ages`)
     ages: bool,
-    /// also look for git worktrees (TUI only)
+    /// also look for git worktrees
     worktrees: bool,
 }
 

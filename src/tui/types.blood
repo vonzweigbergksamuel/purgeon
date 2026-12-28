@@ -17,7 +17,7 @@ pub struct TypeGroup {
 @derive(Copy, Eq)
 pub enum TypeRow { Group(u64), One(u64) }
 
-/// The groups of step 1. The first one is chosen from the start.
+/// The groups of step 1. The first one is chosen from the start, or all when `-p` has said which.
 pub fn Tui.make_groups(mut t: Tui) {
     let all: Vec<u64> = []
     for target in t.o.scan.what.targets.clone() { all.push(t.type_number(.Named(target.label()))) }
@@ -30,22 +30,28 @@ pub fn Tui.make_groups(mut t: Tui) {
             name: "Default", about: "JavaScript and TypeScript folders that an install or a build brings back",
             types: node, open: true, solo: false, always: true,
         })
-        if t.o.scan.worktrees {
-            t.groups.push(TypeGroup {
-                name: "Worktrees", about: "Whole git worktrees, not only their build folders. Branches are kept",
-                types: [t.type_number(.Worktrees)], open: true, solo: true, always: true,
-            })
-        }
+        t.add_worktree_group()
         t.groups.push(TypeGroup {
             name: "Other languages", about: "Build and cache folders of Python, Rust, Java, Swift and others, and the pnpm store",
             types: more, open: true, solo: false, always: false,
         })
     } else {
-        t.groups.push(TypeGroup {
-            name: "All types", about: "The types given on the command line",
-            types: all, open: true, solo: false, always: true,
-        })
+        if !all.is_empty() {
+            t.groups.push(TypeGroup {
+                name: "All types", about: "The types given on the command line",
+                types: all, open: true, solo: false, always: true,
+            })
+        }
+        t.add_worktree_group()
     }
+}
+
+priv fn Tui.add_worktree_group(mut t: Tui) {
+    if !t.o.scan.worktrees { return }
+    t.groups.push(TypeGroup {
+        name: "Worktrees", about: "Whole git worktrees, not only their build folders. Branches are kept",
+        types: [t.type_number(.Worktrees)], open: true, solo: true, always: true,
+    })
 }
 
 /// Which languages a type belongs to.
