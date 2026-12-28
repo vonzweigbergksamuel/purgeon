@@ -1119,6 +1119,29 @@ echo closed >> '{log}'
         j, _ = fx.json("scan", "-t", "node_modules")
         self.number(j["total_bytes"], du_files(a))
 
+    def test_a_folder_that_grows_without_an_install_is_measured_again(self):
+        fx = self.fx("cache-grows")
+        nm = fx.project("a")
+        fx.file("a/node_modules/.cache/babel/deep/1", 10)
+        fx.file("a/package-lock.json", 10)
+        fx.file("a/.next/server/page.js", 10)
+        next_ = fx.p("a/.next")
+
+        def scan():
+            j, _ = fx.json("scan", "--no-index", "--min-size", "10MB")
+            self.number(j["count"], len(j["results"]))
+            return paths(j["results"])
+
+        self.assertEqual(scan(), [])
+        fx.file("a/.next/server/big.js", 11 << 20)
+        self.assertEqual(scan(), [next_])
+        # the times of .cache and .cache/babel do not change
+        fx.file("a/node_modules/.cache/babel/deep/2", 11 << 20)
+        self.assertEqual(scan(), [next_, nm])
+        for p in (nm, next_):
+            j, _ = fx.json("delete", p, "--dry-run")
+            self.assertGreater(j["would_free_bytes"], 11 << 20)
+
     def test_cache_ignores_folders_without_lockfiles(self):
         fx = self.fx("nocache")
         nm = fx.dir("a/node_modules/x")

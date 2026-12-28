@@ -92,7 +92,7 @@ pub fn search(
 }
 
 priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, Size>, out: std.sync.Sink<Event>)
-    needs { std.os.Libc } {
+    needs { std.os.Libc, BulkSys } {
     for k in plan.known {
         let id = c.next_id.fetch_add(1, .SeqCst)
         tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig })
@@ -107,7 +107,7 @@ priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, S
 
 priv fn Crew.line_up_found(
     c: Crew, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, BulkSys } {
     let id = c.next_id.fetch_add(1, .SeqCst)
     if report_found(id, path, what, sizes, out) { c.line_up(path, .Measure(Found.new(id))) }
 }
@@ -250,7 +250,7 @@ priv fn measure(job: Job, shared: std.sync.Shared<Found>, list: Listing, mut loc
 priv fn Crew.look_through(
     c: Crew, job: Job, dir: std.os.DirFd, list: Listing, what: Search, sizes: Map<Vec<u8>, Size>,
     out: std.sync.Sink<Event>, mut local: Vec<Job>,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, BulkSys } {
     if what.repos && list.git { tell(out, .Repo { path: job.path.view_range(0, job.path.len() - 1).to_vec() }) }
     for d in list.dirs {
         let name = list.name(d)
@@ -274,7 +274,7 @@ priv fn Crew.look_through(
 /// Report a found folder, with its size when that is known. True: it has to be measured.
 priv fn report_found(
     id: u64, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
-) -> bool needs { std.os.Libc } {
+) -> bool needs { std.os.Libc, BulkSys } {
     let sig: u64 = if what.no_size { 0 } else { signature(path) }
     tell(out, .Found { id, path: path.to_vec(), sig })
     let known: Option<u64> = .None

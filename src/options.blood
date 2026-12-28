@@ -63,8 +63,8 @@ WHAT TO FIND
       --no-index            Walk the whole tree. Default on macOS: after a first
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
-      --no-cache            Re-measure everything (sizes of unchanged folders
-                            are normally reused from ~/.cache/purgeon; also
+      --no-cache            Re-measure everything (sizes of unchanged
+                            node_modules are normally reused from ~/.cache/purgeon; also
                             turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)

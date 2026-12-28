@@ -8,7 +8,7 @@ varney is purgeon 0.1.1, rewritten in Blood. It follows the same rules, and it s
 - **All running deletes on one disk share one thread limit** (4 on macOS, 16 on Linux, or `-j`). Pressing space on one folder after the other in the TUI (Manual) no longer gets slower with every folder. Each disk has its own limit, so a slow disk does not hold up the others. A background process has its own limit too, with the same `-j`.
 - **You can leave early.** `--background`, Ctrl-C, or `q` in the TUI (or closing the terminal) hands the rest to a detached `varney __reap` process. The output then says how much is still being freed.
 - **Rescans read the change journal (macOS).** After a scan, varney keeps an index of what it found. The next scan of the same folder with the same options asks FSEvents what changed since then, and only measures or walks that. It walks the whole tree again when the journal lost events, the disk was so busy during the rescan that the journal may lag behind, the last full walk was more than 3 days ago, a disk was mounted or unmounted below the folder, or you pass `--no-index`, `--no-cache` or `--no-size`. Other disks mounted below the folder are always walked. JSON output says which happened: `"index": "incremental" | "full" | "off"`.
-- **Sizes of unchanged folders are cached**, also on Linux, and `delete` uses them instead of measuring again.
+- **Sizes of unchanged `node_modules` are cached**, also on Linux, and `delete` uses them instead of measuring again. Other folders are always measured, unless the change journal says that nothing in them has changed: a build changes them without touching a lockfile.
 - Parallel walk, and on macOS `getattrlistbulk(2)` (names, types and sizes of a whole directory per syscall).
 
 ## Safety

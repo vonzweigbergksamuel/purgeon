@@ -40,6 +40,6 @@ Each folder is first moved into a trash folder on the same disk (`~/.cache/purge
 - `delete-all DIR -y` deletes everything a scan would list (filters apply, risky paths skipped). Prefer `scan` + `delete` with explicit paths.
 - Exit codes: 0 ok, 1 something refused or failed (see JSON), 2 bad usage, 130 interrupted (what was already moved is freed in the background).
 - What to look for: default is the `node` profile (node_modules, .next, .turbo, …). `-t node_modules` for only that, `-t .turbo,.next` for a list, `-p python,rust` for profiles (`varney -p` lists them). Pass the same `-t`/`-p` to `delete`.
-- Sizes of unchanged folders come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers (this also walks the whole tree instead of using the change journal).
+- Sizes of unchanged `node_modules` come from a cache (~/.cache/purgeon); add `--no-cache` if the user needs freshly measured numbers (this also walks the whole tree instead of using the change journal).
 - Deletion is permanent: `.purgeon-trash` is not a recycle bin, it is emptied right away. Reinstalling restores node_modules with `npm install` / `pnpm install`.
 - `delete` and `delete-all` check each folder again right before deleting it; one that changed since the scan (gone, replaced by a symlink, no longer a build folder) ends up in `failed`.
