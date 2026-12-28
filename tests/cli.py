@@ -136,6 +136,28 @@ class Cli(Case):
         for r in j["results"]:
             self.assertIs(r["risky"], r["path"] != ok, r["path"])
 
+    def test_a_home_behind_a_symlink_is_still_the_home(self):
+        fx = self.fx("home-link")
+        link = f"{fx.root}/link"
+        os.symlink(fx.home, link)
+        config = os.path.dirname(fx.file(f"{fx.home}/.config/node_modules/x.js"))
+        store = self.store(fx, ".pnpm-store")
+        free = fx.project(f"{fx.home}/code/a")
+        args = "delete", "--dry-run", "-t", "node_modules,.pnpm-store", config, store, free
+        for home in fx.home, link, f"{link}/":
+            fx.file(f"{store}/v10/links/x")
+            j, code = fx.json(*args, env={"HOME": home})
+            self.assertEqual((code, paths(j["refused"]), paths(j["would_delete"])), (1, sorted([config, store]), [free]), home)
+            self.assertEqual(paths(fx.json("scan", link, env={"HOME": home})[0]["results"]), [free], home)
+            shutil.rmtree(f"{store}/v10/links")
+            j, _ = fx.json(*args, env={"HOME": home})
+            self.assertEqual(paths(j["refused"]), [config], home)
+        # one that is not there, or not set, breaks nothing
+        for home in f"{fx.root}/gone", "home", "":
+            j, code = fx.json("delete", "--dry-run", free, env={"HOME": home})
+            self.assertEqual((code, paths(j["would_delete"])), (0, [free]), home)
+            self.assertFalse(exists(f"{fx.root}/gone"))
+
     def test_home_library_is_skipped(self):
         fx = self.fx("library")
         fx.dir(f"{fx.home}/Library/Application Support/x/node_modules/a", f"{fx.home}/code/p/node_modules/a")
@@ -301,6 +323,12 @@ class Cli(Case):
             self.assertEqual(fx.run(*args).returncode, 2, args)
         self.assertEqual(fx.run("--help").returncode, 0)
         self.assertEqual(fx.run("--version").returncode, 0)
+        for option in "-p", "-t":  # nothing to look for
+            out = fx.run("scan", option, ",")
+            self.assertEqual(out.returncode, 2, option)
+            self.assertIn(b"empty --", out.stderr)
+        t = Term(fx, "-p", ",")
+        self.assertEqual(t.wait(), 2)
 
     def test_option_values_that_are_not_utf8_are_refused(self):
         fx = self.fx("values")

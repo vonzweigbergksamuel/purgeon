@@ -196,7 +196,7 @@ pub struct Options {
 /// What the command line is read in.
 pub struct Setting {
     cpus: u64,
-    /// `$HOME` and `$XDG_CACHE_HOME`; empty when not set
+    /// `$HOME` (see `real_home`) and `$XDG_CACHE_HOME`; empty when not set
     home: str,
     xdg_cache: str,
     /// this program
@@ -300,6 +300,7 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
                     if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
                     for t in move more { add_target(mut o.scan.what.targets, move t) }
                 }
+                if o.scan.what.targets.is_empty() && !o.scan.worktrees { fail Usage { message: "empty --profiles" } }
                 o.targets_from = .Profiles
             },
             "-f" | "--full" => {
