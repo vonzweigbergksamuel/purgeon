@@ -827,7 +827,10 @@ class Cli(Case):
             if gone:
                 os.remove(inner)
             t.press(" ")
-            t.wait_for("✓ " if gone else "holds a folder that was not deleted")
+            if gone:
+                wait_gone(w)
+            else:
+                t.wait_for("holds a folder that was not deleted")
             t.press("q")
             t.wait()
             self.assertEqual(exists(w), not gone)
