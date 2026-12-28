@@ -53,13 +53,27 @@ priv fn send(what: [u8]) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(what)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Show the project in the file manager.
-priv fn reveal(project: [u8]) needs { std.sys.Process } {
+/// Show the project in the file manager, and do not wait for that. The opener gets a session of its
+/// own, so it cannot read what is typed here. The thread only cleans up after it.
+priv fn reveal(project: [u8]) -> Option<std.sys.Thread<()>> needs { std.sys.Process, std.sys.Threads } {
     let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
     cmd.args = [text(project)]
-    cmd.stdout = .Null
-    cmd.stderr = .Null
-    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+    let opener = try {
+        std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    match std.sys.Thread.spawn(move opener, { move o => let _ = try { std.sys.IoChild.wait(move o)?; true } catch { std.sys.IoError { .. } => false } }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            match std.sys.IoChild.detach(move arg) {
+                .Ok(_) => (),
+                .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) },
+            }
+            .None
+        },
+    }
 }
 
 /// Run the TUI, and end the program.
@@ -106,7 +120,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
             threads.push_linear(carry_out(o, t.orders[0].clone(), turns, leave, to))
             t.orders = t.orders[1..].to_vec()
         }
-        if t.reveal is .Some(project) { reveal(project); t.reveal = .None }
+        if t.reveal is .Some(project) { threads.push_linear(reveal(project)); t.reveal = .None }
         // A closed terminal or `kill` leaves like `q` does.
         if !t.quitting && left(leave) { signalled = true; t.quitting = true }
         if t.quitting {

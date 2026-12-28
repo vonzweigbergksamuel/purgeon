@@ -715,6 +715,52 @@ class Cli(Case):
             self.assertTrue(wait_trash_empty(fx.trash), f"{sig}: space lost")
             self.assertTrue(exists(fx.p("a/package.json")))
 
+    def test_the_tui_does_not_wait_for_the_program_that_shows_a_project(self):
+        fx = self.fx("tui-open")
+        fx.project("a")
+        log, close = f"{fx.home}/log", f"{fx.home}/close"
+        opener = fx.dir("../bin") + ("/open" if MACOS else "/xdg-open")
+        # stays open until the file `close` is there, or for 20 seconds
+        write(opener, f"""#!/bin/sh
+for fd in 0 1 2; do [ -t $fd ] && echo "$fd is the terminal" >> '{log}'; done
+echo "$$ $1" >> '{log}'
+n=0
+while [ ! -e '{close}' ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+echo closed >> '{log}'
+""")
+        os.chmod(opener, 0o755)
+        fx.env["PATH"] = f"{fx.p('../bin')}:{fx.env['PATH']}"
+
+        def lines(n):
+            self.assertTrue(wait_until(lambda: exists(log) and read(log).count(b"\n") >= n))
+            return read(log).decode().splitlines()
+
+        def gone(pid):
+            try:
+                os.kill(pid, 0)  # works on a zombie too
+            except ProcessLookupError:
+                return True
+            return False
+
+        t = Term(fx, "-t", "node_modules")
+        self.to_the_list(t)
+        t.press("o")
+        pid, project = lines(1)[0].split(" ", 1)
+        self.assertEqual(project, fx.p("a"))
+        write(close, "")
+        self.assertEqual(lines(2)[1], "closed")
+        self.assertTrue(wait_until(lambda: gone(int(pid)), 10), "left behind as a zombie")
+        self.assertIsNone(t.child.poll())
+
+        os.remove(close)
+        t.press("o")
+        lines(3)
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        self.assertEqual(len(lines(3)), 3, "waited until the opener closed")
+        write(close, "")
+        lines(4)
+
     # ───────────── unusual cache folders, disks and leftovers ─────────────
 
     def test_an_interrupted_delete_in_place_is_reported(self):
