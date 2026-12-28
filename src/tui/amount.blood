@@ -1,0 +1,95 @@
+/// Step 2: how much of it.
+namespace varney
+
+@derive(Copy, Eq)
+pub enum Amount { Safe, Unsafe, Manual }
+
+priv const AMOUNTS: [Amount; 3] = [.Safe, .Unsafe, .Manual]
+
+/// What Safe or Unsafe would delete.
+pub fn Tui.preset(t: Tui, how: Amount) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in t.chosen_ids() {
+        let it = t.items[i]
+        let old = it.mtime is .Some(m) && t.now - m >= RECENT_SECS.to_i64()
+        if how is .Unsafe || (it.risk is .None && old && t.unsaved(i) is .None) { ids.push(i) }
+    }
+    t.outermost(ids)
+}
+
+pub fn Tui.amount_key(mut t: Tui, key: Key) {
+    match key {
+        .Up | .Char('k') => { t.amount = if t.amount is .Manual { .Unsafe } else { .Safe } },
+        .Down | .Char('j') => { t.amount = if t.amount is .Safe { .Unsafe } else { .Manual } },
+        .Char('\r' | '\n') => { let how = t.amount; t.go(how) },
+        .Char('s') => t.go(.Safe),
+        .Char('u') => t.go(.Unsafe),
+        .Char('m') => t.go(.Manual),
+        .Esc | .Left => { t.step = .Types },
+        .Char('q' | 0x03) => { t.quitting = true },
+        _ => (),
+    }
+}
+
+/// On to step 3: every folder of the chosen types, or a checklist of what a preset picks.
+priv fn Tui.go(mut t: Tui, how: Amount) {
+    t.amount = how
+    if !(how is .Manual) {
+        let ids = Map.new<u64, bool>()
+        for i in t.preset(how) { ids.insert(i, true) }
+        if t.scanning || ids.is_empty() { return } // the screen says so
+        for i in 0..t.items.len() { t.items[i].selected = ids.contains(i) }
+        t.only = .Some(ids)
+    }
+    t.step = .List
+    t.filter = ""
+    t.resort_from_top()
+}
+
+pub fn Tui.back_to_amount(mut t: Tui) {
+    if t.only is .Some(_) {
+        t.only = .None
+        // What a preset picked is not a choice for the list of Manual.
+        for i in 0..t.items.len() { t.items[i].selected = t.o.select_all && t.items[i].risk is .None && t.is_idle(i) }
+    }
+    t.step = .Amount
+}
+
+pub fn Tui.amount_body(t: Tui, h: u64, cols: u64) -> Vec<str> {
+    let unsaved: u64 = 0
+    for i in t.chosen_ids() { if t.unsaved(i) is .Some(_) { unsaved += 1 } }
+    let trees = false
+    for k in 0..t.types.len() { if t.chosen[k] && t.types[k] is .Worktrees { trees = true } }
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    for how in AMOUNTS {
+        let cursor = how == t.amount
+        if cursor { at = lines.len() }
+        let l = t.line(cols)
+        if cursor { l.under_cursor() }
+        l.put("1;36", if cursor { "▸ " } else { "  " })
+        l.put("1", pad_end(match how { .Safe => "Safe", .Unsafe => "Unsafe", .Manual => "Manual" }, 8))
+        if !(how is .Manual) {
+            let s = t.sum(t.preset(how))
+            if !t.o.scan.what.no_size { l.put("1", pad(human(s.bytes), 10)) }
+            l.put("", "  ${folders(s.n)}")
+        }
+        if cursor { l.put("", spaces(l.room())) }
+        lines.push(l.text)
+        if h < 8 { continue } // no room to explain
+        let about = t.line(cols)
+        about.put("", spaces(10))
+        match how {
+            .Safe => about.put("2", if trees { "Keeps projects changed in the last 7 days and worktrees with unsaved work" }
+                else { "Keeps projects changed in the last 7 days" }),
+            .Unsafe => {
+                if unsaved > 0 { about.put("31", "Unsaved work in ${folders(unsaved)} is lost. ") }
+                about.put("2", "Everything of the types you chose")
+            },
+            .Manual => about.put("2", "One list of everything: space deletes right away"),
+        }
+        lines.push(about.text)
+        if h >= 11 { lines.push("") }
+    }
+    part_of(lines, at, h)
+}

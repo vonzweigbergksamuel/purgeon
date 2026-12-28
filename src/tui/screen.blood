@@ -1,0 +1,322 @@
+/// The whole screen: what is around the body of a step.
+namespace varney
+
+/// The part of `lines` that fits in `h`, with line `at` in it.
+pub fn part_of(lines: Vec<str>, at: u64, h: u64) -> Vec<str> {
+    let from = less(at + 1, h)
+    [lines[i].clone() for i in from..std.num.min(from + h, lines.len())]
+}
+
+pub fn folders(n: u64) -> str { "$n folder${if n == 1 { "" } else { "s" }}" }
+
+priv fn short_time(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+pub fn Tui.line(t: Tui, max: u64) -> Line { Line.new(max, if t.color { .Color } else { .Mono }) }
+
+/// One whole line in one style.
+pub fn Tui.styled(t: Tui, cols: u64, sgr: str, text: str) -> str {
+    let l = t.line(cols)
+    l.put(sgr, text)
+    l.text
+}
+
+/// One line with something at both ends. The right side is made first: it goes first when room is
+/// short, and `left_room` says what is left.
+priv fn both_ends(left: Line, right: Line, cols: u64) -> str {
+    "${left.text}${spaces(less(cols, left.used + right.used + 1))}${right.text}"
+}
+
+priv fn Tui.right_side(t: Tui, cols: u64) -> Line { t.line(less(cols, 12)) }
+priv fn Tui.left_side(t: Tui, right: Line, cols: u64) -> Line { t.line(less(cols, right.used + 2)) }
+
+pub fn Tui.spinner(t: Tui) -> str {
+    let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[t.running_ms() / 80 % frames.len()].clone()
+}
+
+priv fn Tui.running_ms(t: Tui) -> u64 { (std.perf.now_ns() - t.started) / 1_000_000 }
+
+/// The full path, with the home folder as `~`.
+pub fn Tui.full_path(t: Tui, p: [u8]) -> str {
+    if t.home.is_empty() || !within(p, t.home) { return text(p) }
+    let rel = below(p, t.home)
+    if rel.len() == 0 { "~" } else { "~/${text(rel)}" }
+}
+
+/// Where the user is: done steps, this one, and what is left.
+priv fn Tui.stepper(t: Tui, cols: u64) -> str {
+    let l = t.line(cols)
+    let now: u64 = match t.step { .Types => 0, .Amount => 1, .List => 2 }
+    l.put("", " ")
+    let names = ["Types", "How much", "Delete"]
+    for i in 0..names.len() {
+        if i > 0 { l.put("2", " ── ") }
+        let (sgr, mark) = if i < now { ("32", "✓") } else if i == now { ("1;36", "●") } else { ("2", "○") }
+        l.put(sgr, "$mark ${names[i]}")
+    }
+    l.text
+}
+
+/// The two lines below steps 1 and 2.
+priv fn Tui.step_details(t: Tui, cols: u64) -> (str, str) {
+    let a = t.line(cols)
+    let b = t.line(cols)
+    let s = t.sum(t.chosen_ids())
+    if !t.any_chosen() {
+        a.put("33", " Nothing chosen yet")
+    } else if t.o.scan.what.no_size {
+        a.put("1", " ${folders(s.n)} chosen")
+    } else {
+        a.put("1", " ${human(s.bytes)}")
+        a.put("", " in ${folders(s.n)} chosen")
+    }
+    if t.step is .Types {
+        b.put("2", " ${t.about_row()}")
+    } else if t.scanning {
+        b.put("33", " Still searching. Safe and Unsafe can be chosen when it is done")
+    } else if !(t.amount is .Manual) && t.preset(t.amount).is_empty() {
+        b.put("33", " There is nothing to delete this way")
+    }
+    (a.text, b.text)
+}
+
+priv fn Tui.title(t: Tui, cols: u64) -> str {
+    let r = t.right_side(cols)
+    r.put("1;33", match t.o.world {
+        .Disk => "", .DryRun => "DRY RUN, nothing is deleted   ", .Demo => "DEMO, nothing is real   ",
+    })
+    if t.scanning {
+        r.put("33", "${t.spinner()} searching… ${short_time(t.running_ms())}")
+    } else {
+        r.put("32", "✓ ${if t.journal { "rescanned" } else { "scanned" }} in ${short_time(t.took_ms)}")
+    }
+    let l = t.left_side(r, cols)
+    l.put("1;35", " varney")
+    l.put("", "  ${cut_left(t.full_path(t.o.scan.root), less(l.room(), 2))}")
+    both_ends(l, r, cols)
+}
+
+/// The headline: how much there is to win.
+priv fn Tui.totals(t: Tui, cols: u64) -> str {
+    let s = t.sum([i for i in t.order if t.is_idle(i)])
+    let no_size = t.o.scan.what.no_size
+    let l = t.line(cols)
+    if s.n == 0 && !t.order.is_empty() {
+        l.put("1", " Nothing left to delete here")
+    } else if t.only is .Some(_) {
+        let chosen = t.sum(t.selected_ids())
+        let count = "${chosen.n} of ${folders(s.n)} will be deleted"
+        if chosen.n == 0 {
+            l.put("1", " Nothing chosen")
+            l.put("", ", ${folders(s.n)} left")
+        } else if no_size {
+            l.put("1", " $count")
+        } else {
+            l.put("1", " ${human(chosen.bytes)}")
+            l.put("", " in $count")
+        }
+    } else if no_size {
+        l.put("1", " ${folders(s.n)}")
+        l.put("", " can be deleted")
+    } else {
+        l.put("1", " ${human(s.bytes)}")
+        l.put("", " can be freed in ${folders(s.n)}")
+    }
+    let sensitive: u64 = 0
+    for it in t.items { if it.risk is .Some(_) { sensitive += 1 } }
+    if sensitive > 0 && !t.o.scan.what.include_sensitive { l.put("2", " · $sensitive sensitive hidden") }
+    l.text
+}
+
+/// What is going on right now: freed space, the selection, the filter. None = nothing.
+priv fn Tui.activity(t: Tui, cols: u64) -> Option<str> {
+    let l = t.line(cols)
+    let freed = t.freed()
+    if t.deleting() > 0 {
+        let of = t.goal()
+        let b = bar(freed, of, std.num.min(20u64, cols / 4))
+        l.next_part()
+        l.put("33", "${t.spinner()} freeing ")
+        l.put("32", b.full)
+        l.put("2", std.text.repeat("░", b.rest))
+        l.put("", " ${human(freed)} of ${human(of)}")
+    } else if freed > 0 {
+        l.next_part()
+        l.put("1;32", "✓ ${human(freed)} freed")
+    }
+    let failed: Vec<str> = []
+    for it in t.items { if it.status is .Failed(why) { failed.push(why.clone()) } }
+    if !failed.is_empty() {
+        l.next_part()
+        l.put("1;31", "✗ ${failed.len()} failed")
+        if failed.len() == 1 { l.put("31", ": ${failed[0]}") }
+    }
+    let s = t.sum(t.selected_ids())
+    if s.n > 0 && t.only is .None {
+        l.next_part()
+        l.put("1;36", "● ${s.n} selected${if t.o.scan.what.no_size { "" } else { ", ${human(s.bytes)}" }}")
+    }
+    if !t.filter.is_empty() {
+        l.next_part()
+        l.put("", "filter ")
+        l.put("1;36", t.filter)
+        l.put("", " (${folders(t.order.len())})")
+    }
+    if l.used == 0 { .None } else { .Some(l.text) }
+}
+
+priv fn Line.next_part(mut l: Line) { l.put("", if l.used == 0 { " " } else { "   " }) }
+
+pub fn Tui.question(t: Tui, batch: Vec<Request>) -> str {
+    let what = if batch.len() == 1 { t.full_path(batch[0].path) } else { folders(batch.len()) }
+    let bytes: u64 = 0
+    for r in batch { bytes += t.items[r.id].bytes ?? 0 }
+    let size = if t.o.scan.what.no_size { "" } else { " (${human(bytes)})" }
+    "Delete $what$size?${match t.o.world { .Disk => "", .DryRun => " (dry run)", .Demo => " (demo)" }}"
+}
+
+/// A key and what it does, when there is room.
+priv fn Line.hint(mut l: Line, key: str, what: str) {
+    let gap = if l.used == 0 { " " } else { "   " }
+    if columns(gap) + columns(key) + 1 + columns(what) > l.room() { return }
+    l.put("", gap)
+    l.put("1;36", key)
+    l.put("", " $what")
+}
+
+/// The bottom line: the keys that matter now, and what they will do.
+priv fn Tui.keys_line(t: Tui, compact: bool, cols: u64) -> str {
+    match t.prompt {
+        .Filter(typed) => {
+            let r = t.right_side(cols)
+            r.hint("enter", "keep")
+            r.hint("esc", "clear")
+            let l = t.left_side(r, cols)
+            l.put("1;36", " / ")
+            l.put("1", typed)
+            l.put("", "▏")
+            both_ends(l, r, cols)
+        },
+        .Confirm(batch) => {
+            let l = t.line(cols)
+            if compact { l.put("1;31", cut_right(" ${t.question(batch)}", less(cols, 18))) }
+            l.hint("y", "delete")
+            l.hint("n", "cancel")
+            l.text
+        },
+        .Help => {
+            let l = t.line(cols)
+            l.hint("any key", "back to the list")
+            l.text
+        },
+        .None => {
+            if t.quitting && t.deleting() > 0 {
+                return t.styled(cols, "33", " Leaving: ${folders(t.deleting())} go on in the background…")
+            }
+            let r = t.right_side(cols)
+            if t.step is .List { r.hint("?", "help") }
+            let l = t.left_side(r, cols)
+            t.step_hints(mut l)
+            both_ends(l, r, cols)
+        },
+    }
+}
+
+priv fn Tui.step_hints(t: Tui, mut l: Line) {
+    if t.step is .Types {
+        if t.any_chosen() { l.hint("enter", "next") }
+        l.hint("space", "choose")
+        l.hint("↑↓", "move")
+        l.hint("a", "all")
+        l.hint("←→", "fold")
+        l.hint("q", "quit")
+        return
+    }
+    if t.step is .Amount {
+        l.hint("enter", "next")
+        l.hint("esc", "back")
+        l.hint("↑↓", "move")
+        l.hint("q", "quit")
+        return
+    }
+    let selected = t.selected_ids().len()
+    let idle = t.current() is .Some(id) && t.is_idle(id)
+    if t.only is .Some(_) {
+        if selected > 0 { l.hint("enter", "delete $selected") }
+        if idle { l.hint("space", "choose") }
+        l.hint("↑↓", "move")
+    } else {
+        l.hint("↑↓", "move")
+        if selected > 0 { l.hint("space", "delete $selected selected") } else if idle { l.hint("space", "delete this") }
+        l.hint("t", "select")
+    }
+    l.hint("a", "all")
+    l.hint("/", "filter")
+    l.hint("s", "sort")
+    l.hint("esc", "back")
+    l.hint("q", "quit")
+}
+
+/// The whole screen as lines, none wider than `cols`.
+pub fn Tui.frame(mut t: Tui, rows: u64, cols: u64) -> Vec<str> {
+    let compact = rows < 16 // little room: the list matters most
+    let activity = t.activity(cols)
+    let out: Vec<str> = [t.title(cols)]
+    if !compact { out.push(t.stepper(cols)) }
+    if rows >= 22 { out.push("") }
+    match t.step {
+        .Types => out.push(t.styled(cols, "1", " What do you want to clean up?")),
+        .Amount => out.push(t.styled(cols, "1", " How much of it should go?")),
+        .List => out.push(
+            // the warning must be read, also when there is no room for the details
+            if compact && t.prompt is .Confirm(_) { t.details(cols).1.clone() }
+            else if compact { activity.clone() ?? t.totals(cols) }
+            else { t.totals(cols) },
+        ),
+    }
+    if !compact { out.push(activity ?? "") }
+    if t.step is .List { out.push(if t.prompt is .Help { t.styled(cols, "1", " KEYS") } else { t.heading(t.list_columns(cols), cols) }) }
+    t.list_h = std.num.max(less(rows, out.len() + if compact { 1 } else { 4 }), 1u64)
+    let body = match t.step {
+        .Types => t.types_body(t.list_h, cols),
+        .Amount => t.amount_body(t.list_h, cols),
+        .List => t.list_body(t.list_h, cols),
+    }
+    for i in 0..t.list_h { out.push(if i < body.len() { body[i].clone() } else { "" }) }
+    if !compact {
+        let l = t.line(cols)
+        let n = t.order.len()
+        if t.step is .List && t.prompt is .None | .Filter(_) && n > 0 {
+            let how = match t.o.sort {
+                .Size => "largest first", .Path => "by path", .Age => "oldest first", .None => "in the order found",
+            }
+            l.put("2", "── ${t.scroll + 1}–${std.num.min(t.scroll + t.list_h, n)} of $n, $how ")
+        }
+        l.put("2", std.text.repeat("─", l.room()))
+        out.push(l.text)
+        let (a, b) = if t.step is .List { t.details(cols) } else { t.step_details(cols) }
+        out.push(a)
+        out.push(b)
+    }
+    out.push(t.keys_line(compact, cols))
+    out.truncate(rows)
+    out
+}
+
+/// The bytes that draw the screen.
+pub fn Tui.drawing(mut t: Tui, rows: u64, cols: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // ?2026: terminals that know it show the frame in one go, without flicker.
+    out.push_str("\u{1B}[?2026h\u{1B}[H")
+    let lines = t.frame(rows, cols)
+    for i in 0..lines.len() {
+        out.push_str(if i == 0 { "\u{1B}[2K" } else { "\r\n\u{1B}[2K" })
+        out.push_str(lines[i])
+    }
+    out.push_str("\u{1B}[?2026l")
+    out
+}

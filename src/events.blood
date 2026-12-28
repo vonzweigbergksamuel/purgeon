@@ -26,6 +26,8 @@ pub enum Event {
     Deleted { id: u64, trouble: Option<str> }
     /// A folder is gone; its space is being freed in the background.
     Pending { id: u64 }
+    /// What was typed (only in the TUI).
+    Keys { sent: Vec<u8> }
     /// The search or the delete is done, after this many milliseconds.
     Done { ms: u64 }
 }

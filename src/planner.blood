@@ -52,7 +52,7 @@ priv fn up_from(p: [u8], end: u64) -> u64 {
 
 /// The place in `of` of the nearest of `p` and the folders above it that is there. `root` and what
 /// is above it do not count.
-priv fn nearest<V>(of: Map<Vec<u8>, V>, root: [u8], p: [u8]) -> Option<u64> {
+pub fn nearest<V>(of: Map<Vec<u8>, V>, root: [u8], p: [u8]) -> Option<u64> {
     let end = p.len()
     while end > root.len() && within(p[0..end], root) {
         if of.index_of_slice_opt(p[0..end]) is .Some(i) { return .Some(i) }

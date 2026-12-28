@@ -2,7 +2,14 @@
 namespace varney
 
 /// The sensitivity rules of npkill 1.0, and three more that say (purgeon). None: no risk.
-pub fn risk_reason(path: str, home: str) -> Option<str> {
+pub fn risk_reason(path: str, home: str) -> Option<str> { risk_of(path, home, false) }
+
+/// The same for a git worktree. Agents keep those in hidden folders of the home folder, which are
+/// only a risk for folders nobody can check, and a worktree is checked with git. All other rules
+/// hold.
+pub fn worktree_risk(path: str, home: str) -> Option<str> { risk_of(path, home, true) }
+
+priv fn risk_of(path: str, home: str, worktree: bool) -> Option<str> {
     let s = std.text.lower(path).replace("\\", "/")
     let folder = std.text.lower(home)
     let end = folder.len()
@@ -15,7 +22,7 @@ pub fn risk_reason(path: str, home: str) -> Option<str> {
         if under(rel, "library") { return .Some("macOS user library (~/Library)") }
         if under(rel, ".cache") { return .Some("System-wide cache directory (~/.cache)") }
         if under(rel, ".npm") || under(rel, ".pnpm") { return .None }
-        if rel.starts_with(".") { return .Some("Contains unsafe hidden folder") }
+        if rel.starts_with(".") && !worktree { return .Some("Contains unsafe hidden folder") }
     }
     if in_applications(s) && s.contains(".app/") { return .Some("Inside macOS .app package") }
     if s.starts_with("//") && has_hidden_part(s) { return .Some("Hidden path in network share") }

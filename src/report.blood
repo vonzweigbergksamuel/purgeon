@@ -110,10 +110,8 @@ pub fn human(bytes: u64) -> str {
 /// `84ms`, `3s`
 pub fn span(ms: u64) -> str { if ms < 1000 { "${ms}ms" } else { "${(ms + 500) / 1000}s" } }
 
-pub fn pad(s: str, width: u64) -> str {
-    if s.len() >= width { s.clone() } else { "${std.text.repeat(" ", width - s.len())}$s" }
-}
+/// At least `width` characters, with spaces before it.
+pub fn pad(s: str, width: u64) -> str { "${spaces(less(width, std.text.char_count(s)))}$s" }
 
-pub fn pad_end(s: str, width: u64) -> str {
-    if s.len() >= width { s.clone() } else { "$s${std.text.repeat(" ", width - s.len())}" }
-}
+/// The same, with the spaces after it.
+pub fn pad_end(s: str, width: u64) -> str { "$s${spaces(less(width, std.text.char_count(s)))}" }

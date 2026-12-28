@@ -3,7 +3,7 @@ namespace varney
 
 pub fn main() -> u8 {
     provide {
-        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Process = std.sys.SystemProcess, std.sys.Signals.Live,
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Clock.Live, std.sys.Process = std.sys.SystemProcess, std.sys.Signals.Live,
         std.os.Libc, BulkSys, ModeSys, PathSys, SignalSys, JournalSys, EnvSys,
         std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
@@ -23,7 +23,7 @@ pub fn main() -> u8 {
 
 priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
     needs {
-        std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
+        std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
         std.os.Libc, BulkSys, ModeSys, PathSys, JournalSys,
     } {
     let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
@@ -42,7 +42,9 @@ priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared
             std.sync.Shared.release(move turns)
             return code
         }
-        if !(o.mode is .Delete) {
+        if o.world is .Demo {
+            o.scan.root = bytes(DEMO_ROOT)
+        } else if !(o.mode is .Delete) {
             o.scan.root = try { real(o.dir)? } catch {
                 std.os.Errno { code } => fail Usage { message: "${text(o.dir)}: ${reason(code)}" },
             }
@@ -51,6 +53,7 @@ priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared
         match o.mode {
             .Delete => run_delete(o, leave, busy),
             .DeleteAll => run_delete_all(o, leave, busy)?,
+            .Tui => run_tui(o, leave, busy),
             _ => run_scan(o),
         }
     } catch {

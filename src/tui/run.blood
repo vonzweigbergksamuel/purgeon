@@ -1,0 +1,167 @@
+/// The terminal around the TUI: its main loop, and who scans and deletes for it.
+namespace varney
+
+/// Read the keyboard until it is closed. Ends with the program.
+priv fn read_keys(move out: std.sync.Sink<Event>) needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let input = std.os.from_raw(0)
+    while true {
+        let n = try { std.os.read(input, mut buf.slice_mut(0, 64))? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+        tell(out, .Keys { sent: buf.view_range(0, n).to_vec() })
+    }
+    let _ = std.os.into_raw(move input)
+    std.sync.Sink.release(move out)
+}
+
+/// A delete that is not real.
+priv struct PretendDelete { order: Order, demo: bool, leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event> }
+
+priv fn PretendDelete.run(move d: PretendDelete) needs { std.sys.Clock } {
+    let PretendDelete { order, demo, leave, out } = move d
+    if !demo { nap(300) }
+    for i in 0..order.requests.len() {
+        let r = order.requests[i]
+        if demo { demo_delete(r.id, r.path, order.sizes[i], leave, out); continue }
+        tell(out, .Freed { id: r.id, bytes: order.sizes[i] })
+        tell(out, .Deleted { id: r.id, trouble: .None })
+    }
+    std.sync.Shared.release_atomic(move leave)
+    std.sync.Sink.release(move out)
+}
+
+/// Delete the folders of `order`, all at once: selecting everything is as fast as `delete-all`.
+/// Only this and the start of the scan know whether the folders are real.
+priv fn carry_out(
+    o: Options, move order: Order, turns: std.sync.Shared<Turns>, leave: std.sync.Shared<std.sync.Atomic<bool>>,
+    out: std.sync.Sink<Event>,
+) -> Option<std.sys.Thread<()>>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
+    if o.world is .Disk {
+        let how = Deleting { targets: o.scan.what.targets.clone(), at: o.at.clone(), background: false, stop_in_place: false }
+        return start_delete(move how, order.requests.clone(), turns, leave, out)
+    }
+    let all = PretendDelete { order: move order, demo: o.world is .Demo, leave: leave.share(), out: out.share() }
+    match std.sys.Thread.spawn(move all, { move d => d.run() }) {
+        .Ok(t) => .Some(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; arg.run(); .None },
+    }
+}
+
+/// To the terminal. False: it is gone.
+priv fn send(what: [u8]) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(what)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Show the project in the file manager.
+priv fn reveal(project: [u8]) needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    cmd.args = [text(project)]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Run the TUI, and end the program.
+pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
+        std.os.Libc, BulkSys, ModeSys, PathSys, JournalSys,
+    } {
+    busy.with { b => b.store(true, .SeqCst) } // a signal leaves like `q` does
+    let demo = o.world is .Demo
+    let home: Vec<u8> = if demo { bytes(DEMO_HOME) } else { try { real(bytes(o.home))? } catch { std.os.Errno { .. } => [] } }
+    let t = Tui.new(o, home, std.sys.Env.var_non_empty("NO_COLOR") is .None, now_secs())
+    let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+
+    let input = std.os.from_raw(0)
+    let before: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(input)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = send("\u{1B}[?1049h\u{1B}[?25l\u{1B}[2J")
+    let threads = Vec.new_linear<Option<std.sys.Thread<()>>>()
+    match std.sys.Thread.spawn(to.share(), { move out => read_keys(move out) }) {
+        .Ok(k) => threads.push_linear(.Some(move k)),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; std.sync.Sink.release(move arg); t.quitting = true },
+    }
+    threads.push_linear(if demo { start_demo_scan(o.scan, to) } else { start_scan(o.scan, to) })
+
+    let signalled = false
+    let size = screen_size()
+    let drawn: u64 = 0
+    let dirty = true
+    while true {
+        let urgent = false
+        let sort = false
+        let next: Option<Event> = match events.recv_timeout(80_000_000) { .Ok(ev) => .Some(move ev), .Err(_) => .None }
+        t.now = now_secs()
+        while next is .Some(ev) {
+            let redraw = t.apply(ev)
+            urgent = urgent || redraw.now
+            sort = sort || redraw.sort
+            dirty = true
+            next = match events.try_recv() { .Ok(more) => .Some(move more), .Err(_) => .None }
+        }
+        while !t.orders.is_empty() {
+            threads.push_linear(carry_out(o, t.orders[0].clone(), turns, leave, to))
+            t.orders = t.orders[1..].to_vec()
+        }
+        if t.reveal is .Some(project) { reveal(project); t.reveal = .None }
+        // A closed terminal or `kill` leaves like `q` does.
+        if !t.quitting && left(leave) { signalled = true; t.quitting = true }
+        if t.quitting {
+            leave.with { l => l.store(true, .SeqCst) } // what is still being freed goes on in the background
+            if t.deleting() == 0 { break }
+        }
+        if sort { t.resort() }
+        if t.scanning || t.deleting() > 0 { dirty = true } // keep the spinner moving
+        let now_size = screen_size()
+        if now_size != size {
+            size = now_size
+            let _ = send("\u{1B}[2J")
+            dirty = true
+            urgent = true
+        }
+        if dirty && (urgent || std.perf.now_ns() - drawn >= 50_000_000) {
+            let _ = send(t.drawing(size.0, size.1))
+            drawn = std.perf.now_ns()
+            dirty = false
+        }
+    }
+
+    let _ = send("\u{1B}[?25h\u{1B}[?1049l")
+    if before is .Some(mode) { let _ = try { std.sys.Tty.restore(input, mode)?; true } catch { std.sys.IoError { .. } => false } }
+    if !t.scanning && o.scan.uses_cache() {
+        let measured: Vec<Measured> = []
+        for it in t.items {
+            if !(it.status is .Idle) || it.path.is_empty() { continue }
+            if it.bytes is .Some(b) { measured.push(Measured { path: it.path.clone(), size: Size { sig: it.sig, bytes: b } }) }
+        }
+        save_sizes(o.scan.cache, o.scan.root, measured)
+    }
+    let _ = std.os.into_raw(move input)
+    let _ = send(t.goodbye())
+    let code: u8 = if signalled { 130 } else { 0 }
+    // The keyboard and a scan that is not done yet have no other end.
+    std.sys.Process.exit(code)
+    threads.drain_with { move one => wait_for(move one) }
+    std.sync.Sink.release(move to)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release(move turns)
+    code
+}
+
+/// The last line, after the screen is gone.
+priv fn Tui.goodbye(t: Tui) -> str {
+    let n: u64 = 0
+    let pending = false
+    for it in t.items {
+        if it.status is .Deleted | .Pending { n += 1 }
+        if it.status is .Pending { pending = true }
+    }
+    let how = match t.o.world {
+        .Demo => " (demo: nothing was)", .DryRun => " (dry run)",
+        .Disk => if pending { "; the rest is being freed in the background" } else { "" },
+    }
+    "varney: deleted $n folder(s), freed ${human(t.freed())}$how.\n"
+}
