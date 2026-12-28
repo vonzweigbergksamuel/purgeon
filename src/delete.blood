@@ -104,7 +104,7 @@ pub fn delete_folders(
     let in_place: Vec<varney.cleared.Cleared> = []
     let moved: Vec<Doomed> = []
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
-    let batches: Vec<Batch> = []
+    let batches = Vec.new_linear<Batch>()
     for r in requests {
         if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
         // The results may be from a search that ran a while ago.
@@ -125,7 +125,7 @@ pub fn delete_folders(
     let states: Vec<State> = [State.Open for _ in 0..moved.len()]
     if !how.background { states = free(moved, true, turns, leave, out) }
     // Lets go of the locks, so a background process may take the entries.
-    for b in move batches { Batch.close(move b) }
+    batches.drain_with { move b => Batch.close(move b) }
     for i in 0..moved.len() {
         if states[i] is .Failed(e) {
             fail_one(out, moved[i].id, "${text(from[i])}: moved to ${text(moved[i].path)}, but its space could not be freed: $e")

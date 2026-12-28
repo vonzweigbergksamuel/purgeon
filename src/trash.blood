@@ -156,8 +156,9 @@ priv fn lock(fd: i32) -> bool needs { std.os.Libc } {
 }
 
 /// The folder in a trash folder that holds everything one delete moved there. It is locked as a
-/// whole until it is closed: one open file, however many folders.
-pub struct Batch {
+/// whole until it is closed: one open file, however many folders. Linear, so that forgetting
+/// `close` does not compile: the background process could not take what is left.
+pub linear struct Batch {
     trash: Vec<u8>,
     priv path: Vec<u8>,
     /// itself, open until `close`
@@ -184,8 +185,9 @@ priv fn Batch.new(trash: TrashDir) -> Batch needs { std.os.Libc, std.sys.Clock }
 
 /// Lets go of the lock, so that a background process may take what is left.
 pub fn Batch.close(move b: Batch) needs { std.os.Libc } {
-    let _ = try { std.os.rmdir_bytes(b.path)?; true } catch { std.os.Errno { .. } => false } // only works once it is empty
-    std.os.DirFd.close_quiet(std.os.DirFd.from_raw(b.dir))
+    let Batch { path, dir, .. } = move b
+    let _ = try { std.os.rmdir_bytes(path)?; true } catch { std.os.Errno { .. } => false } // only works once it is empty
+    std.os.DirFd.close_quiet(std.os.DirFd.from_raw(dir))
 }
 
 /// A trash folder on the same disk as `p` (rename cannot cross disks): the one in the cache
@@ -222,7 +224,7 @@ pub fn move_in(at: Place, c: varney.cleared.Cleared, mut batches: Vec<Batch>) ->
         .None => {
             let made = try Batch.new(t)
             match move made {
-                .Ok(b) => batches.push(move b),
+                .Ok(b) => batches.push_linear(move b),
                 .Err(e) => {
                     let path = t.path.clone()
                     TrashDir.close(move t)
