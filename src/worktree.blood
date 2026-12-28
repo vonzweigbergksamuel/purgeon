@@ -230,6 +230,19 @@ priv fn say_count(mut lost: Vec<str>, n: u64, one: str, many: str) {
     if n == 1 { lost.push("1 $one") } else if n > 1 { lost.push("$n $many") }
 }
 
+/// How many files git was told not to look at (`--skip-worktree`, `--assume-unchanged`): `git status`
+/// says nothing about edits in those. One that is not there, as in a sparse checkout, holds none.
+priv fn hidden_files(w: Worktree) -> Option<u64> needs { std.os.Libc, std.sys.Process } {
+    let .Some(all) = git(w.path, ["ls-files", "-v", "-z"]) else { return .None }
+    let n: u64 = 0
+    for line in std.text.split(all, "\0") {
+        if line.len() < 3 { continue }
+        let tag = line.byte(0)
+        if (tag == 'S' || (tag >= 'a' && tag <= 'z')) && there(join(w.path, bytes(line[2..]))) { n += 1 }
+    }
+    .Some(n)
+}
+
 /// What deleting `w` would lose. Anything unclear counts. None: nothing. The scan and the last
 /// check both ask this, so they cannot disagree.
 pub fn unsaved(w: Worktree) -> Option<str>
@@ -253,12 +266,15 @@ pub fn unsaved(w: Worktree) -> Option<str>
         (.Some(s), .Some(n)) => (lines_of(bytes(s)).len(), decimal(bytes(n.trim()))),
         _ => return .Some("git could not check it"),
     }
-    let .Some(n) = commits else { return .Some("git could not check it") }
+    let (n, hidden) = match (commits, hidden_files(w)) { (.Some(n), .Some(h)) => (n, h), _ => return .Some("git could not check it") }
     say_count(mut lost, changes, "file not committed", "files not committed")
+    say_count(mut lost, hidden, "file that git was told not to look at", "files that git was told not to look at")
     say_count(mut lost, n, "commit on no branch", "commits on no branch")
-    let admin = pointer(join(w.path, ".git"), "gitdir: ")
-    let busy = match admin { .Some(a) => BUSY.any({ f => there(join(a, f)) }), .None => true }
-    if busy { lost.push("in the middle of a merge or rebase") }
+    let .Some(admin) = pointer(join(w.path, ".git"), "gitdir: ") else { return .Some("git could not check it") }
+    if BUSY.any({ f => there(join(admin, f)) }) { lost.push("in the middle of a merge or rebase") }
+    // The repositories of its submodules, also of those that are no longer checked out.
+    let modules = join(admin, "modules")
+    if there(modules) && !(all_in(modules) is .Some(inside) && inside.is_empty()) { lost.push("the repository of a submodule") }
     if lost.is_empty() { .None } else { .Some(std.text.join(lost, ", ")) }
 }
 

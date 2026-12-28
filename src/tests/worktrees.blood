@@ -60,7 +60,7 @@ test "knows what a worktree would lose" {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
-        t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken"])?
+        t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken", "module"])?
         t.text("clean/ignored", "x")?
         for i in 0..50u64 { t.file("new/folder/$i", 1)? }
         t.text("edited/.gitignore", "x")?
@@ -78,6 +78,10 @@ test "knows what a worktree would lose" {
         assert t.loses("alone")? == .Some("1 file not committed, 1 commit on no branch")
         assert t.loses("merge")? == .Some("in the middle of a merge or rebase")
         assert t.loses("broken")? == .Some("git could not check it")
+        std.sys.Fs.make_dir_all(t.p("main/.git/worktrees/module/modules"))?
+        assert t.loses("module")? is .None
+        std.sys.Fs.make_dir_all(t.p("main/.git/worktrees/module/modules/lib"))?
+        assert t.loses("module")? == .Some("the repository of a submodule")
         // A folder that cannot be read may hold work.
         t.file("commit/ignored/closed/x", 1)?
         must("chmod", ["000", t.p("commit/ignored/closed")])?

@@ -579,6 +579,31 @@ class Cli(Case):
         self.assertEqual((code, paths(j["deleted"])), (0, [unsaved]))
         self.assertFalse(exists(unsaved) or exists(f"{main}/.git/worktrees/unsaved"))
 
+    def test_work_that_git_does_not_mention_is_unsaved(self):
+        fx = self.fx("wt-hidden")
+        lib = fx.dir("lib")
+        fx.git(lib, "init", "-q")
+        fx.git(lib, "commit", "-q", "--allow-empty", "-m", "a")
+        trees = self.repository(fx, "skipped", "assumed", "sparse", "module")
+        for t, flag in ("skipped", "--skip-worktree"), ("assumed", "--assume-unchanged"), ("sparse", "--skip-worktree"):
+            fx.git(t, "update-index", flag, ".gitignore")
+            write(fx.p(f"{t}/.gitignore"), "only here\n")
+        os.remove(fx.p("sparse/.gitignore"))  # a sparse checkout leaves files out this way
+        # a commit in a submodule that is not checked out any more
+        fx.git("module", "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+        fx.git("module", "commit", "-q", "-m", "b")
+        fx.git("module/lib", "commit", "-q", "--allow-empty", "-m", "only here")
+        fx.git("module", "submodule", "--quiet", "deinit", "-f", "lib")
+        for args in ["delete", *trees], ["delete-all", "-y", "--force"]:
+            j, code = fx.json(*args, "-p", "worktrees")
+            self.assertEqual(code, 1)
+            self.assertFalse(any(p != fx.p("sparse") for p in paths(j["deleted"])), args)
+            why = {os.path.basename(r["path"]): r["reason"] for r in j["refused"]}
+            for t in "skipped", "assumed":
+                self.assertIn("1 file that git was told not to look at", why[t])
+            self.assertIn("the repository of a submodule", why["module"])
+        self.assertEqual([exists(t) for t in trees], [True, True, False, True])
+
     def test_delete_all_never_takes_unsaved_work(self):
         fx = self.fx("wt-delete-all")
         saved, unsaved = self.repository(fx, "saved", "unsaved")
