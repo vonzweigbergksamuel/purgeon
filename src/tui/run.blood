@@ -33,12 +33,14 @@ priv fn PretendDelete.run(move d: PretendDelete) needs { std.sys.Clock } {
 /// Delete the folders of `order`, all at once: selecting everything is as fast as `delete-all`.
 /// Only this and the start of the scan know whether the folders are real.
 priv fn carry_out(
-    o: Options, move order: Order, turns: std.sync.Shared<Turns>, leave: std.sync.Shared<std.sync.Atomic<bool>>,
-    out: std.sync.Sink<Event>,
+    o: Options, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>, stay: Vec<Vec<u8>>, move order: Order, turns: std.sync.Shared<Turns>,
+    leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) -> Option<std.sys.Thread<()>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process } {
     if o.world is .Disk {
-        let how = Deleting { targets: o.scan.what.targets.clone(), at: o.at.clone(), background: false, stop_in_place: false }
+        let by = last_check(o, [r.path.clone() for r in order.requests], repos, nested)
+        by.stay = stay.clone()
+        let how = Deleting { by, at: o.at.clone(), background: false, stop_in_place: false }
         return start_delete(move how, order.requests.clone(), turns, leave, out)
     }
     let all = PretendDelete { order: move order, demo: o.world is .Demo, leave: leave.share(), out: out.share() }
@@ -84,7 +86,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
     } {
     busy.with { b => b.store(true, .SeqCst) } // a signal leaves like `q` does
     let demo = o.world is .Demo
-    let home: Vec<u8> = if demo { bytes(DEMO_HOME) } else { try { real(bytes(o.home))? } catch { std.os.Errno { .. } => [] } }
+    let home: Vec<u8> = if demo { bytes(DEMO_HOME) } else { try { real(bytes(o.scan.what.home))? } catch { std.os.Errno { .. } => [] } }
     let t = Tui.new(o, home, std.sys.Env.var_non_empty("NO_COLOR") is .None, now_secs())
     let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
@@ -109,6 +111,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
         let sort = false
         let next: Option<Event> = match events.recv_timeout(80_000_000) { .Ok(ev) => .Some(move ev), .Err(_) => .None }
         t.now = now_secs()
+        dirty = t.look_at_failed() || dirty
         while next is .Some(ev) {
             let redraw = t.apply(ev)
             urgent = urgent || redraw.now
@@ -117,7 +120,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
             next = match events.try_recv() { .Ok(more) => .Some(move more), .Err(_) => .None }
         }
         while !t.orders.is_empty() {
-            threads.push_linear(carry_out(o, t.orders[0].clone(), turns, leave, to))
+            threads.push_linear(carry_out(o, t.repos, t.nested, t.stay(), t.orders[0].clone(), turns, leave, to))
             t.orders = t.orders[1..].to_vec()
         }
         if t.reveal is .Some(project) { threads.push_linear(reveal(project)); t.reveal = .None }
@@ -151,7 +154,7 @@ pub fn run_tui(o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: 
             if !(it.status is .Idle) || it.path.is_empty() { continue }
             if it.bytes is .Some(b) { measured.push(Measured { path: it.path.clone(), size: Size { sig: it.sig, bytes: b } }) }
         }
-        save_sizes(o.scan.cache, o.scan.root, measured)
+        save_sizes(o.scan.cache, o.scan.root, measured, t.nested)
     }
     let _ = std.os.into_raw(move input)
     let _ = send(t.goodbye())

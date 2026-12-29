@@ -98,10 +98,10 @@ priv fn Tui.row(t: Tui, id: u64, cursor: bool, c: Columns, cols: u64) -> str {
         l.put(if gone { "2" } else { "" }, "  $short${spaces(less(c.folder, columns(short)))}")
     }
     l.put("", "  ")
-    if it.risk is .Some(_) || (!gone && t.unsaved(id) is .Some(_)) { l.put("1;33", "⚠ ") }
+    if it.risk is .Some(_) || (!gone && (it.unsaved() is .Some(_) || t.kept_for(id) is .Some(_))) { l.put("1;33", "⚠ ") }
     // The project's own name carries the row; the folders above it step back.
     let whole = c.folder == 0 || it.tree is .Some(_)
-    let shown = if whole { t.short_path(it.path) } else { t.short_path(parent(it.path) ?? it.path) }
+    let shown = if whole { t.short_path(it.path) } else { t.short_path(project_of(it.path) ?? it.path) }
     let project = cut_left(shown, l.room())
     let own = project.len()
     if whole && it.tree is .None {
@@ -150,7 +150,7 @@ pub fn Tui.list_body(mut t: Tui, h: u64, cols: u64) -> Vec<str> {
 }
 
 priv fn Tui.empty_body(t: Tui, cols: u64) -> Vec<str> {
-    let names = cut_right(target_names(t.o.scan.what.targets).replace(",", ", "), less(cols, 17))
+    let names = cut_right(t.o.scan.target_names().replace(",", ", "), less(cols, 17))
     if t.scanning { return [t.styled(cols, "2", "   Looking for $names")] }
     if !t.filter.is_empty() { return [t.styled(cols, "", "   No folder matches the filter. Press esc to clear it.")] }
     [
@@ -199,7 +199,7 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
         let lost: Vec<str> = []
         for r in batch {
             // For a worktree, exactly what a yes agrees to.
-            let what: Option<str> = if r.grounds is .Worktree { agreed: .Some(agreed) } { .Some(agreed.clone()) } else { t.unsaved(r.id) }
+            let what = if r.grounds is .Worktree { agreed } && !agreed.is_empty() { lost_text(agreed) } else { t.items[r.id].unsaved() }
             if what is .Some(w) { lost.push(w) }
         }
         if lost.len() == 1 { b.put("1;31", " ⚠ Unsaved work: ${lost[0]}.") }
@@ -220,10 +220,11 @@ pub fn Tui.details(t: Tui, cols: u64) -> (str, str) {
             if it.tree is .Some(tree) {
                 b.put("2", match tree.branch { .Some(name) => ", on branch $name", .None => ", on no branch" })
             }
-            match t.unsaved(id) {
+            match it.unsaved() {
                 .Some(what) => b.put("33", " ⚠ Unsaved work: $what"),
-                .None => if it.tree is .Some(_) { b.put("32", ", all work is saved") },
+                .None => if it.tree is .Some(_) && t.kept_for(id) is .None { b.put("32", ", all work is saved") },
             }
+            if t.kept_for(id) is .Some(what) { b.put("33", " ⚠ Kept: $what") }
             if it.risk is .Some(why) { b.put("33", " ⚠ Apps may need this: $why") }
         },
         .Deleting => b.put("33", " Freeing its space: ${human(it.freed)} of ${human(std.num.max(it.bytes ?? 0, it.freed))}"),

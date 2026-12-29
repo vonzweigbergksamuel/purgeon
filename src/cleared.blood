@@ -13,9 +13,9 @@ pub struct Cleared {
     priv tree: Option<varney.Worktree>,
 }
 
-pub fn check(targets: Vec<varney.Target>, r: varney.Request) -> Result<Cleared, varney.NotDeletable>
+pub fn check(by: varney.LastCheck, r: varney.Request) -> Result<Cleared, varney.NotDeletable>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, varney.BulkSys, varney.PathSys, std.sys.Process } {
-    match varney.check_deletable(targets, r) {
+    match varney.check_deletable(by, r) {
         .Ok(tree) => .Ok(Cleared { id: r.id, path: r.path.clone(), tree }),
         .Err(why) => .Err(why),
     }

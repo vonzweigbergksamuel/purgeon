@@ -21,6 +21,15 @@ pub fn main() -> u8 {
     }
 }
 
+/// The home folder without symlinks on the way there. The rules about places in it compare whole
+/// paths, and those of found folders have none. One that is relative or cannot be resolved stays as it is.
+priv fn real_home(home: str) -> str needs { std.os.Libc, PathSys } {
+    if !home.starts_with("/") { return home.clone() }
+    try { std.text.from_utf8_slice(real(bytes(home))?)? } catch {
+        std.os.Errno { .. } | std.Malformed { .. } => home.clone(),
+    }
+}
+
 priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>) -> u8
     needs {
         std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks,
@@ -29,7 +38,7 @@ priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared
     let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
     let at = Setting {
         cpus: std.os.cpu_count(),
-        home: std.sys.Env.var_non_empty("HOME") ?? "",
+        home: real_home(std.sys.Env.var_non_empty("HOME") ?? ""),
         xdg_cache: std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "",
         exe: move exe,
         interactive: std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1),

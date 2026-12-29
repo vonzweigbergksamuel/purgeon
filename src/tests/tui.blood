@@ -18,7 +18,7 @@ priv fn empty_tui(args: Vec<str>) -> Tui fails { Usage, Info } {
 /// What a scan sends for one folder.
 priv fn Tui.find(mut t: Tui, path: str, size: u64, mtime: Option<i64>) {
     let id = t.items.len()
-    let _ = t.apply(.Found { id, path: bytes(path), sig: 0 })
+    let _ = t.apply(.Found { id, path: bytes(path), sig: 0, risk: place_risk(path, t.o.scan.what.home) })
     let _ = t.apply(.Known { id, path: bytes(path), sig: 0, bytes: size, mtime })
 }
 
@@ -77,7 +77,7 @@ priv fn Tui.asked(t: Tui) -> Vec<u64> { if t.prompt is .Confirm(batch) { [r.id f
 
 /// The unsaved work that a yes would agree to lose.
 priv fn Tui.agreed(t: Tui) -> str {
-    if t.prompt is .Confirm(batch) && batch.len() == 1 && batch[0].grounds is .Worktree { agreed } { agreed.clone() ?? "nothing" } else { "no question" }
+    if t.prompt is .Confirm(batch) && batch.len() == 1 && batch[0].grounds is .Worktree { agreed } { lost_text(agreed) ?? "nothing" } else { "no question" }
 }
 
 priv fn found() -> Vec<(str, u64)> { [
@@ -93,7 +93,7 @@ priv fn found() -> Vec<(str, u64)> { [
 /// The TUI in one of many states.
 priv fn changed(n: u64) -> Tui fails { Usage, Info } {
     let t = tui(found())?
-    t.make_tree(3, .Unsaved("git\u{1B}"))
+    t.make_tree(3, .Unsaved([Loss.of("git\u{1B}")]))
     match n {
         1 => { t.step = .Types },
         2 => { t.step = .Types; t.scanning = true },
@@ -277,6 +277,28 @@ test "step 1 starts with the default chosen" {
     assert t.step is .Types && !t.quitting
 }
 
+test "step 1 has chosen all that -p asks for" {
+    let trees = empty_tui(["-p", "worktrees"])?
+    let s = trees.screen(24, 100)
+    assert s.contains("● Worktrees") && !s.contains("All types")
+    let both = empty_tui(["-p", "rust,worktrees"])?
+    let s = both.screen(24, 100)
+    assert s.contains("● All types") && s.contains("● Worktrees")
+    let rust = empty_tui(["-p", "rust"])?
+    assert !rust.screen(24, 100).contains("Worktrees")
+}
+
+test "step 1 says which store and which bundle" {
+    let t = empty_tui([])?
+    t.find("/x/pnpm/store", 100, .None)
+    t.find("/x/vendor/bundle", 50, .None)
+    t.press("jj")
+    assert t.screen(24, 100).contains("the pnpm store")
+    t.press("j")
+    let s = t.screen(24, 100)
+    for row in ["○ Other languages", "○ pnpm/store ", "○ vendor/bundle ", " pnpm store ("] { assert s.contains(row) }
+}
+
 test "enter enter asks about exactly the safe folders" {
     let t = tui([
         ("new/node_modules", 1), ("old/node_modules", 2), ("risky/node_modules", 4), ("saved", 8), ("saved/node_modules", 7),
@@ -285,7 +307,7 @@ test "enter enter asks about exactly the safe folders" {
     t.items[2].risk = .Some("for a test")
     t.items[8].mtime = .None
     t.make_tree(3, .Saved)
-    t.make_tree(5, .Unsaved("1 file not committed"))
+    t.make_tree(5, .Unsaved([Loss.of("x")]))
     t.make_tree(7, .Checking)
     assert in_order(t.preset(.Safe)) == [1, 3, 6] && in_order(t.preset(.Unsafe)) == [0, 1, 3, 5, 7, 8]
 
@@ -326,31 +348,43 @@ test "a yes only agrees to what the question said" {
     assert t.agreed() == "nothing" // nobody knows yet what would be lost
     assert t.screen(24, 100).contains("not checked yet, kept if there is any")
     // git answers while the question is open: neither the question nor the yes changes
-    let _ = t.apply(.Checked { id: 0, work: .Unsaved("3 files not committed") })
+    let _ = t.apply(.Checked { id: 0, work: .Unsaved([not_committed(3)]) })
     assert t.agreed() == "nothing"
     t.press("n ")
     assert t.agreed() == "3 files not committed" && t.screen(24, 100).contains("Unsaved work: 3 files not committed.")
     t.press("y")
-    assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: .Some("3 files not committed") }
+    assert t.orders.len() == 1 && t.orders[0].requests[0].grounds == .Worktree { agreed: [not_committed(3)] }
 }
 
-test "a build folder with an unsaved worktree in it is asked about" {
+test "a build folder with an unsaved worktree in it is not offered" {
     let t = tui([("old", 1), ("app/build", 10), ("app/build/site", 4)])?
-    t.make_tree(2, .Unsaved("1 file not committed"))
-    assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 1] // the worktree goes along
-    t.press("g ")
-    assert t.asked() == [1] // one folder, but not without a question
-    assert t.screen(24, 100).contains("1 file not committed in worktree site")
-    t.press("n")
+    t.make_tree(2, .Unsaved([not_committed(1)]))
+    assert t.preset(.Safe).is_empty() && t.preset(.Unsafe) == [0, 2] // only the worktree itself
+    t.press("g")
+    assert t.screen(24, 100).contains("Kept: 1 file not committed in worktree site")
     let _ = t.apply(.Checked { id: 2, work: .Saved })
     assert t.preset(.Safe) == [1]
     t.goes(1, .Deleted)
     assert t.items[2].status is .GoneAlong
 }
 
+test "a worktree is not offered when a folder in it could not be deleted" {
+    let t = tui([("tree", 10), ("tree/node_modules", 9), ("tree-2", 1)])?
+    t.make_tree(0, .Saved)
+    t.make_tree(2, .Saved)
+    assert in_order(t.preset(.Unsafe)) == [0, 2] && t.stay().is_empty()
+    let _ = t.apply(.Deleted { id: 1, trouble: .Some("is a symlink") })
+    assert t.preset(.Unsafe) == [2] && t.stay() == [bytes("/work/tree/node_modules")]
+    t.press("g")
+    assert t.screen(24, 100).contains("Kept: node_modules in it failed")
+    // until it is gone: this one was never there
+    provide { std.os.Libc } { assert t.look_at_failed() && !t.look_at_failed() }
+    assert t.stay().is_empty() && in_order(t.preset(.Unsafe)) == [0, 2]
+}
+
 test "unsaved work is never deleted without a question" {
     let t = tui([("tree", 10), ("tree/node_modules", 9)])?
-    t.make_tree(0, .Unsaved("x"))
+    t.make_tree(0, .Unsaved([Loss.of("x")]))
     for keys in ["g ", "gt "] {
         t.press(keys)
         assert t.asked() == [0]
@@ -398,7 +432,7 @@ test "worktrees in hidden home folders are offered unless apps need them" {
         (".agents/worktrees/a", false), (".vscode/extensions/a", true), (".tool/lib/node_modules/a", true),
         (".x/Some.app/a", true), (".config/a", true), ("Library/a", true),
     ] {
-        assert risk_reason("/home/me/$path", "/home/me") is .Some(_)
+        assert place_risk("/home/me/$path", "/home/me") is .Some(_)
         assert worktree_risk("/home/me/$path", "/home/me") is .Some(_) == worktree_too
     }
 }

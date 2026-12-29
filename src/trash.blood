@@ -43,16 +43,37 @@ pub fn TrashDir.open(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.o
     TrashDir { path: path.to_vec(), dir: move dir }
 }
 
-/// Open `path` as a trash folder, making it one first if needed.
+/// Open `path` as a trash folder, making it one first if needed. Only a folder that is new, or empty
+/// (a run may have ended before the marker), is made one: what somebody keeps in a folder with this
+/// name would be deleted.
 priv fn TrashDir.ensure(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
     make_folders(path)?
-    make_marker(path)?
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if !has_marker(dir) {
+        // Another varney marks it before it moves something in, so then there is a marker by now.
+        if !is_empty(dir)? && !has_marker(dir) { fail std.os.Errno { code: std.os.ENOTEMPTY } }
+        make_marker(dir)?
+    }
     TrashDir.open(path)?
 }
 
-priv fn make_marker(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
-    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
-    defer std.os.DirFd.close_quiet(move dir)
+/// Whether it is a real one is for `TrashDir.open` to say.
+priv fn has_marker(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    try { let _ = dir.fstatat(TRASH, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Is there nothing in it but AppleDouble files?
+priv fn is_empty(dir: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let at = std.os.DirCursor.new()
+    while at.next(dir, mut buf, 4096)? is .Some(e) {
+        if !apple_double(buf.view_range(e.name_off, e.name_off + e.name_len)) { return false }
+    }
+    true
+}
+
+priv fn make_marker(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
     // O_EXCL never follows or overwrites anything that is already there
     let how = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
     let fd = try { dir.open_at_bytes(TRASH, how, 0o644)? } catch {
@@ -138,7 +159,9 @@ pub fn hex16(n: u64) -> str {
     out
 }
 
+/// Not the one in the cache folder: every run looks there anyway.
 priv fn register(at: Place, trash: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if home_trash(at) is .Some(home) && same(home, trash) { return }
     let .Some(file) = registered(at, trash) else { fail std.os.Errno { code: std.os.ENOENT } }
     if read_file(file) is .Some(old) && same(old, trash) { return }
     write_whole(file, trash)?
@@ -166,20 +189,23 @@ pub linear struct Batch {
     priv count: u64,
 }
 
-priv fn Batch.new(trash: TrashDir) -> Batch needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
-    let at = std.sys.Clock.wall().ns
+/// The trash folder is remembered as soon as there is a batch in it: `tidy` only forgets an empty one,
+/// and one that no batch can be made in is not ours to finish.
+priv fn Batch.new(at: Place, trash: TrashDir) -> Batch needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let now = std.sys.Clock.wall().ns
     let name = ""
     while true {
-        name = "${std.os.current_pid()}-$at"
+        name = "${std.os.current_pid()}-$now"
         try { trash.dir.mkdir_at_bytes(name, 0o700)?; break } catch {
             std.os.Errno { code } => { if code != std.os.EEXIST { fail std.os.Errno { code } } },
         }
-        at += 1 // another delete of this process, in the same nanosecond
+        now += 1 // another delete of this process, in the same nanosecond
     }
     errdefer { let _ = try { trash.dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR)?; true } catch { std.os.Errno { .. } => false } }
     let dir = trash.dir.open_dir_at_nofollow(name)?
     errdefer std.os.DirFd.close_quiet(move dir)
     if !lock(dir.raw_fd()) { fail std.os.Errno { code: std.os.EAGAIN } }
+    register(at, trash.path)?
     Batch { trash: trash.path.clone(), path: join(trash.path, name), dir: std.os.DirFd.into_raw(move dir), count: 0 }
 }
 
@@ -190,19 +216,20 @@ pub fn Batch.close(move b: Batch) needs { std.os.Libc } {
     std.os.DirFd.close_quiet(std.os.DirFd.from_raw(dir))
 }
 
-/// A trash folder on the same disk as `p` (rename cannot cross disks): the one in the cache
-/// folder, or else one next to `p` (only if it can be remembered: a trash folder that nobody
-/// finishes would hide the space).
-priv fn dir_for(at: Place, p: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
-    let .Some(up) = parent(p) else { fail std.os.Errno { code: std.os.EINVAL } }
-    let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
-    if home_trash(at) is .Some(home) {
-        if on_disk(home, device) is .Some(t) { return t }
+/// Where a trash folder for `p` can be when the one in the cache folder is on another disk, best
+/// first: next to the folders around `p` that go too, from the outermost in, and last next to `p`.
+/// Those are the ones in `going`, and linked worktrees, which may go later. A trash folder inside
+/// one would count as unsaved work, or be moved along with it and be remembered for ever. Stops at
+/// the edge of the disk, as rename cannot cross disks.
+priv fn places(p: [u8], device: u64, going: Map<Vec<u8>, bool>) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let at = p.to_vec()
+    while parent(at) is .Some(up) && lstat(up) is .Some(st) && std.sys.stat_dev(st) == device {
+        if same(at, p) || going.contains(at) || is_linked(at) { out.push(join(up, TRASH)) }
+        at = up
     }
-    let path = join(up, TRASH)
-    register(at, path)?
-    errdefer unregister(at, path)
-    TrashDir.ensure(path)?
+    out.reverse()
+    out
 }
 
 priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc } {
@@ -213,16 +240,32 @@ priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc
     .None
 }
 
-/// Rename the folder `c` into a trash folder, in this delete's batch there. Returns where it is now.
-pub fn move_in(at: Place, c: varney.cleared.Cleared, mut batches: Vec<Batch>) -> Doomed
+/// Rename the folder `c` into a trash folder on the same disk: the one in the cache folder, or else
+/// in the first of its `places` where that works (only if it can be remembered: a trash folder that
+/// nobody finishes would hide the space). `going`: all folders of this delete. Returns where it is now.
+pub fn move_in(at: Place, c: varney.cleared.Cleared, going: Map<Vec<u8>, bool>, mut batches: Vec<Batch>) -> Doomed
     needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
-    let t = dir_for(at, c.path)?
+    let .Some(up) = parent(c.path) else { fail std.os.Errno { code: std.os.EINVAL } }
+    let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
+    if home_trash(at) is .Some(home) {
+        if on_disk(home, device) is .Some(t) { return move_to(at, c, move t, mut batches)? }
+    }
+    let why = std.os.ENOENT
+    for path in places(c.path, device, going) {
+        try { return move_to(at, c, TrashDir.ensure(path)?, mut batches)? } catch { std.os.Errno { code } => { why = code } }
+    }
+    fail std.os.Errno { code: why }
+}
+
+/// Rename the folder `c` into the trash folder `t`.
+priv fn move_to(at: Place, c: varney.cleared.Cleared, move t: TrashDir, mut batches: Vec<Batch>) -> Doomed
+    needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
     let known: Option<u64> = .None
     for i in 0..batches.len() { if same(batches[i].trash, t.path) { known = .Some(i) } }
     let i = match known {
         .Some(i) => i,
         .None => {
-            let made = try Batch.new(t)
+            let made = try Batch.new(at, t)
             match move made {
                 .Ok(b) => batches.push_linear(move b),
                 .Err(e) => {
@@ -257,7 +300,7 @@ pub fn tidy(at: Place, path: [u8]) needs { std.os.Libc, BulkSys } {
     if gone { return }
     // something was moved in just now: keep it a trash folder
     let _ = try { register(at, path)?; true } catch { std.os.Errno { .. } => false }
-    let _ = try { make_marker(path)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { make_marker(t.dir)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Delete `list` (entries of trash folders), big files first, unlocking read-only folders when
@@ -365,6 +408,15 @@ pub fn spawn_reaper(at: Place, dirs: Vec<Vec<u8>>) needs { std.sys.Process } fai
     }
 }
 
+/// Was the folder `up` changed after `file` was written? Removing something from it does that. If
+/// not, a trash folder that is gone from `up` was never in there: its disk is not mounted, and
+/// `up` is the bare mount point. False as well when `up` is gone too.
+priv fn changed_since(up: [u8], file: [u8]) -> bool needs { std.os.Libc } {
+    let (.Some(a), .Some(b)) = (lstat(up), lstat(file)) else { return false }
+    let (now, then) = (std.sys.stat_mtime(a), std.sys.stat_mtime(b))
+    now.sec > then.sec || (now.sec == then.sec && now.nsec >= then.nsec)
+}
+
 /// Finish what an earlier run left (e.g. after a reboot), in every trash folder we know of, and
 /// say so when an earlier attempt could not free some of it.
 pub fn resume_leftovers(at: Place) needs { std.os.Libc, BulkSys, std.sys.Process, std.sys.Stdio } {
@@ -373,8 +425,7 @@ pub fn resume_leftovers(at: Place) needs { std.os.Libc, BulkSys, std.sys.Process
     if at.cache is .Some(cache) {
         for file in paths_in(join(cache, "trashes")) {
             let .Some(path) = read_file(file) else { continue }
-            // Forget it when it is gone, but not when its whole disk is not mounted.
-            if !there(path) && parent(path) is .Some(up) && there(up) { std.os.unlink_bytes_quiet(file); continue }
+            if !there(path) && parent(path) is .Some(up) && changed_since(up, file) { std.os.unlink_bytes_quiet(file); continue }
             known.push(path)
         }
     }

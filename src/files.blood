@@ -40,15 +40,18 @@ pub fn read_file(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
 }
 
 /// Everything in a folder, as whole paths. Empty when it cannot be read.
-pub fn paths_in(folder: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys } {
+pub fn paths_in(folder: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc, BulkSys } { all_in(folder) ?? [] }
+
+/// The same. None: it cannot be read, or not all of it.
+pub fn all_in(folder: [u8]) -> Option<Vec<Vec<u8>>> needs { std.os.Libc, BulkSys } {
     let out: Vec<Vec<u8>> = []
-    let dir = try { std.os.DirFd.open_dir_bytes(folder)? } catch { std.os.Errno { .. } => return out }
+    let dir = try { std.os.DirFd.open_dir_bytes(folder)? } catch { std.os.Errno { .. } => return .None }
     defer std.os.DirFd.close_quiet(move dir)
     let l = Listing.new()
-    let _ = try { l.read(dir, .Files)?; true } catch { std.os.Errno { .. } => false }
+    try { l.read(dir, .Files)? } catch { std.os.Errno { .. } => return .None }
     for n in l.dirs { out.push(join(folder, l.name(n))) }
     for n in l.files { out.push(join(folder, l.name(n))) }
-    out
+    .Some(out)
 }
 
 pub fn make_folders(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {

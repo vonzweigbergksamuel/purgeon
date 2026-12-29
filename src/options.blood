@@ -47,8 +47,10 @@ USAGE
 
 WHAT TO FIND
   -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
-                            elixir, dart, haskell, zig, terraform, ... or all
-                            (default: node). `-p` alone lists them.
+                            ruby, elixir, dart, haskell, zig, terraform, xcode,
+                            expo, astro, pnpm, all (default: node), and worktrees
+                            (whole git worktrees; not part of all).
+                            `-p` alone lists them.
   -t, --targets A,B         Exact folder names instead of profiles,
                             e.g. -t node_modules  or  -t .turbo,.next
       --node-modules        Shortcut for -t node_modules
@@ -63,27 +65,30 @@ WHAT TO FIND
       --no-index            Walk the whole tree. Default on macOS: after a first
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
-      --no-cache            Re-measure everything (sizes of unchanged folders
-                            are normally reused from ~/.cache/purgeon; also
+      --no-cache            Re-measure everything (sizes of unchanged
+                            node_modules are normally reused from ~/.cache/purgeon; also
                             turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)
       --min-size SIZE       Only folders at least this big (e.g. 100MB, 1.5GB)
-      --older-than DAYS     Only folders whose project was last touched DAYS+ ago
+      --older-than DAYS     Only folders whose project was last changed DAYS+ ago: any
+                            file outside the build folders, or its git repository
       --limit N             Only the first N results (after sorting; not in the TUI)
   -j, --threads N           Worker threads (default: min(CPUs, 6) to search,
                             16 to delete, on macOS 4)
 
 OUTPUT
       --json                One JSON document (scan / delete / delete-all)
-      --ndjson              Stream one JSON event per line while scanning
+      --ndjson              One JSON event per line and folder
       --npkill-format       With --json/--ndjson: emit npkill 1.0's JSON schema
       --list                Plain text (default when not a TTY)
 
 DELETE OPTIONS
   -y, --yes                 Required by delete-all
       --dry-run             Show what would be deleted, delete nothing
-      --force               delete: allow paths not named TARGET or flagged risky
+      --force               delete: allow paths not named TARGET or flagged risky, and
+                            worktrees (-p worktrees) with unsaved work, also
+                            those inside a build folder
       --background          Return as soon as the folders are out of the projects
                             and free the space in the background. Default: wait
                             and show progress until the space is free (Ctrl-C
@@ -91,13 +96,17 @@ DELETE OPTIONS
 
 AGENT USAGE
   varney scan ~/code --json --min-size 50MB
-   varney delete ~/code/a/node_modules ~/code/b/node_modules --json
+  varney delete ~/code/a/node_modules ~/code/b/node_modules --json
   Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
   Deletes return when the disk space is free; "freed_bytes" is what was really
   deleted. With --background, "pending_bytes" is still being freed.
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
+  varney scan ~/code --json -p worktrees
+  varney delete ~/code/a-fix -p worktrees --json
+  "unsaved" says what deleting a worktree would lose (null = nothing). `delete`
+  refuses those without --force, and delete-all always keeps them.
 
 TUI OPTIONS
   -a, --select-all          Start with every type chosen and every folder selected
@@ -171,7 +180,6 @@ pub struct Options {
     /// of `delete`
     paths: Vec<Vec<u8>>,
     at: Place,
-    home: str,
     targets_from: TargetsFrom,
     world: World,
     format: Format,
@@ -189,7 +197,7 @@ pub struct Options {
 /// What the command line is read in.
 pub struct Setting {
     cpus: u64,
-    /// `$HOME` and `$XDG_CACHE_HOME`; empty when not set
+    /// `$HOME` (see `real_home`) and `$XDG_CACHE_HOME`; empty when not set
     home: str,
     xdg_cache: str,
     /// this program
@@ -220,21 +228,21 @@ pub fn defaults(at: Setting) -> Options {
                 ignored: [i.clone() for i in IGNORED],
                 exclude_hidden: false,
                 include_sensitive: false,
+                home: at.home.clone(),
                 home_library: std.path.join(at.home, "Library"),
                 no_size: false,
                 repos: false,
-                changed_since: .None,
+                times: false,
             },
             threads: std.num.min(at.cpus, 6u64),
             cache: cache.clone(),
             no_cache: false,
             no_index: false,
-            recent: .None,
+            ages: false,
             worktrees: false,
         },
         paths: [],
         at: Place { cache: move cache, exe: at.exe.clone(), threads: .None },
-        home: at.home.clone(),
         targets_from: .Default,
         world: .Disk,
         format: .Text,
@@ -276,16 +284,24 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
                 o.scan.what.targets = [Target.plain(n) for n in names(value(raw, mut i, a)?)]
                 if o.scan.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
                 o.targets_from = .Names
+                o.scan.worktrees = false
             },
-            "--node-modules" => { o.scan.what.targets = [Target.plain("node_modules")]; o.targets_from = .Names },
+            "--node-modules" => {
+                o.scan.what.targets = [Target.plain("node_modules")]
+                o.targets_from = .Names
+                o.scan.worktrees = false
+            },
             "-p" | "--profile" | "--profiles" => {
                 if i == args.len() || args[i].starts_with("-") { fail Info { text: list_profiles() } }
                 o.scan.what.targets = []
+                o.scan.worktrees = false
                 for p in names(text(given(raw, mut i, a)?)) {
+                    if p == WORKTREES { o.scan.worktrees = true; continue }
                     let more = profile_targets(p)
                     if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
                     for t in move more { add_target(mut o.scan.what.targets, move t) }
                 }
+                if o.scan.what.targets.is_empty() && !o.scan.worktrees { fail Usage { message: "empty --profiles" } }
                 o.targets_from = .Profiles
             },
             "-f" | "--full" => {
@@ -345,9 +361,9 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
         o.scan.no_cache = true
     }
     if o.mode is .Tui && !at.interactive { o.mode = .Scan }
+    o.scan.ages = o.mode is .Tui | .Scan | .DeleteAll
     if o.mode is .Tui {
         if o.limit is .Some(_) { fail Usage { message: "--limit works with scan and delete-all, not in the TUI" } }
-        o.scan.recent = .Some(std.num.max(std.num.min(o.older_than_days ?? 0, MOST_DAYS) * 86400, RECENT_SECS))
         if o.targets_from is .Default {
             // The first step of the TUI shows everything there is, and starts with the default.
             o.scan.what.targets = profile_targets("all")
@@ -370,10 +386,16 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
 
 /// More threads than this do not help anywhere.
 priv const MOST_THREADS: u64 = 256
-/// Older than the clock itself; keeps the seconds within a number.
-pub const MOST_DAYS: u64 = 100_000_000
 
-pub fn target_names(targets: Vec<Target>) -> str { std.text.join([t.name.clone() for t in targets], ",") }
+/// Given to `-p` like a profile. Not part of `all`: a worktree is not a build folder.
+priv const WORKTREES: str = "worktrees"
+
+/// What is searched for, with commas between.
+pub fn Scan.target_names(s: Scan) -> str {
+    let all = [t.name.clone() for t in s.what.targets]
+    if s.worktrees { all.push(WORKTREES.clone()) }
+    std.text.join(all, ",")
+}
 
 /// The value of `option`, as it was given.
 priv fn given(raw: Vec<Vec<u8>>, mut i: u64, option: str) -> Vec<u8> fails { Usage } {
@@ -424,6 +446,6 @@ priv fn list_profiles() -> str {
         for t in profile_targets(p.name) { out.push("             ${t.describe()}\n") }
         out.push("\n")
     }
-    out.push("  all        every profile above\n")
+    out.push("  all        every profile above\n  worktrees  whole git worktrees (not part of all)\n")
     out
 }

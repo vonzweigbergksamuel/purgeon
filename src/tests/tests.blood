@@ -28,6 +28,8 @@ fn Tree.project(t: Tree, rel: str, packages: u64) -> Vec<u8> needs { std.sys.Fs 
     t.b("$rel/node_modules")
 }
 
+fn not_committed(n: u64) -> Loss { Loss.count(n, "file not committed", "files not committed") }
+
 /// As if there were 4 CPUs, no terminal, and the tree were the home folder.
 fn Tree.setting(t: Tree) -> Setting {
     Setting { cpus: 4, home: t.dir.clone(), xdg_cache: t.p("cache"), exe: .None, interactive: false }
@@ -109,7 +111,7 @@ test "each size is told before the last folder is measured" {
         let early = false
         for _ in 0..10u64 {
             let sizes: Vec<u64> = [1 for _ in paths]
-            measure_each(paths, s) { id, bytes =>
+            let _ = measure_each(paths, s) { id, bytes =>
                 if id == 0 { let _ = try { t.rename("last", "gone")?; true } catch { std.sys.IoError { .. } => false } }
                 sizes[id] = bytes
             }
@@ -143,13 +145,27 @@ test "the TUI looks for everything, a scan for the default" {
     let at = Tree { dir: "/h" }.setting()
     at.interactive = true
     let tui = parse([], at)?
-    assert tui.mode is .Tui && tui.scan.worktrees && tui.scan.recent == .Some(RECENT_SECS)
+    assert tui.mode is .Tui && tui.scan.worktrees && tui.scan.ages
     assert tui.scan.what.targets.len() == profile_targets("all").len()
-    assert parse([bytes("--older-than"), bytes("30")], at)?.scan.recent == .Some(30 * 86400)
     let named = parse([bytes("-t"), bytes("dist")], at)?
     assert !named.scan.worktrees && named.scan.what.targets.len() == 1
     let scan = parse([bytes("scan")], at)?
-    assert !scan.scan.worktrees && scan.scan.recent is .None
+    assert !scan.scan.worktrees && scan.scan.ages && scan.scan.what.targets == profile_targets("node")
+    assert parse([bytes("delete-all")], at)?.scan.ages && !parse([bytes("delete"), bytes("x")], at)?.scan.ages
+}
+
+test "worktrees are only looked for when asked" {
+    let at = Tree { dir: "/h" }.setting()
+    for (args, names) in [
+        (["-p", "worktrees"], "worktrees"), (["-p", "rust, worktrees"], "target,worktrees"),
+    ] { assert parse([bytes(a) for a in args], at)?.scan.target_names() == names }
+    for (args, names) in [(["-p", "worktrees", "-p", "rust"], "target"), (["-p", "worktrees", "-t", "dist"], "dist")] {
+        assert parse([bytes(a) for a in args], at)?.scan.target_names() == names // the last one counts
+    }
+    assert !parse([bytes("-p"), bytes("all")], at)?.scan.worktrees
+    at.interactive = true
+    let tui = parse([bytes("-p"), bytes("worktrees")], at)?
+    assert tui.scan.worktrees && tui.scan.what.targets.is_empty()
 }
 
 test "the same target in two profiles gets the rules of both" {
@@ -187,14 +203,15 @@ test "the size cache keeps what other scans measured" {
         defer std.r#test.TempDir.close(move tmp)?
         let cache: Option<Vec<u8>> = .Some(bytes(tmp.path()))
         let one: Vec<Measured> = [Measured { path: bytes("/a/x"), size: Size { sig: 7, bytes: 1 } }]
-        save_sizes(cache, bytes("/a"), one)
+        save_sizes(cache, bytes("/a"), one, [])
         save_sizes(cache, bytes("/b"), [
             Measured { path: bytes("/b/y"), size: Size { sig: 8, bytes: 2 } },
             Measured { path: bytes("/b/no-signature"), size: Size { sig: 0, bytes: 3 } },
             Measured { path: bytes("/b/tab\there"), size: Size { sig: 9, bytes: 4 } },
-        ])
+            Measured { path: bytes("/b/around"), size: Size { sig: 9, bytes: 5 } },
+        ], [bytes("/b/around/a/worktree")])
         assert load_sizes(cache).len() == 2
-        save_sizes(cache, bytes("/a"), [])
+        save_sizes(cache, bytes("/a"), [], [])
         let left = load_sizes(cache)
         assert left.len() == 1 && (left.lookup(bytes("/b/y")) is .Some(s) && s.sig == 8 && s.bytes == 2)
         assert load_sizes(.None).len() == 0

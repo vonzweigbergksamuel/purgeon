@@ -52,7 +52,7 @@ test "finds linked worktrees and nothing else" {
 
 priv fn Tree.loses(t: Tree, rel: str) -> Option<str>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } fails { NotFound } {
-    unsaved([], got(worktree_at(t.b(rel)))?)
+    lost_text(unsaved(got(worktree_at(t.b(rel)))?))
 }
 
 test "knows what a worktree would lose" {
@@ -60,7 +60,7 @@ test "knows what a worktree would lose" {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
-        t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken"])?
+        t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken", "module"])?
         t.text("clean/ignored", "x")?
         for i in 0..50u64 { t.file("new/folder/$i", 1)? }
         t.text("edited/.gitignore", "x")?
@@ -78,6 +78,10 @@ test "knows what a worktree would lose" {
         assert t.loses("alone")? == .Some("1 file not committed, 1 commit on no branch")
         assert t.loses("merge")? == .Some("in the middle of a merge or rebase")
         assert t.loses("broken")? == .Some("git could not check it")
+        std.sys.Fs.make_dir_all(t.p("main/.git/worktrees/module/modules"))?
+        assert t.loses("module")? is .None
+        std.sys.Fs.make_dir_all(t.p("main/.git/worktrees/module/modules/lib"))?
+        assert t.loses("module")? == .Some("the repository of a submodule")
         // A folder that cannot be read may hold work.
         t.file("commit/ignored/closed/x", 1)?
         must("chmod", ["000", t.p("commit/ignored/closed")])?
@@ -85,6 +89,84 @@ test "knows what a worktree would lose" {
         let why = t.loses("commit")?
         must("chmod", ["755", t.p("commit/ignored/closed")])?
         assert root || why == .Some("a folder in it cannot be read")
+    }
+}
+
+priv fn one_repository() -> Loss { Loss.count(1, "other git repository inside", "other git repositories inside") }
+
+priv fn inner(n: u64, dir: str) -> Loss { Loss { inside: bytes(dir), ..not_committed(n) } }
+
+test "a yes covers what it was about, and less of it" {
+    let told: Vec<Loss> = [not_committed(3), Loss.of("in the middle of a merge or rebase"), inner(2, "build/a")]
+    assert covered([], []) && covered([], told) && covered(told, told) && !covered(told, [])
+    assert covered([not_committed(2)], told) && !covered([not_committed(4)], told)
+    assert covered([inner(1, "build/a")], told) && !covered([inner(3, "build/a")], told)
+    assert !covered([inner(1, "build/b")], told) && !covered([Loss.of("git could not check it")], told)
+    // work of its own is no work in a worktree inside
+    assert !covered([not_committed(1)], [inner(1, "build/a")]) && !covered([inner(1, "build/a")], [not_committed(1)])
+
+    assert lost_text([]) is .None
+    assert lost_text(told) == .Some("3 files not committed, in the middle of a merge or rebase, and in a worktree inside: build/a (2 files not committed)")
+    let many = [inner(1, "w$i") for i in 0..6u64]
+    many.push(Loss { inside: bytes("w5"), ..Loss.of("x") })
+    let f = "(1 file not committed)"
+    assert lost_text(many) == .Some("in 6 worktrees inside: w0 $f, w1 $f, w2 $f, w3 $f and 2 more")
+}
+
+test "a build folder stays for the worktrees in it" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        t.repo_with(["main/build/deep/w", "other/build/v"])?
+        let around = t.b("main/build")
+        let other = t.b("other/build")
+        // Those of the repository around a folder are known, those of another one only from the scan.
+        let near = worktrees_near([around.clone()], [], [])
+        assert near == [t.b("main/build/deep/w"), t.b("other/build/v")] && worktrees_near([other.clone()], [], []).is_empty()
+        assert worktrees_near([other.clone()], [t.b("main")], []) == near && worktrees_near([], [], near) == near
+        // saved work goes along
+        assert kept_for_worktree(around, near) is .None && kept_for_worktree(other, near) is .None
+        t.text("main/build/deep/w/idea", "x")?
+        assert kept_for_worktree(around, near) is .Some(why) && why == "holds a worktree with unsaved work: ${t.p("main/build/deep/w")}"
+        assert kept_for_worktree(other, near) is .None && kept_for_worktree(t.b("main/build/deep/w/build"), near) is .None
+        t.git("main", ["worktree", "lock", t.p("other/build/v")])?
+        assert kept_for_worktree(other, near) is .Some(why) && why.contains("locked")
+        // One in another worktree counts for that too, but none counts for itself.
+        assert unsaved_with(got(worktree_at(t.b("main/build/deep/w")))?, near) == [not_committed(1)]
+        t.git("main", ["worktree", "add", "-q", t.p("outer")])?
+        t.text("main/.git/info/exclude", "node_modules")?
+        let outer = got(worktree_at(t.b("outer")))?
+        let deep = t.b("outer/node_modules/w")
+        std.sys.Fs.make_dir_all(t.p("foreign"))?
+        t.git("foreign", ["init", "-q"])?
+        t.git("foreign", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "a"])?
+        t.git("foreign", ["worktree", "add", "-q", text(deep)])?
+        assert unsaved_with(outer, [deep.clone()]).is_empty()
+        t.text("outer/node_modules/w/idea", "x")?
+        assert unsaved(outer).is_empty()
+        let agreed = unsaved_with(outer, [deep.clone()])
+        assert lost_text(agreed) == .Some("in a worktree inside: node_modules/w (1 file not committed)")
+        // the last check too, unless the user has agreed to it
+        assert check_worktree(t.b("outer"), [], [deep.clone()]) is .Err(_) && check_worktree(t.b("outer"), [], []) is .Ok(_)
+        assert check_worktree(t.b("outer"), agreed, [deep.clone()]) is .Ok(_)
+        // to this work, and not to that in another one, or to more
+        let second = t.b("outer/node_modules/v")
+        t.git("foreign", ["worktree", "add", "-q", text(second)])?
+        let trees: Vec<Vec<u8>> = [deep.clone(), second]
+        assert check_worktree(t.b("outer"), agreed, trees) is .Ok(_)
+        t.text("outer/node_modules/v/idea", "x")?
+        assert check_worktree(t.b("outer"), agreed, trees) is .Err(why) && why.contains("in 2 worktrees inside: node_modules/w (1 ")
+        assert check_worktree(t.b("outer"), unsaved_with(outer, trees), trees) is .Ok(_)
+        t.text("outer/node_modules/w/more", "x")?
+        assert check_worktree(t.b("outer"), agreed, [deep.clone()]) is .Err(_)
+        // less is fine, as when one of them has gone first
+        let both = unsaved_with(outer, trees)
+        t.git("foreign", ["worktree", "remove", "--force", text(deep)])?
+        assert check_worktree(t.b("outer"), both, trees) is .Ok(_)
+        // and one whose repository is gone
+        t.rename("main", "moved")?
+        assert kept_for_worktree(other, near) is .Some(_)
     }
 }
 
@@ -118,9 +200,9 @@ test "looking at a worktree runs no command from its repository" {
 }
 
 /// What the last check says. "" for yes.
-priv fn Tree.last_check(t: Tree, targets: Vec<Target>, rel: str, agreed: Option<str>) -> str
+priv fn Tree.last_check(t: Tree, rel: str, agreed: Vec<Loss>) -> str
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    match check_worktree(targets, t.b(rel), agreed) { .Ok(_) => "", .Err(why) => why.clone() }
+    match check_worktree(t.b(rel), agreed, []) { .Ok(_) => "", .Err(why) => why.clone() }
 }
 
 test "a repository inside a worktree counts as unsaved work" {
@@ -134,7 +216,7 @@ test "a repository inside a worktree counts as unsaved work" {
         s.worktrees = true
         let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
         let to = events.sink()
-        let ages = Ages.new([])
+        let ages = Ages.new(bytes(t.dir), [], [], [])
         report_worktrees(s, [t.b("main")], mut ages, 0, to)
         std.sync.Sink.release(move to)
         let paths = Map.new<u64, str>()
@@ -142,7 +224,7 @@ test "a repository inside a worktree counts as unsaved work" {
         while events.try_recv() is .Ok(ev) {
             match ev {
                 .Worktree { id, tree } => { paths.insert(id, text(below(tree.path, t.dir))) },
-                .Checked { id, work } => said.push("${paths.lookup(id) ?? "?"}: ${match work { .Saved => "saved", .Checking => "checking", .Unsaved(w) => w.clone() }}"),
+                .Checked { id, work } => said.push("${paths.lookup(id) ?? "?"}: ${match work { .Saved => "saved", .Checking => "checking", .Unsaved(w) => lost_text(w) ?? "" }}"),
                 _ => (),
             }
         }
@@ -152,25 +234,24 @@ test "a repository inside a worktree counts as unsaved work" {
         assert said == ["outer/ignored/inner: saved", "outer: $inside", "plain: saved"]
 
         // A repository may also be where a scan never looks. The last check finds it too.
-        let targets: Vec<Target> = [Target.plain("node_modules"), Target.plain("build")]
         for place in ["ignored/.hidden/a", "ignored/skip/a", "ignored/.cache/a", "ignored/build"] {
-            assert t.last_check(targets, "plain", .None) == ""
+            assert t.last_check("plain", []) == ""
             std.sys.Fs.make_dir_all(t.p("plain/$place"))?
             t.git("plain/$place", ["init", "-q"])?
-            assert t.last_check(targets, "plain", .None).contains(inside)
+            assert t.last_check("plain", []).contains(inside)
             std.sys.Fs.remove_tree(t.p("plain/ignored"))?
         }
         // what a package manager checked out can be fetched again
         std.sys.Fs.make_dir_all(t.p("plain/ignored/node_modules/x"))?
         t.git("plain/ignored/node_modules/x", ["init", "-q"])?
-        assert t.last_check(targets, "plain", .None) == ""
+        assert t.last_check("plain", []) == ""
         // but a worktree of the same repository is known wherever it is
         let hidden = t.p("plain/ignored/node_modules/tree")
         t.git("main", ["worktree", "add", "-q", hidden.clone()])?
-        assert t.last_check(targets, "plain", .None) != "" && t.last_check(targets, "plain", .Some(inside.clone())) == ""
+        assert t.last_check("plain", []) != "" && t.last_check("plain", [one_repository()]) == ""
         // and a locked one keeps everything around it, also after a yes
         t.git("main", ["worktree", "lock", hidden])?
-        assert worktree_at(t.b("plain")) is .None && t.last_check(targets, "plain", .Some(inside)) != ""
+        assert worktree_at(t.b("plain")) is .None && t.last_check("plain", [one_repository()]) != ""
     }
 }
 
@@ -184,17 +265,17 @@ test "worktrees are checked again right before they go" {
         t.text("edited/file", "x")?
         t.text("agreed/file", "x")?
         t.git("main", ["worktree", "lock", t.p("locked")])?
-        let one: Option<str> = .Some("1 file not committed")
+        let one = [not_committed(1)].to_vec()
         for (name, plain, after_yes) in [
             ("ok", true, true), ("edited", false, true), ("agreed", false, true), ("locked", false, false), ("main", false, false),
         ] {
-            assert t.checked([], name, .Worktree { agreed: .None }) is .None == plain
+            assert t.checked([], name, .Worktree { agreed: [] }) is .None == plain
             assert t.checked([], name, .Worktree { agreed: one.clone() }) is .None == after_yes
         }
         // more than the user was told about
         t.text("agreed/another", "x")?
         assert t.checked([], "agreed", .Worktree { agreed: one.clone() }) is .Some(.Kept(_))
-        assert t.checked([], "agreed", .Worktree { agreed: .Some("2 files not committed") }) is .None
+        assert t.checked([], "agreed", .Worktree { agreed: [not_committed(2)] }) is .None
     }
 }
 

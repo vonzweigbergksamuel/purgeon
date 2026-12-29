@@ -8,32 +8,67 @@ priv const FILES: [str; 6] = [
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
 ]
 
+/// The build folders whose rule also names the folder around them.
+priv const TWO_DEEP: [str; 2] = ["vendor/bundle", "pnpm/store"]
+
+/// The project that the build folder `path` belongs to: the folder it is in, or the one above that
+/// when that one is part of what is looked for, as in `vendor/bundle`.
+pub fn project_of(path: [u8]) -> Option<Vec<u8>> {
+    let .Some(up) = parent(path) else { return .None }
+    let (name, around) = match (leaf(path), leaf(up)) { (.Some(n), .Some(a)) => (n, a), _ => return .Some(up) }
+    if TWO_DEEP.any({ t => same(join(around, name), t) }) { parent(up) } else { .Some(up) }
+}
+
 /// When the project that owns the build folder `path` was last touched, in seconds since 1970:
-/// the newest of the project folder itself, its package.json and its lockfiles.
-pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc } {
-    let end = path.len()
-    while end > 0 && path[end - 1] != '/' { end -= 1 }
-    let newest = mtime(path[0..end])
+/// the newest of the project folder itself, its package.json and its lockfiles. A pnpm store belongs
+/// to no project: when something was last added to it. None: unknown.
+pub fn project_mtime(path: [u8]) -> Option<i64> needs { std.os.Libc, BulkSys } {
+    if is_pnpm_store(path) { return store_mtime(path) }
+    let project = project_of(path) ?? bytes(".")
+    let newest = mtime(project)
     for f in FILES {
-        let file = std.bytes.Bytes.new()
-        file.push_bytes(path[0..end])
-        file.push_str(f)
-        let .Some(t) = mtime(file) else { continue }
+        let .Some(t) = mtime(join(project, f)) else { continue }
         if newest is .Some(n) && n >= t { continue }
         newest = .Some(t)
     }
     newest
 }
 
-/// When projects were really changed. `project_mtime` only looks at a few files, which is cheap
-/// and what npkill's age is about, but it does not notice that somebody edited `src/main.rs`. The
-/// TUI promises not to touch projects in use, so it also asks: did the walk see a file below the
-/// project that was changed lately, and has anything happened in the git repository it belongs to?
+/// pnpm adds files to `v10/files/<2 letters>`: the times of the folders down to there tell.
+priv fn store_mtime(store: [u8]) -> Option<i64> needs { std.os.Libc, BulkSys } {
+    let newest: Option<i64> = .None
+    let folders: Vec<Vec<u8>> = [store.to_vec()]
+    for depth in 0..3u64 {
+        let next: Vec<Vec<u8>> = []
+        for folder in folders {
+            let .Some(all) = all_in(folder) else { return .None }
+            for p in all {
+                let .Some(st) = lstat(p) else { continue }
+                if depth > 0 { newest = later(newest, .Some(std.sys.stat_mtime(st).sec)) }
+                if kind_of(st) is .Folder { next.push(p.clone()) }
+            }
+        }
+        folders = move next
+    }
+    newest
+}
+
+/// When projects were really changed. `project_mtime` only looks at a few files, which is cheap,
+/// but it does not notice that somebody edited `src/main.rs`. So this also asks: what is the newest
+/// file that the walk saw below the project, and has anything happened in the git repository it
+/// belongs to? When a part of either cannot be read, nobody knows: the age is unknown, never old.
 pub struct Ages {
-    /// Folders in which a file was changed lately, sorted, and when.
+    priv root: Vec<u8>,
+    /// The folders with files in them, sorted.
     priv changed: Vec<Fresh>,
+    /// the repositories that the walk saw below the root
+    priv walked: Map<Vec<u8>, bool>,
     /// repository -> its last change
     priv repos: Map<Vec<u8>, i64>,
+    /// the folders that could not be read
+    priv closed: Vec<Vec<u8>>,
+    /// the repositories with such a folder, or whose `.git` is one
+    priv unclear: Map<Vec<u8>, bool>,
     /// folder -> the repository it is in
     priv repo_of: Map<Vec<u8>, Option<Vec<u8>>>,
 }
@@ -41,10 +76,16 @@ pub struct Ages {
 /// A folder, and when its newest file was changed.
 pub struct Fresh { path: Vec<u8>, newest: i64 }
 
-pub fn Ages.new(move changed: Vec<Fresh>) -> Ages needs { std.os.Libc } {
+pub fn Ages.new(root: [u8], move changed: Vec<Fresh>, repos: Vec<Vec<u8>>, closed: Vec<Vec<u8>>) -> Ages needs { std.os.Libc } {
     changed.sort_by { a, b => order(a.path, b.path) }
-    let a = Ages { changed: [], repos: Map.new<Vec<u8>, i64>(), repo_of: Map.new<Vec<u8>, Option<Vec<u8>>>() }
+    let a = Ages {
+        root: root.to_vec(), changed: [], walked: Map.new<Vec<u8>, bool>(),
+        repos: Map.new<Vec<u8>, i64>(), repo_of: Map.new<Vec<u8>, Option<Vec<u8>>>(),
+        closed: closed.clone(), unclear: Map.new<Vec<u8>, bool>(),
+    }
+    for r in repos { a.walked.insert(r.clone(), true) }
     for f in changed { if a.repo(f.path) is .Some(r) { a.seen(r, f.newest) } }
+    for c in closed { if a.repo(c) is .Some(r) { a.unclear.insert(r, true) } }
     a.changed = move changed
     a
 }
@@ -54,12 +95,20 @@ priv fn Ages.seen(mut a: Ages, repo: [u8], at: i64) {
     a.repos.insert(repo.to_vec(), std.num.max(before, at))
 }
 
+/// `dir` is a repository or worktree that the walk did not get to.
+pub fn Ages.add_repo(mut a: Ages, dir: [u8]) {
+    if a.walked.contains(dir.to_vec()) { return }
+    a.walked.insert(dir.to_vec(), true)
+    let _ = a.repo_of.remove(dir.to_vec())
+}
+
 /// The nearest folder with a `.git`, from `dir` upwards.
 priv fn Ages.repo(mut a: Ages, dir: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
     if a.repo_of.lookup(dir.to_vec()) is .Some(known) { return known }
     let found: Option<Vec<u8>> = .None
-    if there(join(dir, ".git")) {
-        a.seen(dir, git_activity(dir) ?? 0i64)
+    // The walk has seen everything below the root already: no need to look again.
+    if a.walked.contains(dir.to_vec()) || (!within(dir, a.root) && there(join(dir, ".git"))) {
+        match git_activity(dir) { .Some(at) => a.seen(dir, at), .None => a.unclear.insert(dir.to_vec(), true) }
         found = .Some(dir.to_vec())
     } else if parent(dir) is .Some(up) {
         found = a.repo(up)
@@ -68,8 +117,9 @@ priv fn Ages.repo(mut a: Ages, dir: [u8]) -> Option<Vec<u8>> needs { std.os.Libc
     found
 }
 
-/// The last change of the project in `dir`; `known` is what its own folder says.
+/// The last change of the project in `dir`; `known` is what its own folder says. None: unknown.
 pub fn Ages.of(mut a: Ages, dir: [u8], known: Option<i64>) -> Option<i64> needs { std.os.Libc } {
+    if known is .None || a.closed.any({ c => within(c, dir) }) { return .None }
     let newest = known
     // everything in `dir` comes right after it
     let (from, to) = (0u64, a.changed.len())
@@ -82,6 +132,7 @@ pub fn Ages.of(mut a: Ages, dir: [u8], known: Option<i64>) -> Option<i64> needs 
         from += 1
     }
     let repo = a.repo(dir)
+    if repo is .Some(r) && a.unclear.contains(r) { return .None }
     if repo is .Some(r) && a.repos.lookup(r) is .Some(at) && at > 0 { newest = later(newest, .Some(at)) }
     newest
 }

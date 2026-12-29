@@ -11,9 +11,9 @@ pub struct Scan {
     no_cache: bool,
     /// always walk the whole tree, ignore the change journal
     no_index: bool,
-    /// also look for files changed in this many last seconds (TUI only)
-    recent: Option<u64>,
-    /// also look for git worktrees (TUI only)
+    /// also find out when the files outside the build folders were changed (see `Ages`)
+    ages: bool,
+    /// also look for git worktrees
     worktrees: bool,
 }
 
@@ -48,8 +48,9 @@ pub fn wait_for(move t: Option<std.sys.Thread<()>>) { match move t { .Some(one) 
 priv struct ScanThread { s: Scan, out: std.sync.Sink<Event> }
 
 /// Search `s.root` for target folders. Sends `Index` first, then `Found` and `Known` per folder
-/// (never `Sized`), then `Done`. With `recent`, `Known` comes again for a project that turns out to
-/// be younger.
+/// (never `Sized`), with a `Nested` for each worktree in it before its `Known`, and `Repo` for each
+/// repository. `Done` comes last. With `ages`, `Known` comes again for a project that turns out to be
+/// younger, or of an unknown age.
 pub fn start_scan(s: Scan, out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     match std.sys.Thread.spawn(ScanThread { s: s.clone(), out: out.share() }, { move t => t.run() }) {
@@ -64,38 +65,53 @@ priv fn ScanThread.run(move t: ScanThread)
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, JournalSys, std.sys.Clock, std.sys.Process } {
     let ScanThread { s, out } = move t
     let from = std.perf.now_ns()
-    s.what.repos = s.worktrees
-    if s.recent is .Some(secs) { s.what.changed_since = .Some(now_secs() - secs.to_i64()) }
+    s.what.repos = s.worktrees || s.ages
+    s.what.times = s.ages
     // Captured before the walk: whatever changes from here on is replayed next time.
     let stamp: Option<Stamp> = if s.uses_index() { journal_now(s.root) } else { .None }
     let planned: Option<Planned> = match stamp { .Some(now) => s.plan(now), .None => .None }
     tell(out, .Index { how: if planned is .Some(_) { "incremental" } else if stamp is .Some(_) { "full" } else { "off" } })
     let repos = Map.new<Vec<u8>, bool>()
-    let (start, walked) = match planned {
+    let changed: Vec<Fresh> = []
+    let closed = Map.new<Vec<u8>, bool>()
+    let nested = Map.new<Vec<u8>, bool>()
+    let (plan, walked) = match planned {
         .Some(p) => {
-            for r in p.plan.repos { repos.insert(r.clone(), true) }
-            (Start.Changes(p.plan.clone()), p.walked)
+            for r in p.plan.repos { repos.insert(r.clone(), true); tell(out, .Repo { path: r.clone() }) }
+            for w in p.nested {
+                if !is_linked(w) { continue }
+                nested.insert(w.clone(), true)
+                tell(out, .Nested { path: w.clone() })
+            }
+            changed = p.changed.clone()
+            (p.plan.clone(), p.walked)
         },
-        .None => (Start.Tree(s.root.clone()), now_secs()),
+        .None => (Plan { known: [], resize: [], new_hits: [], deep: [s.root.clone()], repos: [], look: [] }, now_secs()),
     }
+    let store = library_store(s.what, s.root)
+    if store is .Some(path) { plan.new_hits.push(path.clone()) }
     let sizes = if s.uses_cache() { load_sizes(s.cache) } else { Map.new<Vec<u8>, Size>() }
     let inner: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = inner.sink()
-    let walker = start_search(move start, s.what.clone(), move sizes, s.threads, to)
+    let walker = start_search(.Changes(move plan), s.what.clone(), move sizes, s.threads, to)
     let waiting = Map.new<u64, Pending>()
     let next_id: u64 = 0
     let hits = Map.new<Vec<u8>, Entry>()
     let ids: Vec<u64> = [] // of `hits`, in the same order
-    let changed: Vec<Fresh> = []
     while true {
         let ev = try { inner.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         match move ev {
             .Changed { path, newest } => changed.push(Fresh { path, newest }),
-            .Repo { path } => repos.insert(path, true),
-            .Found { id, path, sig } => {
+            .Repo { path } => {
+                if !repos.contains(path) { tell(out, .Repo { path: path.clone() }) }
+                repos.insert(path, true)
+            },
+            .Closed { path } => closed.insert(path, true),
+            .Nested { path } => { nested.insert(path.clone(), true); tell(out, .Nested { path }) },
+            .Found { id, path, sig, risk } => {
                 next_id = std.num.max(next_id, id + 1)
                 waiting.insert(id, Pending { path: path.clone(), sig })
-                tell(out, .Found { id, path: move path, sig })
+                tell(out, .Found { id, path: move path, sig, risk })
             },
             .Sized { id, bytes } => {
                 let .Some(p) = waiting.remove(id) else { continue }
@@ -119,35 +135,45 @@ priv fn ScanThread.run(move t: ScanThread)
     std.sync.Channel.release(move inner)
     // Written before `Done` is passed on: the caller may exit right after.
     repos.retain({ dir, _ => there(join(dir, ".git")) })
+    let checkouts = sorted_paths(repos)
+    let unread = sorted_paths(closed)
     if stamp is .Some(at) && s.index_file() is .Some(file) {
-        let folders = [f.path.clone() for f in changed]
-        folders.sort_by { a, b => order(a, b) }
-        save_index(file, Index { stamp: at, walked, root: s.root.clone(), hits: hits.clone(), repos: sorted_paths(repos), changed: folders })
+        let known = hits.clone()
+        // The journal is not asked about ~/Library: that store is measured every time.
+        if store is .Some(path) { let _ = known.shift_remove(path) }
+        save_index(file, Index {
+            stamp: at, walked, root: s.root.clone(), hits: move known, repos: checkouts.clone(), closed: unread.clone(),
+            nested: sorted_paths(nested), changed: changed.clone(),
+        })
     }
-    let ages = Ages.new(move changed)
-    if s.recent is .Some(_) {
+    let ages = Ages.new(s.root, move changed, checkouts, unread)
+    if s.ages {
         let paths = hits.keys_view()
         for i in 0..paths.len() {
-            let (e, dir) = match (hits.lookup(paths[i]), parent(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
+            let (e, dir) = match (hits.lookup(paths[i]), project_of(paths[i])) { (.Some(e), .Some(d)) => (e, d), _ => continue }
+            if is_pnpm_store(paths[i]) { continue } // it belongs to no project
             let mtime = ages.of(dir, e.mtime)
             if mtime != e.mtime { tell(out, .Known { id: ids[i], path: paths[i].clone(), sig: e.sig, bytes: e.bytes, mtime }) }
         }
     }
-    if s.worktrees { report_worktrees(s, sorted_paths(repos), mut ages, next_id, out) }
+    if s.worktrees { report_worktrees(s, checkouts, mut ages, next_id, out) }
     tell(out, .Done { ms: (std.perf.now_ns() - from) / 1_000_000 })
     std.sync.Sink.release(move out)
 }
 
-/// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are done.
-pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size })
+/// Measure `paths`, and tell the place and size of each as soon as it is known. Returns when all are
+/// done, with the git worktrees that they are or that are in them.
+pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from { on_size }) -> Vec<Vec<u8>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys } {
-    if paths.is_empty() { return }
+    let nested: Vec<Vec<u8>> = []
+    if paths.is_empty() { return nested }
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let walker = start_search(.Folders(paths.clone()), s.what.clone(), Map.new<Vec<u8>, Size>(), s.threads, to)
     while true {
         match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
             .Sized { id, bytes } => on_size(id, bytes),
+            .Nested { path } => nested.push(path.clone()),
             .Done { .. } => break,
             _ => (),
         }
@@ -155,4 +181,5 @@ pub fn measure_each(paths: Vec<Vec<u8>>, s: Scan, on_size: (u64, u64) -> () from
     wait_for(move walker)
     std.sync.Sink.release(move to)
     std.sync.Channel.release(move events)
+    nested
 }

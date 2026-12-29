@@ -17,7 +17,7 @@ priv struct Job {
 priv enum Work {
     /// look for target folders in it
     Search
-    /// only see whether a file in it was changed lately
+    /// only see when its newest file was changed
     Look
     /// it is part of a target folder: add up its files
     Measure(std.sync.Shared<Found>)
@@ -35,13 +35,15 @@ pub struct Search {
     ignored: Vec<str>,
     exclude_hidden: bool,
     include_sensitive: bool,
+    /// `$HOME`, for what is risky there
+    home: str,
     /// `~/Library`, which is not entered without `include_sensitive`
     home_library: str,
     no_size: bool,
     /// report folders with a `.git` in them, and folders that may not be opened
     repos: bool,
-    /// report folders with a file that was changed after this time
-    changed_since: Option<i64>,
+    /// report when the newest file of each folder was changed
+    times: bool,
 }
 
 /// Where a search starts.
@@ -92,10 +94,10 @@ pub fn search(
 }
 
 priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, Size>, out: std.sync.Sink<Event>)
-    needs { std.os.Libc } {
+    needs { std.os.Libc, BulkSys } {
     for k in plan.known {
         let id = c.next_id.fetch_add(1, .SeqCst)
-        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig })
+        tell(out, .Found { id, path: k.path.clone(), sig: k.entry.sig, risk: risk_reason(k.path, what.home) })
         tell(out, .Known { id, path: k.path.clone(), sig: k.entry.sig, bytes: k.entry.bytes, mtime: k.entry.mtime })
     }
     // Something changed inside these: measure again, never from the size cache.
@@ -107,7 +109,7 @@ priv fn Crew.start_from(c: Crew, plan: Plan, what: Search, sizes: Map<Vec<u8>, S
 
 priv fn Crew.line_up_found(
     c: Crew, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, BulkSys } {
     let id = c.next_id.fetch_add(1, .SeqCst)
     if report_found(id, path, what, sizes, out) { c.line_up(path, .Measure(Found.new(id))) }
 }
@@ -206,17 +208,21 @@ priv fn Crew.run(
             let want = match job.work {
                 .Measure(_) => Want.Sum,
                 .Look => Want.Times,
-                .Search => if what.changed_since is .Some(_) { Want.Times } else { Want.Folders },
+                .Search => if what.times { Want.Times } else { Want.Folders },
             }
             // After an error, go on with what was read.
-            let _ = try { list.read(dir, want)?; true } catch { std.os.Errno { .. } => false }
+            try { list.read(dir, want)? } catch { std.os.Errno { code } => job.tell_closed(code, what, out) }
             let found = Vec.new_linear<Job>()
             match job.work {
-                .Measure(f) => measure(job, f, list, mut found),
+                .Measure(f) => {
+                    measure(job, f, list, mut found)
+                    let at = job.path.view_range(0, job.path.len() - 1)
+                    if list.git && is_linked(at) { tell(out, .Nested { path: at.to_vec() }) }
+                },
                 .Search => c.look_through(job, dir, list, what, sizes, out, mut found),
                 .Look => (),
             }
-            if !(job.work is .Measure(_)) && what.changed_since is .Some(since) && list.newest >= since {
+            if !(job.work is .Measure(_)) && what.times && list.newest > 0 {
                 tell(out, .Changed { path: job.path.view_range(0, job.path.len() - 1).to_vec(), newest: list.newest })
             }
             let n = found.len_linear()
@@ -228,15 +234,20 @@ priv fn Crew.run(
             }
             found.drain_with { move j => drop_job(move j) }
         },
-        .Err(e) => {
-            if what.repos && job.work is .Search && e.code == std.os.EACCES { tell(out, .Closed) }
-        },
+        .Err(e) => job.tell_closed(e.code, what, out),
     }
     if job.work is .Measure(f) {
         let done = f.with { f => if f.pending.fetch_sub(1, .SeqCst) == 1 { Option.Some((f.id, f.bytes.load(.SeqCst))) } else { Option.None } }
         if done is .Some(d) { tell(out, .Sized { id: d.0, bytes: d.1 }) }
     }
     drop_job(move job)
+}
+
+/// Nobody knows what is in this folder. One that is gone, or no folder any more, holds nothing.
+priv fn Job.tell_closed(j: Job, code: i32, what: Search, out: std.sync.Sink<Event>) {
+    if j.work is .Measure(_) || !(what.repos || what.times) { return }
+    if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP { return }
+    tell(out, .Closed { path: j.path.view_range(0, j.path.len() - 1).to_vec() })
 }
 
 priv fn measure(job: Job, shared: std.sync.Shared<Found>, list: Listing, mut local: Vec<Job>) {
@@ -250,7 +261,7 @@ priv fn measure(job: Job, shared: std.sync.Shared<Found>, list: Listing, mut loc
 priv fn Crew.look_through(
     c: Crew, job: Job, dir: std.os.DirFd, list: Listing, what: Search, sizes: Map<Vec<u8>, Size>,
     out: std.sync.Sink<Event>, mut local: Vec<Job>,
-) needs { std.os.Libc } {
+) needs { std.os.Libc, BulkSys } {
     if what.repos && list.git { tell(out, .Repo { path: job.path.view_range(0, job.path.len() - 1).to_vec() }) }
     for d in list.dirs {
         let name = list.name(d)
@@ -274,9 +285,9 @@ priv fn Crew.look_through(
 /// Report a found folder, with its size when that is known. True: it has to be measured.
 priv fn report_found(
     id: u64, path: [u8], what: Search, sizes: Option<view Map<Vec<u8>, Size>>, out: std.sync.Sink<Event>,
-) -> bool needs { std.os.Libc } {
+) -> bool needs { std.os.Libc, BulkSys } {
     let sig: u64 = if what.no_size { 0 } else { signature(path) }
-    tell(out, .Found { id, path: path.to_vec(), sig })
+    tell(out, .Found { id, path: path.to_vec(), sig, risk: risk_reason(path, what.home) })
     let known: Option<u64> = .None
     if what.no_size { known = .Some(0) }
     if sig != 0 && sizes is .Some(all) {
@@ -318,7 +329,7 @@ pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Clas
     // A target whose rules fail is a normal folder. So is a git checkout with the name of a
     // build folder: it is somebody's work.
     for t in what.targets {
-        if same(name, t.name) && t.holds(dir) && !t.is_checkout(dir) { return .Found }
+        if same(name, t.name) && t.holds(dir, path) && !t.is_checkout(dir) { return .Found }
     }
     let hidden = what.exclude_hidden && name.len() > 0 && name[0] == '.'
     if hidden || one_of(name, what.ignored) { return .Skip }
@@ -327,14 +338,15 @@ pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Clas
     if app && !what.include_sensitive { .Skip } else { .Enter }
 }
 
-/// Do the rules hold for the folder with this name in `dir`?
-pub fn Target.holds(t: Target, dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+/// Do the rules hold for the folder with this name in `dir`? `path` is its whole path.
+pub fn Target.holds(t: Target, dir: std.os.DirFd, path: [u8]) -> bool needs { std.os.Libc } {
     if t.rules.is_empty() { return true }
     for r in t.rules {
         let ok = true
         for n in r.next_to { if !exists(dir, n) { ok = false } }
         for c in r.contains { if !exists(dir, "${t.name}/$c") { ok = false } }
-        if ok { return true }
+        if r.inside is .Some(up) && !(parent(path) is .Some(p) && leaf(p) is .Some(n) && same(n, up)) { ok = false }
+        if ok && (r.lacks.is_empty() || lacks(dir, t.name, r.lacks)) { return true }
     }
     false
 }
@@ -348,6 +360,28 @@ priv fn exists(dir: std.os.DirFd, rel: str) -> bool needs { std.os.Libc } {
         true
     } catch { std.os.Errno { .. } => false }
 }
+
+/// Does nothing in the folder `name` of `dir` have one of `names` in it? What cannot be read may.
+priv fn lacks(dir: std.os.DirFd, name: str, names: Vec<str>) -> bool needs { std.os.Libc } {
+    let fd = try { dir.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move fd)
+    let buf = std.bytes.Bytes.zeroed(SMALL_LIST)
+    let at = std.os.DirCursor.new()
+    while true {
+        let next = try { at.next(fd, mut buf, SMALL_LIST)? } catch { std.os.Errno { .. } => return false }
+        let .Some(e) = next else { return true }
+        for n in names {
+            let inner = join(buf.view_range(e.name_off, e.name_off + e.name_len), n)
+            let gone = try { let _ = fd.fstatat_bytes(inner, std.os.AT_SYMLINK_NOFOLLOW)?; false }
+                catch { std.os.Errno { code } => code == std.os.ENOENT || code == std.os.ENOTDIR }
+            if !gone { return false }
+        }
+    }
+    false
+}
+
+/// Enough to list most folders in one go, when only names are needed.
+pub const SMALL_LIST: u64 = 32_768
 
 pub fn one_of(name: [u8], names: Vec<str>) -> bool {
     for n in names { if same(name, n) { return true } }

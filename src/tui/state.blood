@@ -42,6 +42,8 @@ pub struct Item {
     freed: u64,
     /// it is a git worktree
     tree: Option<ItemTree>,
+    /// there is nothing at `path` now (only kept up to date for one that failed)
+    absent: bool,
 }
 
 pub struct ItemTree { branch: Option<str>, work: Checked }
@@ -52,7 +54,7 @@ pub fn Item.gone(it: Item) -> bool { it.status is .Deleted | .Pending | .GoneAlo
 pub fn Item.unsaved(it: Item) -> Option<str> {
     let .Some(t) = it.tree else { return .None }
     match t.work {
-        .Unsaved(what) => .Some(what.clone()),
+        .Unsaved(what) => lost_text(what),
         .Checking => .Some("not checked yet, kept if there is any"),
         .Saved => .None,
     }
@@ -63,9 +65,9 @@ pub fn Item.request(it: Item, id: u64) -> Request {
     let grounds: Grounds = match it.tree {
         .None => .BuildFolder,
         // Nobody can agree to what is not known yet: the last check decides.
-        .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { .Some(what.clone()) } else { .None } },
+        .Some(t) => .Worktree { agreed: if t.work is .Unsaved(what) { what.clone() } else { [] } },
     }
-    Request { id, path: it.path.clone(), grounds }
+    Request { id, path: it.path.clone(), grounds, risky: it.risk is .Some(_) }
 }
 
 /// Folders to delete, as they were when the user was asked, and how big they are.
@@ -92,6 +94,9 @@ pub struct Tui {
     items: Vec<Item>,
     /// the items that are worktrees
     trees: Vec<u64>,
+    /// folders with a `.git` in them, and git worktrees seen while measuring
+    repos: Vec<Vec<u8>>,
+    nested: Vec<Vec<u8>>,
     /// visible items, sorted
     order: Vec<u64>,
     /// place in `order`
@@ -129,14 +134,14 @@ pub struct Tui {
 
 pub fn Tui.new(o: Options, home: [u8], color: bool, now: i64) -> Tui {
     let t = Tui {
-        o: o.clone(), items: [], trees: [], order: [], cursor: 0, scroll: 0, filter: "", prompt: .None,
+        o: o.clone(), items: [], trees: [], repos: [], nested: [], order: [], cursor: 0, scroll: 0, filter: "", prompt: .None,
         scanning: true, took_ms: 0, started: std.perf.now_ns(), quitting: false, journal: false, list_h: 1,
         step: if o.targets_from is .Names { .Amount } else { .Types }, // `-t` has answered step 1
         types: [], chosen: [], groups: [], at_type: .Group(0), amount: .Safe, only: .None,
         home: home.to_vec(), color, now, orders: [], reveal: .None,
     }
     t.make_groups()
-    for g in 0..if o.select_all { t.groups.len() } else { 1 } {
+    for g in 0..if o.select_all || o.targets_from is .Profiles { t.groups.len() } else { 1 } {
         for k in t.groups[g].types.clone() { t.chosen[k] = true }
     }
     t
@@ -153,15 +158,17 @@ pub fn Tui.type_number(mut t: Tui, of: FolderType) -> u64 {
 /// Take in what the scan, a delete or the keyboard has to say.
 pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
     match ev {
-        .Found { id, path, sig } => {
-            let of = t.type_number(.Named(text(leaf(path) ?? [])))
-            t.add(id, of, path, risk_reason(text(path), t.o.home))
+        .Found { id, path, sig, risk } => {
+            let name = text(leaf(path) ?? [])
+            for target in t.o.scan.what.targets { if target.name == name { name = target.label(); break } }
+            let of = t.type_number(.Named(name))
+            t.add(id, of, path, risk)
             t.items[id].sig = sig
             Redraw { now: false, sort: true }
         },
         .Worktree { id, tree } => {
             let of = t.type_number(.Worktrees)
-            t.add(id, of, tree.path, worktree_risk(text(tree.path), t.o.home))
+            t.add(id, of, tree.path, worktree_risk(text(tree.path), t.o.scan.what.home))
             t.items[id].mtime = tree.mtime
             if t.items[id].tree is .None { t.trees.push(id) }
             t.items[id].tree = .Some(ItemTree { branch: tree.branch.clone(), work: .Checking })
@@ -196,8 +203,10 @@ pub fn Tui.apply(mut t: Tui, ev: Event) -> Redraw {
             }
             Redraw { now: true, sort: false }
         },
+        .Repo { path } => { t.repos.push(path.clone()); Redraw { now: false, sort: false } },
+        .Nested { path } => { t.nested.push(path.clone()); Redraw { now: false, sort: false } },
         // only between the walk and the scan
-        .Sized { .. } | .Repo { .. } | .Closed | .Changed { .. } => Redraw { now: false, sort: false },
+        .Sized { .. } | .Closed { .. } | .Changed { .. } => Redraw { now: false, sort: false },
     }
 }
 
@@ -207,7 +216,7 @@ priv fn Tui.add(mut t: Tui, id: u64, of: u64, path: [u8], risk: Option<str>) {
     while t.items.len() <= id {
         t.items.push(Item {
             path: [], of: 0, bytes: .None, mtime: .None, status: .Idle, risk: .None, selected: false, sig: 0,
-            freed: 0, tree: .None,
+            freed: 0, tree: .None, absent: false,
         })
     }
     t.items[id].path = path.to_vec()
@@ -232,16 +241,35 @@ pub fn Tui.visible(t: Tui, i: u64) -> bool {
     t.filter.is_empty() || std.text.lower(text(t.items[i].path)).contains(std.text.lower(t.filter))
 }
 
-/// What deleting it would lose, as far as we know: its own work, or that of a worktree somebody has
-/// put inside a build folder.
-pub fn Tui.unsaved(t: Tui, i: u64) -> Option<str> {
-    if t.items[i].tree is .Some(_) { return t.items[i].unsaved() }
+/// Why this folder will not go, as far as we know: a folder in it could not be deleted, or it is a
+/// build folder with a worktree in it that would lose work. The last check keeps such a folder,
+/// whatever the user says: what is in it has to go first.
+pub fn Tui.kept_for(t: Tui, i: u64) -> Option<str> {
+    if t.items[i].tree is .Some(_) {
+        for p in t.stay() { if within(p, t.items[i].path) { return .Some("${text(below(p, t.items[i].path))} in it failed") } }
+        return .None // what it would lose itself, it says itself
+    }
     for k in t.trees {
         let tree = t.items[k]
         if !(tree.status is .Idle) || !within(tree.path, t.items[i].path) { continue }
         if tree.unsaved() is .Some(what) { return .Some("$what in worktree ${text(leaf(tree.path) ?? [])}") }
     }
     .None
+}
+
+/// The folders that could not be deleted, and are still there.
+pub fn Tui.stay(t: Tui) -> Vec<Vec<u8>> { [it.path.clone() for it in t.items if it.status is .Failed(_) && !it.absent] }
+
+/// Somebody else may have deleted a folder that failed. True: something has changed.
+pub fn Tui.look_at_failed(mut t: Tui) -> bool needs { std.os.Libc } {
+    let news = false
+    for i in 0..t.items.len() {
+        if !(t.items[i].status is .Failed(_)) { continue }
+        let absent = !there(t.items[i].path)
+        news = news || absent != t.items[i].absent
+        t.items[i].absent = absent
+    }
+    news
 }
 
 pub fn Tui.deleting(t: Tui) -> u64 {
@@ -283,9 +311,6 @@ pub fn Tui.outermost(t: Tui, ids: Vec<u64>) -> Vec<u64> {
     out
 }
 
-/// Sorts after every time: an unknown age counts as young.
-priv const NEVER: i64 = 9_223_372_036_854_775_807
-
 pub fn Tui.resort(mut t: Tui) {
     let keep: Option<u64> = if t.cursor < t.order.len() { .Some(t.order[t.cursor]) } else { .None }
     let list: Vec<u64> = [i for i in 0..t.items.len() if t.visible(i)]
@@ -320,7 +345,7 @@ pub fn Tui.request_delete(mut t: Tui) {
         if !t.is_idle(id) { return }
         ids.push(id)
     }
-    if ids.len() == 1 && t.unsaved(ids[0]) is .None { t.order_delete(t.batch(ids)) } else { t.ask(ids) }
+    if ids.len() == 1 && t.items[ids[0]].unsaved() is .None { t.order_delete(t.batch(ids)) } else { t.ask(ids) }
 }
 
 /// Choose or unchoose the row under the cursor.
@@ -350,7 +375,7 @@ pub fn Tui.ask(mut t: Tui, ids: Vec<u64>) {
     // What would lose work goes first, so it cannot hide below the end of the list.
     let batch: Vec<Request> = []
     let rest: Vec<Request> = []
-    for r in t.batch(ids) { if t.unsaved(r.id) is .Some(_) { batch.push(r.clone()) } else { rest.push(r.clone()) } }
+    for r in t.batch(ids) { if t.items[r.id].unsaved() is .Some(_) { batch.push(r.clone()) } else { rest.push(r.clone()) } }
     batch.append_move(move rest)
     t.prompt = .Confirm(batch)
 }

@@ -27,11 +27,11 @@ The deletion rules are the product's core promise. Keep them intact:
   - `walk`, `lister`, `scan`, `cache`: search and measure. `fsevents`, `planner`, `index`: rescans from the change journal.
   - `delete`, `cleared`, `trash`, `turns`, `remove`, `leave`: everything that removes files goes through these. The deletion rules above live here.
   - `batch`, `report`: the command line output. `tui/`, `term`, `demo`: the interactive mode.
-  - `worktree`, `project`, `risk`: git worktrees, project age, folders that apps need.
+  - `worktree`, `loss`, `project`, `risk`: git worktrees, what deleting one would lose, project age, folders that apps need.
   - `src/tests/`: the unit tests.
 - **Names are shared by the whole package.** All files are in the namespace `varney`, so a type or function name can only be used once. The exception is `varney.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
 - **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
-- **purgeon parity.** The options, the JSON and the exit codes are those of purgeon 0.1.1, and the cache and trash folders are shared with it.
+- **purgeon parity.** The options, the JSON and the exit codes start from purgeon 0.1.1. varney adds `-p worktrees` (with `branch` and `unsaved` in the JSON) and more profiles. It differs where purgeon was wrong: ages count every changed file, so `--ndjson` prints at the end and `delete` gives no age, and a refusal shows in `--npkill-format` and its exit code. The cache and trash folders are shared with it, so a new meaning of a file there needs a new name or version.
 - **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Say when one is bound by the file system.
 
 ## Done means

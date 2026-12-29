@@ -1,10 +1,19 @@
 /// What counts as a build folder: targets, their rules, and the profiles that group them.
 namespace varney
 
-/// One way for a folder to count: every `next_to` name exists beside it, and every `contains`
-/// name inside it.
+/// One way for a folder to count. `inside` and `lacks` are only in the types that npkill does not
+/// know.
 @derive(Eq)
-pub struct Rule { next_to: Vec<str>, contains: Vec<str> }
+pub struct Rule {
+    /// these exist beside it
+    next_to: Vec<str>,
+    /// and these inside it
+    contains: Vec<str>,
+    /// the folder it is in has this name
+    inside: Option<str>,
+    /// no folder in it has one of these in it
+    lacks: Vec<str>,
+}
 
 /// A folder name to look for. It counts if any rule holds. No rules: it always counts.
 @derive(Eq)
@@ -12,9 +21,38 @@ pub struct Target { name: str, rules: Vec<Rule> }
 
 pub struct Profile { name: str, about: str, entries: Vec<str> }
 
-/// The profiles of npkill 1.0. An entry is `name`, or `name: rule | rule`. A rule is a list
-/// with `,` between: `+x` is "next to x", and `/x` is "containing x".
+/// An entry of a profile is `name`, or `name: rule | rule`. A rule is a list with `,` between: `+x`
+/// is "next to x", `/x` is "containing x", `^x` is "in a folder named x", and `!x` is "no folder in
+/// it contains x".
 pub fn profiles() -> Vec<Profile> {
+    let all = npkill_profiles()
+    for p in move more_profiles() { all.push(move p) }
+    all
+}
+
+/// Those that npkill does not have. Kept apart, so that the others stay easy to compare.
+priv fn more_profiles() -> Vec<Profile> {
+    [
+        Profile { name: "ruby", about: "Ruby (Bundler)", entries: ["bundle: ^vendor, +../Gemfile, /ruby"] },
+        Profile { name: "xcode", about: "Xcode / CocoaPods", entries: [
+            "Pods: +Podfile, /Manifest.lock",
+            "DerivedData: /ModuleCache.noindex | /info.plist, /Build",
+        ] },
+        Profile { name: "expo", about: "Expo", entries: [".expo: +package.json"] },
+        Profile { name: "astro", about: "Astro", entries: [".astro: +package.json"] },
+        // `links` holds the packages themselves, for all projects and global tools that have links
+        // to them (pnpm 11 does that for every global tool). Those would break.
+        Profile { name: PNPM, about: "pnpm store (packages are downloaded again when needed)", entries: [
+            "store: ^pnpm, /v3/files, !links | ^pnpm, /v10/files, !links | ^pnpm, /v11/files, !links",
+            ".pnpm-store: /v3/files, !links | /v10/files, !links | /v11/files, !links",
+        ] },
+    ]
+}
+
+priv const PNPM: str = "pnpm"
+
+/// The profiles of npkill 1.0.
+priv fn npkill_profiles() -> Vec<Profile> {
     [
         Profile { name: "node", about: "JavaScript / TypeScript (default)", entries: [
             "node_modules",
@@ -105,11 +143,16 @@ priv fn parse_entry(entry: str) -> Target {
     let target = Target.plain(parts[0])
     if parts.len() == 1 { return target }
     for alternative in parts[1].split("|") {
-        let rule = Rule { next_to: [], contains: [] }
+        let rule = Rule { next_to: [], contains: [], inside: .None, lacks: [] }
         for part in alternative.split(",") {
             let item = part.trim()
-            let name: view str = item[1..]
-            if item.starts_with("+") { rule.next_to.push(name.to_owned()) } else { rule.contains.push(name.to_owned()) }
+            let name = item[1..].clone()
+            match item.byte(0) {
+                '+' => rule.next_to.push(name),
+                '^' => { rule.inside = .Some(name) },
+                '!' => rule.lacks.push(name),
+                _ => rule.contains.push(name),
+            }
         }
         target.rules.push(move rule)
     }
@@ -150,8 +193,26 @@ pub fn Target.describe(t: Target) -> str {
         let parts: Vec<str> = []
         for n in r.next_to { parts.push("next to $n") }
         for c in r.contains { parts.push("containing $c") }
+        if r.inside is .Some(up) { parts.push("in a folder $up") }
+        for l in r.lacks { parts.push("without a */$l") }
         rules.push(std.text.join(parts, " and "))
     }
     let all = std.text.join(rules, " | ")
     "${t.name} ($all)"
+}
+
+/// What to call it in the TUI: with the folder it must be in, if there is one.
+pub fn Target.label(t: Target) -> str {
+    if t.rules.len() > 0 && t.rules[0].inside is .Some(up) { "$up/${t.name}" } else { t.name.clone() }
+}
+
+/// Is the folder `path` a pnpm store that nothing links into?
+pub fn is_pnpm_store(path: [u8]) -> bool needs { std.os.Libc } {
+    // the names first: this is asked about every folder
+    let .Some(name) = leaf(path) else { return false }
+    if !one_of(name, ["store", ".pnpm-store"]) { return false }
+    let dir = try { std.os.DirFd.open_dir_bytes(parent(path) ?? bytes("."))? } catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    for t in profile_targets(PNPM) { if same(name, t.name) { return t.holds(dir, path) } }
+    false
 }

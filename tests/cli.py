@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Black-box tests of the program: the command line, the JSON, every rule for deleting, the
-background process, Ctrl-C and the TUI. The same tests as purgeon's tests/cli.rs.
+background process, Ctrl-C and the TUI. Most tests come from purgeon's tests/cli.rs.
 
 usage: tests/cli.py PROGRAM [TEST_NAME...]"""
 import os, shlex, shutil, signal, subprocess, tempfile, time, unittest
 
 from harness import (
-    LINUX, MACOS, PROGRAM, WAIT, Case, Term, du_files, exists, main, parse, paths, read, trash_entries,
+    LINUX, MACOS, PROGRAM, WAIT, Case, Term, du_files, exists, listing, main, parse, paths, read, trash_entries,
     wait_gone, wait_trash_empty, wait_until, write,
 )
 
 MODES = (), ("--background",)
+needs_other_disk = unittest.skipUnless(MACOS or os.path.isdir("/dev/shm"), "needs hdiutil (macOS) or /dev/shm")
 
 
 def order(j):
@@ -136,6 +137,28 @@ class Cli(Case):
         for r in j["results"]:
             self.assertIs(r["risky"], r["path"] != ok, r["path"])
 
+    def test_a_home_behind_a_symlink_is_still_the_home(self):
+        fx = self.fx("home-link")
+        link = f"{fx.root}/link"
+        os.symlink(fx.home, link)
+        config = os.path.dirname(fx.file(f"{fx.home}/.config/node_modules/x.js"))
+        store = self.store(fx, ".pnpm-store")
+        free = fx.project(f"{fx.home}/code/a")
+        args = "delete", "--dry-run", "-t", "node_modules,.pnpm-store", config, store, free
+        for home in fx.home, link, f"{link}/":
+            fx.file(f"{store}/v10/links/x")
+            j, code = fx.json(*args, env={"HOME": home})
+            self.assertEqual((code, paths(j["refused"]), paths(j["would_delete"])), (1, sorted([config, store]), [free]), home)
+            self.assertEqual(paths(fx.json("scan", link, env={"HOME": home})[0]["results"]), [free], home)
+            shutil.rmtree(f"{store}/v10/links")
+            j, _ = fx.json(*args, env={"HOME": home})
+            self.assertEqual(paths(j["refused"]), [config], home)
+        # one that is not there, or not set, breaks nothing
+        for home in f"{fx.root}/gone", "home", "":
+            j, code = fx.json("delete", "--dry-run", free, env={"HOME": home})
+            self.assertEqual((code, paths(j["would_delete"])), (0, [free]), home)
+            self.assertFalse(exists(f"{fx.root}/gone"))
+
     def test_home_library_is_skipped(self):
         fx = self.fx("library")
         fx.dir(f"{fx.home}/Library/Application Support/x/node_modules/a", f"{fx.home}/code/p/node_modules/a")
@@ -215,6 +238,104 @@ class Cli(Case):
         j, _ = fx.json("scan", "-t", "node_modules", "-s", "age")
         self.assertEqual(order(j)[0], old)
 
+    def test_an_edited_source_file_makes_a_project_young(self):
+        fx = self.fx("age-edited")
+        active, old = fx.project("active"), fx.project("old")
+        fx.file("active/src/deep/main.ts", 10)
+        fx.age()
+        j, _ = fx.json("scan")
+        self.assertEqual([r["age_days"] > 2000 for r in j["results"]], [True, True])
+        fx.file("active/src/deep/main.ts", 11)  # the times of its folders stay as they were
+        j, _ = fx.json("scan", "-s", "path")
+        self.assertEqual(order(j), [active, old])
+        self.number(j["results"][0]["age_days"], 0)
+        self.assertGreater(j["results"][1]["age_days"], 2000)
+        filter_ = "--older-than", "90"
+        j, _ = fx.json("scan", *filter_)
+        self.assertEqual(paths(j["results"]), [old])
+        out = fx.run("scan", "--ndjson", *filter_).stdout
+        self.assertEqual([parse(line).get("path") for line in out.splitlines()], [old, None])
+        j, _ = fx.json("delete-all", "-y", *filter_)
+        self.assertEqual(paths(j["deleted"]), [old])
+        self.assertTrue(exists(active))
+
+    def test_a_folder_named_with_the_one_around_it_belongs_to_the_project_above(self):
+        fx = self.fx("age-bundle")
+        bundle = fx.dir("app/vendor/bundle/ruby")
+        fx.file("app/Gemfile")
+        fx.file("app/lib/x.rb", 10)
+        fx.age()
+        args = "delete-all", "-p", "ruby", "--older-than", "90", "--dry-run"
+        self.assertEqual(paths(fx.json(*args)[0]["would_delete"]), [os.path.dirname(bundle)])
+        fx.file("app/lib/x.rb", 11)
+        self.assertEqual(fx.json(*args)[0]["would_delete"], [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root may read everything")
+    def test_the_age_is_unknown_when_a_part_cannot_be_read(self):
+        fx = self.fx("age-closed")
+        old = fx.project("old")
+        fx.file("src-closed/src/x.js", 10)
+        fx.file("repo/apps/x.js", 10)
+        for p in "src-closed", "repo/a", "git-closed":
+            fx.project(p)
+        for p in "repo", "git-closed":
+            fx.git(p, "init", "-q")
+        fx.git("git-closed", "commit", "-q", "--allow-empty", "-m", "a")
+        store = self.store(fx, ".pnpm-store")
+        fx.age()
+        subprocess.run(["find", store, "-exec", "touch", "-t", "202001010000", "{}", "+"], check=True)
+        filters = "--older-than", "90"
+        everything = paths(fx.json("scan", *filters)[0]["results"])
+        self.assertEqual(everything, sorted(fx.p(f"{p}/node_modules") for p in ("old", "src-closed", "repo/a", "git-closed")))
+        closed = [fx.p(p) for p in ("src-closed/src", "repo/apps", "git-closed/.git")] + [f"{store}/v10/files"]
+        for d in closed:
+            os.chmod(d, 0)
+        try:
+            self.assertEqual(paths(fx.json("scan", *filters)[0]["results"]), [old])
+            j, _ = fx.json("scan", "-s", "age")
+            self.assertEqual(order(j)[0], old)  # unknown is not oldest
+            self.assertEqual([r["age_days"] for r in j["results"][1:]], [None] * 3)
+            self.assertEqual(fx.json("scan", fx.home, "-t", ".pnpm-store", "--include-sensitive", *filters)[0]["results"], [])
+            t = Term(fx, "-t", "node_modules")
+            t.wait_for("scanned in")
+            t.press("\r")  # Safe
+            t.wait_for("in 1 of 1 folder will be deleted")
+            t.press("q")
+            t.wait()
+            j, _ = fx.json("delete-all", "-y", *filters)
+            self.assertEqual(paths(j["deleted"]), [old])
+        finally:
+            for d in closed:
+                os.chmod(d, 0o755)
+
+    def test_activity_in_the_repository_makes_its_projects_young(self):
+        fx = self.fx("age-git")
+        fx.project("repo/packages/a")
+        old = fx.project("other")
+        fx.git(fx.dir("repo"), "init", "-q")
+        fx.age()
+        fx.file("repo/.git/logs/HEAD")
+        j, _ = fx.json("scan", "--older-than", "90")
+        self.assertEqual(paths(j["results"]), [old])
+        # also when the search starts below the repository
+        j, _ = fx.json("scan", fx.p("repo/packages"), "--older-than", "90")
+        self.assertEqual(j["results"], [])
+
+    def test_a_refusal_in_the_npkill_format_is_a_failure(self):
+        fx = self.fx("npkill-refused")
+        nm = fx.project("a")
+        src = fx.dir("a/src")
+        for dry_run in ["--dry-run"], []:
+            j, code = fx.json("delete", "--npkill-format", *dry_run, nm, src)
+            self.assertEqual(code, 1)
+            self.assertEqual([r["path"] for r in j["results"]], [nm, src])
+            taken, refused = (r["deletion"] for r in j["results"])
+            self.assertIs(taken["success"], True)
+            self.assertIs(refused["success"], False)
+            self.assertIn("not one of the targets", refused["error"])
+        self.assertTrue(exists(src))
+        self.assertFalse(exists(nm))
+
     def test_json_schema_scan(self):
         fx = self.fx("schema")
         fx.project("a", 1, 1)
@@ -230,14 +351,14 @@ class Cli(Case):
             self.assertIn(k, r)
         self.assertEqual(r["target"], "node_modules")
 
-    def test_ndjson_streams_one_valid_object_per_line(self):
+    def test_ndjson_prints_one_valid_object_per_line(self):
         fx = self.fx("ndjson")
-        for i in range(5):
-            fx.project(f"p{i}", 1, 1)
-        out = fx.run("scan", "-t", "node_modules", "--ndjson")
+        want = [fx.project(f"p{i}", 1, 1) for i in range(5)]
+        out = fx.run("scan", "-t", "node_modules", "--ndjson", "-s", "path", "--limit", "4")
         lines = [parse(line) for line in out.stdout.splitlines()]
-        self.assertEqual([line["event"] for line in lines], ["result"] * 5 + ["done"])
-        self.number(lines[5]["count"], 5)
+        self.assertEqual([line["event"] for line in lines], ["result"] * 4 + ["done"])
+        self.assertEqual([line["path"] for line in lines[:4]], want[:4])
+        self.number(lines[4]["count"], 4)
 
     def test_text_output_when_not_a_tty(self):
         fx = self.fx("text")
@@ -252,6 +373,12 @@ class Cli(Case):
             self.assertEqual(fx.run(*args).returncode, 2, args)
         self.assertEqual(fx.run("--help").returncode, 0)
         self.assertEqual(fx.run("--version").returncode, 0)
+        for option in "-p", "-t":  # nothing to look for
+            out = fx.run("scan", option, ",")
+            self.assertEqual(out.returncode, 2, option)
+            self.assertIn(b"empty --", out.stderr)
+        t = Term(fx, "-p", ",")
+        self.assertEqual(t.wait(), 2)
 
     def test_option_values_that_are_not_utf8_are_refused(self):
         fx = self.fx("values")
@@ -273,6 +400,584 @@ class Cli(Case):
 
     # ───────────── deleting ─────────────
 
+    def test_every_profile_in_the_help_exists(self):
+        fx = self.fx("help")
+        listed = fx.run("--help").stdout.decode().split("Presets: ")[1].split(" (default")[0]
+        names = [n.strip() for n in listed.split(",")]
+        self.assertTrue({"ruby", "all"} < set(names), names)
+        names.append("worktrees")
+        for name in names:
+            self.assertEqual(fx.run("scan", "-p", name).returncode, 0, name)
+        everything = fx.run("-p").stdout.decode()
+        for name in names:
+            self.assertIn(f"\n  {name} ", everything)
+
+    def test_types_that_npkill_does_not_know(self):
+        fx = self.fx("more-types")
+        for f in (
+            "gem/Gemfile", "gem/vendor/bundle/ruby/3.4.0/x.rb",
+            "ios/Podfile", "ios/Pods/Manifest.lock", "ios/DerivedData/ModuleCache.noindex/x",
+            "expo/package.json", "expo/.expo/x",
+            "astro/package.json", "astro/.astro/x",
+            # not these
+            "a/vendor/bundle/ruby/x", "gem/lib/bundle/ruby/x.rb", "b/Pods/x", "c/DerivedData/x", "d/.expo/x", "e/.astro/x",
+        ):
+            fx.file(f, 10)
+
+        def found(profile):
+            return paths(fx.json("scan", "-p", profile)[0]["results"])
+
+        self.assertEqual(found("ruby"), [fx.p("gem/vendor/bundle")])
+        self.assertEqual(found("xcode"), [fx.p("ios/DerivedData"), fx.p("ios/Pods")])
+        self.assertEqual(found("expo"), [fx.p("expo/.expo")])
+        self.assertEqual(found("astro"), [fx.p("astro/.astro")])
+        self.assertEqual(len(found("all")), 5)
+        self.assertEqual(found("node"), [])  # the default is what npkill has
+        j, code = fx.json("delete", "-p", "ruby", fx.p("gem/lib/bundle"), fx.p("gem/vendor/bundle"))
+        self.assertEqual((code, paths(j["deleted"])), (1, [fx.p("gem/vendor/bundle")]))
+        self.assertTrue(exists(fx.p("gem/lib/bundle/ruby/x.rb")))
+
+    def store(self, fx, place):
+        """A pnpm store in `place`, below the home folder of the fixture."""
+        store = f"{fx.home}/{place}"
+        fx.file(f"{store}/v10/files/ab/cdef", 9000)
+        return store
+
+    def test_the_pnpm_store_is_found_unless_something_links_into_it(self):
+        fx = self.fx("pnpm-store")
+        elsewhere = [self.store(fx, ".local/share/pnpm/store"), self.store(fx, ".pnpm-store")]
+        library = self.store(fx, "Library/pnpm/store")
+        # not places where pnpm puts it
+        for place in ".config/pnpm/store", "Library/other/store", "Library/x/pnpm/store":
+            self.store(fx, place)
+        if not MACOS:
+            shutil.rmtree(library)
+
+        def found(*args):
+            j, _ = fx.json("scan", fx.home, "-p", "pnpm", *args)
+            for r in j["results"]:
+                self.number(r["age_days"], 0)  # used just now
+                self.assertGreaterEqual(r["bytes"], 9000)
+                self.assertIs(r["risky"], False)
+            return paths(j["results"])
+
+        if MACOS:
+            for _ in range(2):  # the second time with an index
+                self.assertEqual(found(), sorted([*elsewhere, library]))
+            # measured again, although the journal is not asked about ~/Library
+            fx.file(f"{library}/v10/files/ab/more", 90_000)
+            self.assertEqual(found("--min-size", "80KB"), [library])
+            self.assertEqual(found("-E", "Library"), sorted(elsewhere))
+            fx.dir(f"{library}/v11/links/@/tool")
+            self.assertNotIn(library, found())
+            j, code = fx.json("delete", "-p", "pnpm", library)
+            self.assertEqual((code, paths(j["refused"])), (1, [library]))
+        self.assertEqual(found(), sorted(elsewhere))
+        self.assertEqual(fx.json("scan", fx.home)[0]["count"], 0)  # not in the default
+        # global tools of pnpm 11 are links into `links`
+        used, free = elsewhere
+        fx.dir(f"{used}/v11/links/@/tool")
+        self.assertEqual(found(), [free])
+        for args in ["-p", "pnpm"], ["-p", "all"], ["-t", "store,.pnpm-store"]:
+            j, code = fx.json("delete", *args, "--dry-run", used, free)
+            self.assertEqual((code, paths(j["would_delete"]), paths(j["refused"])), (1, [free], [used]), args)
+        j, code = fx.json("delete", "-p", "pnpm", used, free)
+        self.assertEqual((code, paths(j["deleted"]), paths(j["refused"])), (1, [free], [used]))
+        self.assertTrue(exists(used))
+        self.assertFalse(exists(free))
+
+    def test_only_a_pnpm_store_is_an_exception_among_risky_paths(self):
+        fx = self.fx("pnpm-narrow")
+        store = self.store(fx, ".local/share/pnpm/store")
+        elsewhere = [self.store(fx, p) for p in (".local/share/other/pnpm/store", ".local/share/pnpm/store/x/pnpm/store")]
+        neighbour = fx.dir(f"{fx.home}/.local/share/pnpm/global/node_modules")
+        # named like one, but it is something else
+        plain = fx.dir(f"{fx.home}/.pnpm-store")
+        for p in [*elsewhere, neighbour, plain]:
+            j, code = fx.json("delete", "-t", "store,.pnpm-store,node_modules", "--dry-run", p)
+            self.assertEqual(code, 1, p)
+            self.assertIn("risky location", j["refused"][0]["reason"])
+        # nor when nobody can tell whether something links into it
+        fx.file(f"{store}/v11/files/ab/x")
+        locked = f"{store}/v10"
+        os.chmod(locked, 0)
+        try:
+            if os.geteuid() != 0:
+                j, code = fx.json("delete", "-p", "pnpm", "--dry-run", store)
+                self.assertEqual((code, paths(j["refused"])), (1, [store]))
+        finally:
+            os.chmod(locked, 0o755)
+        j, code = fx.json("delete", "-p", "pnpm", "--dry-run", store)
+        self.assertEqual((code, paths(j["would_delete"])), (0, [store]))
+
+    def repository(self, fx, *trees):
+        """A repository in `main` with these worktrees. Returns their paths."""
+        fx.dir("main")
+        fx.git("main", "init", "-q", "-b", "trunk")
+        write(fx.p("main/.gitignore"), "node_modules\n")
+        fx.git("main", "add", ".")
+        fx.git("main", "commit", "-q", "-m", "a")
+        for t in trees:
+            fx.git("main", "worktree", "add", "-q", fx.p(t))
+        return [fx.p(t) for t in trees]
+
+    def test_scan_lists_worktrees_and_what_they_would_lose(self):
+        fx = self.fx("wt-scan")
+        saved, unsaved = self.repository(fx, "saved", "unsaved")
+        fx.file("unsaved/idea.txt")
+        nm = fx.project("saved")
+        os.remove(f"{saved}/package.json")
+        j, code = fx.json("scan", "-p", "worktrees", "-s", "path")
+        self.assertEqual((code, order(j), j["target"]), (0, [saved, unsaved], "worktrees"))
+        a, b = j["results"]
+        self.assertEqual((a["target"], a["branch"], a["unsaved"]), ("worktree", "saved", None))
+        self.assertEqual((b["branch"], b["unsaved"]), ("unsaved", "1 file not committed"))
+        self.number(a["age_days"], 0)
+        self.assertEqual([r["bytes"] for r in (a, b)], [du_files(saved), du_files(unsaved)])
+        trees = j["total_bytes"]
+        self.assertEqual(trees, a["bytes"] + b["bytes"])
+        lines = [parse(line) for line in fx.run("scan", "-p", "worktrees", "-s", "path", "--ndjson").stdout.splitlines()]
+        self.assertEqual([line.get("unsaved") for line in lines], [None, "1 file not committed", None])
+        out = fx.run("scan", "-p", "worktrees").stdout.decode()
+        self.assertIn(f"{saved}  (worktree, saved)\n", out)
+        self.assertIn(f"{unsaved}  (worktree, unsaved, unsaved work: 1 file not committed)\n", out)
+        j, _ = fx.json("scan", "-p", "worktrees", "--npkill-format")
+        risks = {r["path"]: r["riskAnalysis"] for r in j["results"]}
+        self.assertIs(risks[saved]["isSensitive"], False)
+        self.assertEqual(risks[unsaved]["reason"], "Unsaved work: 1 file not committed")
+        # a build folder in a worktree is part of it: counted once
+        j, _ = fx.json("scan", "-p", "node,worktrees")
+        self.assertEqual(paths(j["results"]), [saved, nm, unsaved])
+        self.assertEqual(j["total_bytes"], trees)
+        # only when asked for
+        for p in "node", "all":
+            self.assertEqual(paths(fx.json("scan", "-p", p)[0]["results"]), [nm], p)
+
+    def test_delete_takes_worktrees_without_unsaved_work(self):
+        fx = self.fx("wt-delete")
+        saved, unsaved, locked = self.repository(fx, "saved", "unsaved", "locked")
+        fx.file("unsaved/idea.txt")
+        fx.git("main", "worktree", "lock", locked)
+        main = fx.p("main")
+        # without -p worktrees it says how, not "use --force"
+        j, code = fx.json("delete", saved)
+        self.assertEqual(code, 1)
+        why = j["refused"][0]["reason"]
+        self.assertIn("-p worktrees", why)
+        self.assertNotIn("--force", why)
+        j, code = fx.json("delete", "-p", "worktrees", saved, unsaved, main, locked)
+        self.assertEqual((code, paths(j["deleted"])), (1, [saved]))
+        self.assertEqual((j["deleted"][0]["branch"], j["deleted"][0]["unsaved"]), ("saved", None))
+        reasons = [r["reason"] for r in j["refused"]]
+        self.assertEqual(len(reasons), 3)
+        self.assertIn("unsaved work: 1 file not committed", reasons[0])
+        self.assertIn("main one", reasons[1])
+        self.assertIn("locked", reasons[2])
+        self.assertTrue(exists(f"{unsaved}/idea.txt") and exists(f"{main}/.git") and exists(locked))
+        # git knows it is gone, and its branch is still there
+        fx.git("main", "checkout", "-q", "saved")
+        j, code = fx.json("delete", "-p", "worktrees", "--force", unsaved)
+        self.assertEqual((code, paths(j["deleted"])), (0, [unsaved]))
+        self.assertFalse(exists(unsaved) or exists(f"{main}/.git/worktrees/unsaved"))
+
+    def test_work_that_git_does_not_mention_is_unsaved(self):
+        fx = self.fx("wt-hidden")
+        lib = fx.dir("lib")
+        fx.git(lib, "init", "-q")
+        fx.git(lib, "commit", "-q", "--allow-empty", "-m", "a")
+        trees = self.repository(fx, "skipped", "assumed", "sparse", "module")
+        for t, flag in ("skipped", "--skip-worktree"), ("assumed", "--assume-unchanged"), ("sparse", "--skip-worktree"):
+            fx.git(t, "update-index", flag, ".gitignore")
+            write(fx.p(f"{t}/.gitignore"), "only here\n")
+        os.remove(fx.p("sparse/.gitignore"))  # a sparse checkout leaves files out this way
+        # a commit in a submodule that is not checked out any more
+        fx.git("module", "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+        fx.git("module", "commit", "-q", "-m", "b")
+        fx.git("module/lib", "commit", "-q", "--allow-empty", "-m", "only here")
+        fx.git("module", "submodule", "--quiet", "deinit", "-f", "lib")
+        for args in ["delete", *trees], ["delete-all", "-y", "--force"]:
+            j, code = fx.json(*args, "-p", "worktrees")
+            self.assertEqual(code, 1)
+            self.assertFalse(any(p != fx.p("sparse") for p in paths(j["deleted"])), args)
+            why = {os.path.basename(r["path"]): r["reason"] for r in j["refused"]}
+            for t in "skipped", "assumed":
+                self.assertIn("1 file that git was told not to look at", why[t])
+            self.assertIn("the repository of a submodule", why["module"])
+        self.assertEqual([exists(t) for t in trees], [True, True, False, True])
+
+    def test_delete_all_never_takes_unsaved_work(self):
+        fx = self.fx("wt-delete-all")
+        saved, unsaved = self.repository(fx, "saved", "unsaved")
+        around = fx.project("a")
+        fx.file(f"{around}/big.js", 60_000)
+        inside = f"{around}/pkg0/tree"  # would go along with node_modules
+        fx.git("main", "worktree", "add", "-q", inside)
+        for d in unsaved, inside:
+            fx.file(f"{d}/idea.txt")
+        inner = [os.path.dirname(fx.file(f"{d}/node_modules/x.js", 50_000)) for d in (saved, unsaved)]
+        args = "delete-all", "-p", "node,worktrees", "--force"
+        # `inside` is left out by the filter, and still keeps what is around it
+        dry, _ = fx.json(*args, "--dry-run", "--min-size", "45KB")
+        self.assertEqual(paths(dry["refused"]), sorted([unsaved, around]))
+        dry, _ = fx.json(*args, "--dry-run")
+        self.assertEqual(paths(dry["would_delete"]), sorted([saved, *inner]))
+        self.assertTrue(exists(inner[0]))
+        j, code = fx.json(*args, "-y")
+        self.assertEqual(code, 1)  # something was kept
+        self.assertEqual(paths(j["deleted"]), paths(dry["would_delete"]))
+        self.assertEqual(dry["would_free_bytes"], j["freed_bytes"])  # nothing is counted twice
+        self.assertEqual(paths(j["refused"]), sorted([unsaved, inside, around]))
+        self.assertTrue(exists(around))
+        self.assertFalse(exists(saved))
+        for d in unsaved, inside:
+            self.assertTrue(exists(f"{d}/idea.txt"), d)
+
+    def test_a_build_folder_with_work_in_it_is_kept(self):
+        fx = self.fx("wt-inside")
+        build = fx.dir("proj/build")
+        fx.file("proj/build.gradle")
+        fx.file("proj/build/out.bin")
+        inside, = self.repository(fx, "proj/build/deep/tree")
+        idea = fx.file("proj/build/deep/tree/idea.txt")
+        args = "-p", "java"
+        everything = "delete-all", "-y", "--force"
+
+        def kept(*command, why, key="refused", p=args):
+            j, code = fx.json(*command, *p)
+            self.assertEqual((code, paths(j[key])), (1, [build]), command)
+            self.assertIn(why, j[key][0]["reason" if key == "refused" else "error"])
+            self.assertTrue(exists(idea))
+
+        for state in "with unsaved work", "locked":
+            # the repository is outside the folder that is searched, or known to the scan
+            for where in fx.p("proj"), fx.work:
+                for _ in range(2):  # the second time with an index
+                    kept(*everything, where, why=state)
+                    kept(*everything, where, "--dry-run", why=state)
+            for more in ["-E", "tree"], ["-E", "deep"], ["--no-size"], ["--no-cache"]:
+                kept(*everything, *more, why=state)
+            kept("delete", build, why=state)
+            kept("delete", build, "--dry-run", why=state)
+            j, code = fx.json(*everything, "-p", "java,worktrees")
+            self.assertEqual(code, 1)
+            self.assertIn(build, paths(j["refused"]))
+            t = Term(fx, *args)
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("Project last changed")
+            t.press(" ")
+            t.wait_for("1 failed: holds a worktree")
+            t.press("q")
+            t.wait()
+            self.assertTrue(exists(idea))
+            if state != "locked":
+                fx.git("main", "worktree", "lock", inside)
+        # whoever names it may lose it
+        j, code = fx.json("delete", "--force", build)
+        self.assertEqual((code, paths(j["deleted"])), (0, [build]))
+        # saved work goes along
+        fx.git("main", "worktree", "unlock", inside)
+        fx.git("main", "worktree", "prune")
+        fx.git("main", "worktree", "add", "-q", inside, "tree")
+        j, code = fx.json(*everything, *args)
+        self.assertEqual((code, paths(j["deleted"])), (0, [build]))
+
+    def other_repository(self, fx, at=None):
+        """A repository that is not around the projects, and that no scan of them finds, unless `at` says so."""
+        other = fx.dir(at or f"{fx.root}/other")
+        fx.git(other, "init", "-q")
+        fx.git(other, "commit", "-q", "--allow-empty", "-m", "a")
+        return other
+
+    def test_a_worktree_with_work_in_its_build_folders_is_kept(self):
+        fx = self.fx("wt-in-wt")
+        w, = self.repository(fx, "w")
+        other = self.other_repository(fx)
+        fx.file("w/node_modules/p/x.js")
+        inner = fx.p("w/node_modules/deep/t")
+        fx.git(other, "worktree", "add", "-q", inner)
+        idea = fx.file(f"{inner}/idea.txt")
+        for state in "1 file not committed", "locked":
+            for p in "worktrees", "node,worktrees":
+                r = [r for r in fx.json("scan", "-p", p)[0]["results"] if r["path"] == w]
+                self.assertIn("in a worktree inside: node_modules/deep/t (", r[0]["unsaved"])
+                for args in ["delete-all", "-y"], ["delete-all", "-y", "--force"], ["delete", w]:
+                    for more in [], ["--dry-run"]:
+                        j, code = fx.json(*args, "-p", p, *more)
+                        self.assertEqual((code, j["deleted"], j["would_delete"]), (1, [], []), (args, p))
+                        why = {r["path"]: r["reason"] for r in j["refused"]}
+                        self.assertIn(state, why[w])
+                        self.assertIn("node_modules/deep/t", why[w])
+            t = Term(fx, "-p", "worktrees")
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("Unsaved work: in a worktree inside")
+            self.assertFalse(t.shows("all work is saved"))
+            t.press(" ")
+            t.wait_for("y delete")
+            t.press("nq")
+            t.wait()
+            self.assertTrue(exists(idea))
+            if state != "locked":
+                fx.git(other, "worktree", "lock", inner)
+        # work that is saved goes along
+        fx.git(other, "worktree", "unlock", inner)
+        os.remove(idea)
+        self.assertEqual(paths(fx.json("delete", w, "-p", "worktrees", "--dry-run")[0]["would_delete"]), [w])
+        j, code = fx.json("delete-all", "-y", "-p", "node,worktrees")
+        self.assertEqual((code, exists(w)), (0, False), j)
+
+    def test_force_and_a_path_take_a_worktree_with_work_inside(self):
+        fx = self.fx("wt-in-wt-force")
+        w, = self.repository(fx, "w")
+        inner = fx.p("w/node_modules/t")
+        fx.git(self.other_repository(fx), "worktree", "add", "-q", inner)
+        fx.file(f"{inner}/idea.txt")
+        j, code = fx.json("delete", "--force", "-p", "worktrees", w)
+        self.assertEqual((code, paths(j["deleted"])), (0, [w]))
+
+    def two_inside(self, name):
+        """A worktree with work, and in its build folders worktrees `a`, with work, and `b`, without."""
+        fx = self.fx(name)
+        w, = self.repository(fx, "w")
+        other = self.other_repository(fx, "other")
+        for inner in "a", "b":
+            fx.git(other, "worktree", "add", "-q", fx.p(f"w/node_modules/{inner}"))
+        fx.file("w/mine.txt")
+        fx.file("w/node_modules/a/idea.txt")
+        return fx, w
+
+    def test_every_worktree_inside_is_named_with_what_it_would_lose(self):
+        fx, w = self.two_inside("wt-two-named")
+        fx.file("w/node_modules/b/one.txt")
+        fx.file("w/node_modules/b/two.txt")
+        r = {r["path"]: r["unsaved"] for r in fx.json("scan", "-p", "worktrees")[0]["results"]}
+        self.assertTrue(r[w].endswith("1 file not committed, and in 2 worktrees inside: "
+                                      "node_modules/a (1 file not committed), node_modules/b (2 files not committed)"), r[w])
+
+    def test_a_yes_does_not_cover_work_that_came_later(self):
+        for late in "b/late.txt", "a/late.txt":  # in the other one, and more in the same one
+            fx, w = self.two_inside("wt-late")
+            t = Term(fx, "-p", "worktrees", "-s", "path")
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("Unsaved work")
+            t.press(" ")
+            t.wait_for("Unsaved work: 1 file not committed, and in a worktree inside: node_modules/a")
+            late = fx.file(f"w/node_modules/{late}")
+            t.press("y")
+            t.wait_for("1 failed: kept, it has unsaved work now")
+            t.press("q")
+            t.wait()
+            self.assertTrue(exists(late) and exists(fx.p("w/node_modules/a/idea.txt")))
+
+    def test_a_worktree_goes_after_the_one_inside_it(self):
+        for args in ("worktrees", "w", "w/node_modules/a"), ("node,worktrees", "w", "w/node_modules"):
+            fx, w = self.two_inside("wt-inner-first")
+            j, code = fx.json("delete", "--force", "-p", args[0], *map(fx.p, args[1:]))
+            self.assertEqual((code, j["failed"], exists(w)), (0, [], False), args)
+        fx, w = self.two_inside("wt-inner-first")
+        t = Term(fx, "-p", "worktrees", "-s", "path")
+        t.wait_for("scanned in")
+        t.press("\rm")
+        t.wait_for("Unsaved work")
+        for keys, gone in ("j y", "w/node_modules/a"), ("k y", "w"):  # w's question had the work in `a` too
+            self.assertTrue(exists(w))
+            t.press(keys)
+            wait_until(lambda: not exists(fx.p(gone)))
+        t.press("q")
+        self.assertEqual(t.wait(), 0)
+        self.assertFalse(exists(w))
+
+    def test_what_was_refused_keeps_what_is_around_it(self):
+        fx = self.fx("wt-refused")
+        self.repository(fx)
+        w = f"{fx.home}/.agents/w"
+        fx.git("main", "worktree", "add", "-q", w)
+        inner = os.path.dirname(fx.file(f"{w}/node_modules/x.js"))
+        both = "delete-all", "-y", fx.home, "-p", "node,worktrees", "--include-sensitive"
+        for args in both, ("delete", "-p", "node,worktrees", w, inner):
+            for more in [], ["--dry-run"]:
+                j, code = fx.json(*args, *more)
+                self.assertEqual((code, j["deleted"], j["would_delete"]), (1, [], []), args)
+                why = {r["path"]: r["reason"] for r in j["refused"]}
+                self.assertIn("risky location", why[inner])
+                self.assertEqual(why[w], f"holds a folder that was refused: {inner}")
+        self.assertTrue(exists(f"{inner}/x.js"))
+        # what is not there keeps nothing, and an agreement holds for both
+        j, _ = fx.json("delete", "-p", "node,worktrees", "--dry-run", w, f"{w}/gone/node_modules")
+        self.assertEqual(paths(j["would_delete"]), [w])
+        j, code = fx.json(*both, "--force")
+        self.assertEqual((code, paths(j["deleted"])), (0, [w, inner]))
+
+    def test_a_folder_that_failed_in_the_tui_keeps_what_is_around_it(self):
+        for gone in False, True:  # but no longer than it is there
+            fx = self.fx("tui-failed")
+            w, = self.repository(fx, "w")
+            inner = os.path.dirname(fx.file("w/node_modules/x.js"))
+            t = Term(fx, "-p", "node,worktrees", "-s", "path")
+            t.wait_for("scanned in")
+            t.press("\rm")
+            t.wait_for("all work is saved")
+            os.rename(inner, fx.p("moved"))
+            os.symlink(fx.p("moved"), inner)
+            t.press("j ")
+            t.wait_for("is a symlink")
+            t.press("k")
+            t.wait_for("Kept: node_modules in it failed")
+            if gone:
+                os.remove(inner)
+            t.press(" ")
+            if gone:
+                wait_gone(w)
+            else:
+                t.wait_for("holds a folder that was not deleted")
+            t.press("q")
+            t.wait()
+            self.assertEqual(exists(w), not gone)
+
+    def test_a_worktree_in_a_folder_that_cannot_be_read_keeps_the_build_folder(self):
+        fx = self.fx("wt-closed")
+        build = fx.dir("proj/build")
+        fx.file("proj/build.gradle")
+        closed = os.path.dirname(self.repository(fx, "proj/build/closed/tree")[0])
+        idea = fx.file(f"{closed}/tree/idea.txt")
+        os.chmod(closed, 0)
+        try:
+            if os.access(closed, os.R_OK):
+                self.skipTest("root can read everything")
+            for args in ["delete-all", "-y"], ["delete-all", "-y", "--force", "--no-size"]:
+                j, code = fx.json(*args, "-p", "java")
+                self.assertEqual((code, paths(j["refused"])), (1, [build]), args)
+                self.assertIn(f"git cannot check: {closed}/tree", j["refused"][0]["reason"])
+        finally:
+            os.chmod(closed, 0o755)
+        self.assertTrue(exists(idea))
+        # one that is gone keeps nothing
+        shutil.rmtree(f"{closed}/tree")
+        j, code = fx.json("delete-all", "-y", "-p", "java")
+        self.assertEqual((code, paths(j["deleted"])), (0, [build]))
+
+    def test_the_size_cache_hides_no_worktree_in_a_scope(self):
+        fx = self.fx("wt-scope")
+        modules = fx.project("a")
+        fx.file("a/node_modules/@me/lib/x.js")
+        for _ in range(2):
+            fx.json("scan", "--no-index")
+        inner = fx.p("a/node_modules/@me/tree")
+        fx.git(self.other_repository(fx), "worktree", "add", "-q", inner)
+        fx.file(f"{inner}/idea.txt")
+        for args in ["delete-all", "-y", "--no-index"], ["delete", modules], ["delete-all", "-y"], ["delete-all", "-y"]:
+            j, code = fx.json(*args)
+            self.assertEqual((code, paths(j["refused"])), (1, [modules]), args)
+
+    def test_a_size_from_purgeon_is_not_taken(self):
+        # It would not say whether there is a worktree in the folder.
+        fx = self.fx("cache-purgeon")
+        modules = fx.project("a")
+
+        def stamp(h, path):
+            st = os.lstat(path)
+            for v in (st.st_mtime_ns // 10**9 << 32) ^ (st.st_mtime_ns % 10**9), st.st_size:
+                h = (h ^ v) * 0x100_0000_01B3 % 2**64
+            return h
+
+        theirs = stamp((stamp(0xCBF2_9CE4_8422_2325, modules) ^ 1) * 0x100_0000_01B3 % 2**64, f"{modules}/.package-lock.json")
+        os.makedirs(f"{fx.cache}/purgeon")
+        write(f"{fx.cache}/purgeon/sizes.tsv", f"{theirs}\t1\t{modules}\n")
+        j, _ = fx.json("scan")
+        self.number(j["total_bytes"], du_files(modules))
+
+    def test_the_size_cache_hides_no_worktree(self):
+        fx = self.fx("wt-cached")
+        modules = fx.project("a")
+        self.repository(fx, "a/node_modules/pkg0/lib/tree")
+        idea = fx.file("a/node_modules/pkg0/lib/tree/idea.txt")
+        for extra in [], ["--no-index"]:
+            for _ in range(3):  # what one run remembers must not mislead the next
+                fx.json("scan", fx.p("a"), *extra)
+                j, _ = fx.json("delete-all", "-y", fx.p("a"), *extra)
+                self.assertEqual(paths(j["refused"]), [modules], extra)
+                j, _ = fx.json("delete", modules, *extra)
+                self.assertEqual(paths(j["refused"]), [modules], extra)
+        self.assertTrue(exists(idea))
+
+    def when_git_looks(self, fx, tree, nth, does):
+        """An environment where this happens right before git is asked for the nth time about `tree`."""
+        git = f"{fx.root}/bin/git"
+        fx.file(git)
+        count = f"{fx.root}/count"
+        write(git, f"""#!/bin/sh
+case "$*" in *"{tree}"*status*) echo >> "{count}"; [ $(wc -l < "{count}") -eq {nth} ] && {does};; esac
+exec "{shutil.which("git")}" "$@"
+""")
+        os.chmod(git, 0o755)
+        return {"PATH": f"{fx.root}/bin:{os.environ['PATH']}"}
+
+    def test_work_that_appears_before_a_delete_in_place_is_kept(self):
+        fx = self.fx("wt-in-place")
+        big = fx.project("big", 5, 20)
+        tree, = self.repository(fx, "tree")
+        write(f"{fx.root}/not-a-dir", "x")
+        # the scan looks, then the last check, and then the one right before it is deleted in place
+        env = self.when_git_looks(fx, tree, 3, f'echo x > "{tree}/idea.txt"')
+        j, code = fx.json("delete-all", "-y", "-p", "node,worktrees", env={**env, "XDG_CACHE_HOME": f"{fx.root}/not-a-dir"})
+        self.assertTrue(exists(f"{tree}/idea.txt"))
+        self.assertEqual((code, paths(j["deleted"])), (1, [big]))
+        self.assertIn("it has unsaved work now", j["failed"][0]["error"])
+
+    def test_a_store_that_gets_links_during_a_delete_is_kept(self):
+        fx = self.fx("store-links")
+        store = self.store(fx, ".pnpm-store")
+        tree, = self.repository(fx, "main/build/tree")
+        fx.file("main/build.gradle")
+        build = fx.p("main/build")
+        # git is asked about the second folder: after the store was checked, before it is measured.
+        # Then comes a `pnpm add -g`.
+        env = self.when_git_looks(fx, tree, 1, f'mkdir -p "{store}/v11/links/tool"')
+        j, code = fx.json("delete", store, build, "-t", ".pnpm-store,build", env=env)
+        self.assertEqual((code, paths(j["deleted"]), paths(j["refused"])), (1, [build], [store]), j)
+        self.assertIn("risky location", j["refused"][0]["reason"])
+        self.assertTrue(exists(store))
+        j, code = fx.json("delete", store, "--force")
+        self.assertEqual((code, exists(store)), (0, False))
+
+    def test_work_that_appears_during_a_delete_all_is_kept(self):
+        for nth in 2, 3:
+            fx = self.fx(f"wt-race-{nth}")
+            fx.file("proj/build.gradle")
+            fx.file("proj/build/out.bin")
+            tree, = self.repository(fx, "proj/build/tree")
+            env = self.when_git_looks(fx, tree, nth, f'echo x > "{tree}/idea.txt"')
+            j, code = fx.json("delete-all", "-y", "-p", "java,worktrees", env=env)
+            self.assertTrue(exists(f"{tree}/idea.txt"), nth)
+            self.assertEqual((code, j["deleted"]), (1, []), nth)
+
+    def test_a_store_that_gets_links_after_the_scan_is_kept(self):
+        fx = self.fx("tui-store")
+        store = self.store(fx, ".pnpm-store")
+        t = Term(fx, fx.home, "-t", ".pnpm-store")
+        t.wait_for("scanned in")
+        t.press("m")
+        t.wait_for("Project last changed")
+        fx.dir(f"{store}/v11/links/@/tool")  # `pnpm add -g` meanwhile
+        t.press(" ")
+        t.wait_for("1 failed: apps may need it now")
+        t.press("q")
+        t.wait()
+        self.assertTrue(exists(store))
+
+    def test_worktrees_that_apps_need_are_risky(self):
+        fx = self.fx("wt-risky")
+        self.repository(fx)
+        trees = [f"{fx.home}/{p}" for p in (".agents/w1", ".config/w2")]
+        for t in trees:
+            fx.git("main", "worktree", "add", "-q", t)
+        free, risky = trees
+        j, code = fx.json("delete", "-p", "worktrees", "--dry-run", *trees)
+        self.assertEqual((code, paths(j["would_delete"]), paths(j["refused"])), (1, [free], [risky]))
+        self.assertIn("risky location", j["refused"][0]["reason"])
+
     def test_delete_removes_exactly_the_given_folder(self):
         fx = self.fx("del")
         a = fx.project("a", 3, 3)
@@ -284,6 +989,7 @@ class Cli(Case):
         self.assertTrue(exists(b) and exists(fx.p("a/package.json")))
         self.number(j["freed_bytes"], size)
         self.assertEqual(paths(j["deleted"]), [a])
+        self.assertIsNone(j["deleted"][0]["age_days"])  # the project is not searched
 
     def test_delete_accepts_relative_paths(self):
         fx = self.fx("rel")
@@ -906,6 +1612,137 @@ echo closed >> '{log}'
             self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")), "sibling trash not removed")
             self.assertEqual(os.listdir(f"{cache}/purgeon/trashes"), [], "still remembered")
 
+    def other_disk(self, name):
+        """A fixture whose folder `disk` is on another disk than the cache."""
+        fx = self.fx(name)
+        if MACOS:
+            self.disk(fx, "disk", "APFS")
+        else:
+            fx.dir("disk")
+            there = self.fx(f"{name}-cache", parent="/dev/shm")
+            fx.cache, fx.trash, fx.trashes = there.cache, there.trash, there.trashes
+            fx.env["XDG_CACHE_HOME"] = fx.cache
+        return fx
+
+    def nothing_left(self, fx):
+        """No trash folder on the other disk, and none remembered."""
+        def left():
+            return [f for f in listing(fx.p("disk")) if ".purgeon-trash" in f] + os.listdir(fx.trashes)
+        self.assertTrue(wait_until(lambda: not left()), left())
+
+    @needs_other_disk
+    def test_a_worktree_on_another_disk_goes_with_its_build_folders(self):
+        fx = self.other_disk("other-disk-wt")
+        self.repository(fx)
+        other = self.other_repository(fx, "other")
+        trees = {"disk/a": "main", "disk/a/node_modules/in": other, "disk/b": "main"}
+        folders = "disk/a/node_modules", "disk/a/sub/node_modules", "disk/b/node_modules"
+        for command in ("delete-all", "-y"), ("delete", *map(fx.p, [*trees, *folders])):
+            for mode in MODES:
+                for w, repo in trees.items():
+                    fx.git(repo, "worktree", "add", "-q", "--detach", fx.p(w))
+                for f in folders:
+                    fx.file(f"{f}/p/x.js", 5000)
+                j, code = fx.json(*command, "-p", "node,worktrees", *mode)
+                self.assertEqual((code, j["failed"], len(j["deleted"])), (0, [], 6), (command, mode))
+                self.assertIs(j["background"], bool(mode))  # moved, not deleted in place
+                self.assertFalse(exists(fx.p("disk/a")) or exists(fx.p("disk/b")))
+                self.nothing_left(fx)
+
+    @needs_other_disk
+    def test_a_folder_on_another_disk_goes_with_the_one_around_it(self):
+        fx = self.other_disk("other-disk-in")
+        for mode in MODES:
+            inner = fx.project("disk/a/b")
+            j, code = fx.json("delete", "--force", inner, fx.p("disk/a"), *mode)
+            self.assertEqual((code, j["failed"], len(j["deleted"])), (0, [], 2), mode)
+            self.assertIs(j["background"], bool(mode))
+            self.nothing_left(fx)
+
+    @needs_other_disk
+    def test_a_worktree_goes_while_the_space_of_its_build_folder_is_being_freed(self):
+        def attempt():
+            fx = self.other_disk("other-disk-kill")
+            w, = self.repository(fx, "disk/w")
+            for i in range(2000):
+                fx.file(f"disk/w/node_modules/p{i % 40}/{i}.js")
+            child = fx.start("delete", f"{w}/node_modules", "--no-size", "-j", "1")
+            self.assertTrue(wait_gone(f"{w}/node_modules"))
+            child.kill()
+            child.wait()
+            if not os.listdir(fx.trashes):
+                return False
+            # this finishes the other one in the background
+            j, code = fx.json("delete", "-p", "worktrees", w)
+            self.assertEqual((code, j["refused"], j["failed"]), (0, [], []))
+            self.assertFalse(exists(w))
+            self.nothing_left(fx)
+            return True
+
+        self.in_time(attempt)
+
+    @needs_other_disk
+    def test_a_trash_that_cannot_be_next_to_the_worktree_is_next_to_the_folder(self):
+        fx = self.other_disk("other-disk-closed")
+        self.repository(fx, "disk/closed/w", "disk/theirs/v")
+        theirs = fx.dir("disk/theirs/.purgeon-trash")
+        fx.file("disk/theirs/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("disk/theirs/.purgeon-trash/1-0/x.js", 5)
+        # one where nothing can be made, and one with a trash folder that belongs to somebody else
+        for closed, w in (fx.p("disk/closed"), "disk/closed/w"), (theirs, "disk/theirs/v"):
+            a = os.path.dirname(fx.file(f"{w}/node_modules/x.js"))
+            os.chmod(closed, 0o555)
+            try:
+                if os.access(closed, os.W_OK):
+                    self.skipTest("root can write everywhere")
+                j, code = fx.json("delete", "--background", a)
+                self.assertEqual((code, j["background"], exists(a)), (0, True, False), w)
+                self.assertTrue(wait_gone(fx.p(f"{w}/.purgeon-trash")), w)
+                self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+            finally:
+                os.chmod(closed, 0o755)
+        self.assertTrue(exists(f"{theirs}/1-0/x.js"))
+
+    def test_a_folder_that_only_has_the_name_of_a_trash_is_left_alone(self):
+        fx = self.fx("no-marker")
+        mine = os.path.join(fx.trash, "mine.txt")
+        os.makedirs(fx.trash)
+        write(mine, "x")
+        # the one in the cache folder: another is made next to the project
+        a = fx.project("a")
+        j, code = fx.json("delete", "--background", a)
+        self.assertEqual((code, j["background"], exists(a)), (0, True, False))
+        self.assertFalse(exists(f"{fx.trash}/.purgeon-trash"), "marked: all of it will be deleted")
+        self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")))
+        self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+        # that one as well: deleted in place
+        a = fx.project("a")
+        notes = fx.file("a/.purgeon-trash/notes/a.txt")
+        j, code = fx.json("delete", "--background", a)
+        self.assertEqual((code, j["background"], exists(a)), (0, False, False))
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertEqual((listing(fx.trash), listing(fx.p("a/.purgeon-trash"))), (["mine.txt"], ["notes", "notes/a.txt"]))
+        self.assertTrue(exists(mine) and exists(notes))
+        # an empty one is used: a crash may have come before the marker
+        os.remove(mine)
+        write(f"{fx.trash}/._.purgeon-trash", "macOS makes these on some disks")
+        a = fx.project("a")
+        self.assertEqual(fx.json("delete", "--background", a)[0]["background"], True)
+        self.assertTrue(wait_until(lambda: listing(fx.trash) == ["._.purgeon-trash", ".purgeon-trash"]), listing(fx.trash))
+        os.remove(f"{fx.trash}/._.purgeon-trash")  # or the fixture waits for it
+
+    @needs_other_disk
+    def test_a_folder_with_the_name_of_a_trash_next_to_a_worktree_is_left_alone(self):
+        fx = self.other_disk("other-disk-no-marker")
+        w, = self.repository(fx, "disk/w")
+        mine = fx.file("disk/.purgeon-trash/mine.txt")
+        fx.file("disk/w/node_modules/x.js")
+        j, code = fx.json("delete", "--background", f"{w}/node_modules")
+        self.assertEqual((code, j["background"], exists(f"{w}/node_modules")), (0, True, False))
+        self.assertTrue(wait_gone(f"{w}/.purgeon-trash"))
+        self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+        self.assertEqual((read(mine), os.listdir(os.path.dirname(mine))), (b"xx", ["mine.txt"]))
+
     def test_leftovers_next_to_a_project_are_resumed_too(self):
         fx = self.fx("resume-sibling")
         keep = self.fx("resume-sibling-keep")
@@ -922,13 +1759,39 @@ echo closed >> '{log}'
         write(f"{fx.trashes}/2", fx.p("b/node_modules"))
         # … one that is gone is forgotten, one on a disk that is not mounted is kept
         write(f"{fx.trashes}/3", fx.p("b/.purgeon-trash"))
+        os.rmdir(fx.dir("b/.purgeon-trash"))
         write(f"{fx.trashes}/4", fx.p("unmounted/c/.purgeon-trash"))
+        # (its folder is as it was before, so nobody has removed the trash from it)
+        os.utime(fx.dir("mount-point"), (1_600_000_000, 1_600_000_000))
+        write(f"{fx.trashes}/5", fx.p("mount-point/.purgeon-trash"))
         self.assertEqual(fx.run("scan").returncode, 0)
         self.assertTrue(wait_gone(t), "leftovers not resumed")
         self.assertEqual(len(read(precious)), 100)
         self.assertTrue(exists(fx.p("b/node_modules/x.js")))
         self.assertFalse(exists(f"{fx.trashes}/3"))
-        self.assertTrue(exists(f"{fx.trashes}/4"))
+        self.assertTrue(exists(f"{fx.trashes}/4") and exists(f"{fx.trashes}/5"))
+
+    @unittest.skipUnless(MACOS, "needs hdiutil (macOS)")
+    def test_a_trash_at_the_root_of_a_disk_is_remembered_while_it_is_not_mounted(self):
+        fx = self.fx("unmounted")
+        disk = self.disk(fx, "disk", "APFS")
+        t = fx.dir("disk/.purgeon-trash")
+        fx.file("disk/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("disk/.purgeon-trash/111-0/lib/x.js", 5000)
+        os.makedirs(fx.trashes)
+        write(f"{fx.trashes}/1", t)
+        disk.detach()
+        self.assertEqual((os.listdir(disk.at), fx.run("scan", fx.home).returncode), ([], 0))
+        self.assertTrue(exists(f"{fx.trashes}/1"), "forgotten")
+        disk.attach()
+        self.assertEqual(fx.run("scan", fx.home).returncode, 0)
+        self.assertTrue(wait_gone(t), "not finished")
+        # one that somebody removes is forgotten, also when that leaves an empty folder
+        t = fx.dir("disk/a/.purgeon-trash")
+        write(f"{fx.trashes}/1", t)
+        os.rmdir(t)
+        self.assertEqual(fx.run("scan", fx.home).returncode, 0)
+        self.assertEqual(os.listdir(fx.trashes), [])
 
     def test_an_earlier_failure_to_free_space_is_announced(self):
         fx = self.fx("announce")
@@ -1083,6 +1946,29 @@ echo closed >> '{log}'
         write(f"{a}/.package-lock.json", '{"changed":true}')
         j, _ = fx.json("scan", "-t", "node_modules")
         self.number(j["total_bytes"], du_files(a))
+
+    def test_a_folder_that_grows_without_an_install_is_measured_again(self):
+        fx = self.fx("cache-grows")
+        nm = fx.project("a")
+        fx.file("a/node_modules/.cache/babel/deep/1", 10)
+        fx.file("a/package-lock.json", 10)
+        fx.file("a/.next/server/page.js", 10)
+        next_ = fx.p("a/.next")
+
+        def scan():
+            j, _ = fx.json("scan", "--no-index", "--min-size", "10MB")
+            self.number(j["count"], len(j["results"]))
+            return paths(j["results"])
+
+        self.assertEqual(scan(), [])
+        fx.file("a/.next/server/big.js", 11 << 20)
+        self.assertEqual(scan(), [next_])
+        # the times of .cache and .cache/babel do not change
+        fx.file("a/node_modules/.cache/babel/deep/2", 11 << 20)
+        self.assertEqual(scan(), [next_, nm])
+        for p in (nm, next_):
+            j, _ = fx.json("delete", p, "--dry-run")
+            self.assertGreater(j["would_free_bytes"], 11 << 20)
 
     def test_cache_ignores_folders_without_lockfiles(self):
         fx = self.fx("nocache")

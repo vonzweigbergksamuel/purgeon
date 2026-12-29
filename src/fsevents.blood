@@ -14,6 +14,8 @@ pub const UNMOUNT: u32 = 0x80
 pub const CREATED: u32 = 0x100
 pub const REMOVED: u32 = 0x200
 pub const RENAMED: u32 = 0x800
+/// The owner, the mode or the access list was changed.
+pub const PERMISSIONS: u32 = 0x4000
 pub const IS_DIR: u32 = 0x20000
 
 /// Everything on the data volume also has a path without this prefix, and the journal may use either.

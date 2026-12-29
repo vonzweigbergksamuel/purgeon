@@ -1,8 +1,36 @@
 /// Folders that apps may need.
 namespace varney
 
-/// The sensitivity rules of npkill 1.0, and three more that say (purgeon). None: no risk.
-pub fn risk_reason(path: str, home: str) -> Option<str> { risk_of(path, home, false) }
+/// Where pnpm keeps its store below the home folder. Those places are off limits for all else, but a
+/// store that nothing links into is only downloads.
+priv const PNPM_STORES: [str; 3] = [LIBRARY_STORE, ".local/share/pnpm/store", ".pnpm-store"]
+priv const LIBRARY_STORE: str = "Library/pnpm/store"
+
+/// Why deleting the folder `path` is a risk: the rules for its place, with the one exception
+/// above. None: no risk.
+pub fn risk_reason(path: [u8], home: str) -> Option<str> needs { std.os.Libc } {
+    if !home.is_empty() {
+        for s in PNPM_STORES { if same(path, join(bytes(home), s)) && is_pnpm_store(path) { return .None } }
+    }
+    place_risk(text(path), home)
+}
+
+/// The sensitivity rules of npkill 1.0, and three more that say (purgeon).
+pub fn place_risk(path: str, home: str) -> Option<str> { risk_of(path, home, false) }
+
+/// The pnpm store in ~/Library, when a scan of `root` should report it. ~/Library itself is not
+/// walked, unless `include_sensitive` is set or the search starts there.
+pub fn library_store(what: Search, root: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let library = bytes(what.home_library)
+    if what.home.is_empty() || what.include_sensitive || !within(library, root) || same(library, root) { return .None }
+    if one_of("Library", what.excludes) || one_of("pnpm", what.excludes) { return .None }
+    let store = join(bytes(what.home), LIBRARY_STORE)
+    let .Some(dir) = parent(store) else { return .None }
+    if !is_folder(library) || !is_folder(dir) || !is_folder(store) || !is_pnpm_store(store) { return .None }
+    let fd = try { std.os.DirFd.open_dir_bytes(dir)? } catch { std.os.Errno { .. } => return .None }
+    defer std.os.DirFd.close_quiet(move fd)
+    if classify(what, fd, "store", store) is .Found { .Some(store) } else { .None }
+}
 
 /// The same for a git worktree. Agents keep those in hidden folders of the home folder, which are
 /// only a risk for folders nobody can check, and a worktree is checked with git. All other rules

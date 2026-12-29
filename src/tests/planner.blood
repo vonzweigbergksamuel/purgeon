@@ -200,6 +200,41 @@ test "a rescan checks the rules of a target again" {
     }
 }
 
+test "a Gemfile two folders up makes a bundle" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = t.what("ruby")?
+        t.file("r/vendor/bundle/ruby/x.rb", 10)?
+        t.file("r/Gemfile", 10)?
+        let plan = t.replayed(what, Map.new<Vec<u8>, Entry>(), [t.ev("r/Gemfile", CREATED | A_FILE)], [])?
+        assert t.names(plan.new_hits) == "r/vendor/bundle"
+        let hits = t.index_of(what)
+        let events = t.remove("r/Gemfile")?
+        assert t.replayed(what, hits, events, [])?.known.is_empty()
+    }
+}
+
+test "a rescan sees that a pnpm store is one, or is linked to" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }
+        let what = t.what("pnpm")?
+        t.file("pnpm/store/v10/index/x", 10)?
+        t.file("pnpm/store/v10/files/ab/x", 10)?
+        let plan = t.replayed(what, Map.new<Vec<u8>, Entry>(), [t.ev("pnpm/store/v10/files", CREATED | IS_DIR)], [])?
+        assert t.names(plan.new_hits) == "pnpm/store"
+        let hits = t.index_of(what)
+        t.file("pnpm/store/v11/links/tool/x", 10)?
+        assert t.replayed(what, hits, t.events_of("pnpm/store/v11", CREATED), [])?.known.is_empty()
+        assert t.full(what).is_empty()
+        let events = t.remove("pnpm/store/v11/links")?
+        assert t.names(t.replayed(what, Map.new<Vec<u8>, Entry>(), events, [])?.new_hits) == "pnpm/store"
+    }
+}
+
 test "a rescan knows what a full walk leaves out" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
@@ -284,6 +319,21 @@ test "a rescan walks what the journal is not sure of" {
     }
 }
 
+priv fn Tree.fresh(t: Tree, all: Vec<Fresh>) -> str {
+    std.text.join(["${text(below(f.path, t.dir))} ${f.newest}" for f in all], " ")
+}
+
+test "only what still holds is known about edited files" {
+    let t = Tree { dir: "/r" }
+    let dirs = ["a/src", "gone/src", "look", "look/x", "new/target/x", "walked", "walked/x", "walked-too"]
+    let known = [Fresh { path: t.b(d), newest: 7 } for d in dirs]
+    let plan = Plan {
+        known: [], resize: [], new_hits: [t.b("new/target")], deep: [t.b("walked")], repos: [], look: [t.b("look")],
+    }
+    let events: Vec<Change> = [t.ev("gone", REMOVED | IS_DIR), t.ev("a/src/x", MODIFIED | A_FILE)]
+    assert t.fresh(still_known(known, plan, events)) == "a/src 7 look/x 7 walked-too 7"
+}
+
 test "the index comes back as it was written" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
@@ -296,11 +346,17 @@ test "the index comes back as it was written" {
         assert leaf(file) is .Some(name) && text(name).starts_with("index-") && within(file, t.b("cache"))
         let stamp = Stamp { uuid: "ABC-123", event_id: 42, mounts: [bytes("/x/disk")] }
         let hits = t.index_of(o.scan.what)
-        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], changed: [t.b("b/src")] }
+        let x = Index { stamp, walked: 1234, root: bytes(t.dir), hits, repos: [t.b("a")], closed: [t.b("c")], nested: [t.b("a/node_modules/w")], changed: [
+            Fresh { path: t.b("a/src"), newest: 98 },
+            // an odd name counts for the folder above, and does not cost the index
+            Fresh { path: t.b("b/src/new\nline"), newest: 99 },
+            Fresh { path: t.b("b/src-2"), newest: 97 },
+            Fresh { path: t.b("b/src"), newest: 96 },
+        ] }
         save_index(file, x)
         let back = got(load_index(file))?
         assert back.stamp == x.stamp && same(back.root, x.root) && back.walked == 1234
-        assert back.repos == x.repos && back.changed == x.changed && back.hits.len() == 4
+        assert back.repos == x.repos && back.closed == x.closed && back.nested == x.nested && t.fresh(back.changed) == "a/src 98 b/src 99 b/src-2 97" && back.hits.len() == 4
         for p in x.hits.keys_view() { assert back.hits.lookup(p) == x.hits.lookup(p) }
     }
 }
@@ -314,22 +370,36 @@ test "changes in a .git folder point at its repository" {
     assert changed_repos(hits, bytes("/r"), [t.ev(n, 0) for n in names]) == want
 }
 
+test "the project of a folder is above what its rule names" {
+    for t in profile_targets("all") {
+        for r in t.rules {
+            let of = if r.inside is .Some(up) { "/p/$up/${t.name}" } else { "/p/${t.name}" }
+            assert project_of(bytes(of)) == .Some(bytes("/p"))
+        }
+    }
+    assert project_of(bytes("/p/bundle")) == .Some(bytes("/p")) && project_of(bytes("/node_modules")) == .Some(bytes("/"))
+}
+
 /// The projects that count as changed lately, after a search from `start`.
 priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys, std.sys.Clock } {
+    let repos: Vec<Vec<u8>> = if start is .Changes(plan) { plan.repos.clone() } else { [] } // as a scan does
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
     std.sync.Sink.release(move to)
     let (projects, changed): (Vec<Vec<u8>>, Vec<Fresh>) = ([], [])
+    let closed: Vec<Vec<u8>> = []
     while events.try_recv() is .Ok(ev) {
         match ev {
             .Found { path, .. } => projects.push(parent(path) ?? []),
             .Changed { path, newest } => changed.push(Fresh { path: path.clone(), newest }),
+            .Repo { path } => repos.push(path.clone()),
+            .Closed { path } => closed.push(path.clone()),
             _ => (),
         }
     }
     std.sync.Channel.release(move events)
-    let ages = Ages.new(move changed)
+    let ages = Ages.new(bytes(t.dir), move changed, repos, closed)
     let since = now_secs() - RECENT_SECS.to_i64()
     let out: Vec<str> = []
     projects.sort_by { a, b => order(a, b) }
@@ -353,7 +423,8 @@ test "an edited source file makes a project young" {
             t.file("$r/.git/logs/HEAD", 1)?
         }
         let what = t.what("node")?
-        what.changed_since = .Some(now_secs() - RECENT_SECS.to_i64())
+        what.times = true
+        what.repos = true
         must("find", [t.dir.clone(), "-exec", "touch", "-h", "-t", "202001010000", "{}", "+"])?
         assert t.young(.Tree(bytes(t.dir)), what).is_empty()
         // Writing to a file leaves the time of its folder alone.
@@ -368,8 +439,50 @@ test "an edited source file makes a project young" {
         let hits = t.index_of(what)
         let known = [Known { path: p.clone(), entry: got(hits.lookup(p))? } for p in hits.keys_view()]
         let look = [t.b(d) for d in ["edited/src/deep", "repo/a/src/deep", "ds/src", "gone"]]
-        assert t.young(.Changes(Plan { known, resize: [], new_hits: [], deep: [], repos: [], look }), what) == want
+        assert t.young(.Changes(Plan { known, resize: [], new_hits: [], deep: [], repos: [t.b("repo"), t.b("commit")], look }), what) == want
     }
+}
+
+test "nothing is known about a folder whose permissions were changed" {
+    provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let t = Tree { dir: std.os.physical_path(tmp.path())? }.base("tree")?
+        t.project("a/src/inner", 1)?
+        t.file("b/src/x.js", 1)?
+        let what = t.what("node")?
+        what.times = true
+        let hits = t.index_of(what)
+        // Files in it were edited, but these are the only events that a user who may not reach them gets.
+        let chmod = IS_DIR | PERMISSIONS
+        let events: Vec<Change> = [t.ev("b/src", chmod), t.ev("a", chmod), t.ev("a/src", chmod), t.ev("c/inner/node_modules/pkg0", chmod)]
+        let plan = t.replayed(what, hits, events, [])?
+        assert t.names(plan.deep) == "a b/src" && t.names(plan.resize) == "c/inner/node_modules" && plan.known.len() == 2
+        let known = [Fresh { path: t.b(d), newest: 7 } for d in ["a/src", "b", "b/src", "b/src/deep"]]
+        assert t.fresh(still_known(known, plan, events)) == "b 7"
+        // a file says so itself, and for the root it is a full walk
+        assert t.replayed(what, hits, [t.ev("b/src/x.js", A_FILE | PERMISSIONS)], [])?.deep.is_empty()
+        assert plan_from(what, bytes(t.dir), hits.clone(), [Change { path: bytes(t.dir), flags: chmod }], []) is .None
+
+        must("chmod", ["000", t.p("a"), t.p("b/src")])?
+        let root = !paths_in(t.b("b/src")).is_empty() // root may read everything
+        let closed = t.closed_in(.Changes(t.replayed(what, hits, events, [])?), what)
+        must("chmod", ["755", t.p("a"), t.p("b/src")])?
+        assert root || closed == ["a", "b/src"]
+    }
+}
+
+/// The folders that a search from `start` cannot read.
+priv fn Tree.closed_in(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.tasks.Tasks, std.os.Libc, BulkSys } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
+    let to = events.sink()
+    search(start, what, Map.new<Vec<u8>, Size>(), 2, to)
+    std.sync.Sink.release(move to)
+    let out: Vec<Vec<u8>> = []
+    while events.try_recv() is .Ok(ev) { if ev is .Closed { path } { out.push(path.clone()) } }
+    std.sync.Channel.release(move events)
+    out.sort_by { a, b => order(a, b) }
+    [text(below(p, t.dir)) for p in out]
 }
 
 test "only folders that a scan gets into count" {

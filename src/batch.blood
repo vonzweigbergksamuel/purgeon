@@ -1,15 +1,28 @@
 /// The modes without a TUI: `scan`, `delete` and `delete-all`.
 namespace varney
 
-pub struct Collected { hits: Vec<Hit>, took_ms: u64, seen: u64, index: str }
+pub struct Collected {
+    hits: Vec<Hit>,
+    /// folders with a `.git` in them
+    repos: Vec<Vec<u8>>,
+    /// git worktrees seen while measuring
+    nested: Vec<Vec<u8>>,
+    took_ms: u64,
+    seen: u64,
+    index: str,
+}
+
+/// A result while the scan runs, and its size-cache signature.
+priv struct FoundHit { hit: Hit, sig: u64 }
 
 /// Closed output is not a reason to stop: the work goes on. False: it could not be written.
 priv fn say(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(bytes)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Run a search to completion and return every hit that passes the filters, sorted and limited.
-/// With `--ndjson`, also write each hit as soon as its size is known.
+/// Run a search to completion and return every hit that passes the filters, sorted and limited. They
+/// can only be told at the end: until then, nobody knows whether a project has a newer file. With
+/// `--ndjson`, also write them.
 pub fn collect_all(o: Options) -> Collected
     needs {
         std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
@@ -18,21 +31,30 @@ pub fn collect_all(o: Options) -> Collected
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
     let scan = start_scan(o.scan, to)
-    let now = now_secs()
-    let measured: Vec<Measured> = []
-    let c = Collected { hits: [], took_ms: 0, seen: 0, index: "off" }
+    let found = Map.new<u64, FoundHit>()
+    let c = Collected { hits: [], repos: [], nested: [], took_ms: 0, seen: 0, index: "off" }
     while true {
         match try { events.recv()? } catch { std.sync.ChannelClosed { .. } => break } {
             .Index { how } => { c.index = how.clone() },
-            .Found { .. } => { c.seen += 1 },
-            .Known { id: _, path, sig, bytes, mtime } => {
-                measured.push(Measured { path: path.clone(), size: Size { sig, bytes } })
-                let hit = Hit { path: path.clone(), bytes, mtime, risk: risk_reason(text(path), o.home) }
-                if !o.passes(bytes, mtime, now) { continue }
-                if hit.risk is .Some(_) && !o.scan.what.include_sensitive { continue }
-                if o.format is .Ndjson { stream(hit, o.npkill, now) }
-                c.hits.push(move hit)
+            .Found { id, path, sig, risk } => found.insert(id, FoundHit { hit: Hit { path: path.clone(), bytes: 0, mtime: .None, risk, tree: .None }, sig }),
+            .Worktree { id, tree } => {
+                let risk = worktree_risk(text(tree.path), o.scan.what.home)
+                // Until git has said something else, it may lose anything.
+                let of = HitTree { branch: tree.branch.clone(), unsaved: [Loss.of("not checked")] }
+                found.insert(id, FoundHit { hit: Hit { path: tree.path.clone(), bytes: 0, mtime: tree.mtime, risk, tree: .Some(of) }, sig: 0 })
             },
+            .Checked { id, work } => {
+                let .Some(f) = found.lookup(id) else { continue }
+                let .Some(of) = f.hit.tree else { continue }
+                let unsaved: Vec<Loss> = match work { .Saved => [], .Unsaved(what) => what.clone(), .Checking => of.unsaved.clone() }
+                found.insert(id, FoundHit { hit: Hit { tree: .Some(HitTree { branch: of.branch.clone(), unsaved }), ..f.hit }, sig: f.sig })
+            },
+            .Known { id, bytes, mtime, .. } => {
+                let .Some(f) = found.lookup(id) else { continue }
+                found.insert(id, FoundHit { hit: Hit { bytes, mtime, ..f.hit }, sig: f.sig })
+            },
+            .Repo { path } => c.repos.push(path.clone()),
+            .Nested { path } => c.nested.push(path.clone()),
             .Done { ms } => { c.took_ms = ms; break },
             _ => (),
         }
@@ -40,22 +62,29 @@ pub fn collect_all(o: Options) -> Collected
     wait_for(move scan)
     std.sync.Sink.release(move to)
     std.sync.Channel.release(move events)
-    if o.scan.uses_cache() { save_sizes(o.scan.cache, o.scan.root, measured) }
+    let measured = [Measured { path: f.hit.path.clone(), size: Size { sig: f.sig, bytes: f.hit.bytes } } for f in found.values_view()]
+    if o.scan.uses_cache() { save_sizes(o.scan.cache, o.scan.root, measured, c.nested) }
+    let now = now_secs()
+    c.seen = found.len()
+    c.hits = [f.hit.clone() for f in found.values_view() if o.passes(f.hit.bytes, f.hit.mtime, now) && (o.scan.what.include_sensitive || f.hit.risk is .None)]
     arrange(mut c.hits, o.sort, o.limit)
+    if o.format is .Ndjson { let _ = say(result_lines(c.hits, o.npkill, now)) }
     c
 }
 
-priv fn stream(h: Hit, npkill: bool, now: i64) needs { std.sys.Stdio } {
+priv fn result_lines(hits: Vec<Hit>, npkill: bool, now: i64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    if npkill {
-        out.push_str("{\"version\":1,\"result\":")
-        h.npkill(mut out, .NotTried)
-        out.push_str("}\n")
-    } else {
-        h.json(mut out, now, "{\"event\":\"result\",")
-        out.push_str("\n")
+    for h in hits {
+        if npkill {
+            out.push_str("{\"version\":1,\"result\":")
+            h.npkill(mut out, .NotTried)
+            out.push_str("}\n")
+        } else {
+            h.json(mut out, now, "{\"event\":\"result\",")
+            out.push_str("\n")
+        }
     }
-    let _ = say(out)
+    out
 }
 
 pub fn run_scan(o: Options) -> u8
@@ -76,7 +105,7 @@ pub fn run_scan(o: Options) -> u8
             out.push_str("{\"root\":")
             json_path(mut out, o.scan.root)
             out.push_str(",\"target\":")
-            std.json.push_str(mut out, target_names(o.scan.what.targets))
+            std.json.push_str(mut out, o.scan.target_names())
             out.push_str(",\"count\":${c.hits.len()},\"total_bytes\":$total,\"total\":\"${human(total)}\"")
             out.push_str(",\"scanned_matches\":${c.seen},\"elapsed_ms\":${c.took_ms},\"index\":\"${c.index}\",\"results\":")
             json_list(mut out, c.hits, now)
@@ -88,7 +117,12 @@ pub fn run_scan(o: Options) -> u8
                 let age = match age_days(h.mtime, now) { .Some(d) => "${d}d", .None => "?" }
                 out.push_str("${pad(human(h.bytes), 10)}  ${pad(age, 6)}  ")
                 out.push_bytes(h.path)
-                out.push_str(if h.risk is .Some(_) { "  \u{26A0}\n" } else { "\n" })
+                if h.risk is .Some(_) { out.push_str("  \u{26A0}") }
+                if h.tree is .Some(t) {
+                    let lost = match lost_text(t.unsaved) { .Some(what) => ", unsaved work: $what", .None => "" }
+                    out.push_str("  (worktree, ${t.branch ?? "no branch"}$lost)")
+                }
+                out.push_str("\n")
             }
         },
     }
@@ -104,18 +138,47 @@ struct Refused { path: Vec<u8>, why: str }
 
 priv const RISKY: str = "risky location (use --force)"
 
-/// Why a path must not be deleted. None: it may.
-priv fn refuse_reason(o: Options, path: [u8]) -> Option<str>
+/// What `delete` does with the linked worktree at `path`. None: there is none that may be deleted.
+priv fn worktree_to_delete(o: Options, by: LastCheck, path: [u8]) -> Option<Result<HitTree, str>>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    let r = Request { id: 0, path: path.to_vec(), grounds: grounds(o.force) }
-    match check_deletable(o.scan.what.targets, r) {
-        .Err(.NotTarget) => .Some("not one of the targets ${target_names(o.scan.what.targets)} (use --force or -t)"),
-        .Err(e) => .Some(if e is .RulesFail(_) | .Checkout { "${e.why()} (use --force)" } else { e.why() }),
-        .Ok(_) => if !o.force && risk_reason(text(path), o.home) is .Some(_) { .Some(RISKY) } else { .None },
+    let .Some(w) = worktree_at(path) else { return .None }
+    if !o.scan.worktrees {
+        // Without the check for unsaved work, only --force will do.
+        return if o.force { .None } else { .Some(.Err("is a git worktree (use -p worktrees, which checks it for unsaved work)")) }
+    }
+    if !o.force && worktree_risk(text(path), o.scan.what.home) is .Some(_) { return .Some(.Err(RISKY)) }
+    let lost = unsaved_with(w, by.trees)
+    if !o.force && lost_text(lost) is .Some(what) { return .Some(.Err("unsaved work: $what (use --force to lose it)")) }
+    .Some(.Ok(HitTree { branch: w.branch.clone(), unsaved: lost }))
+}
+
+/// What a delete of `folders` goes by.
+priv fn last_check(o: Options, folders: Vec<Vec<u8>>, repos: Vec<Vec<u8>>, nested: Vec<Vec<u8>>) -> LastCheck
+    needs { std.os.Libc, BulkSys, PathSys } {
+    LastCheck { targets: o.scan.what.targets.clone(), home: o.scan.what.home.clone(), trees: worktrees_near(folders, repos, nested), stay: [] }
+}
+
+/// Why a path must not be deleted. None: it may.
+priv fn refuse_reason(o: Options, by: LastCheck, path: [u8]) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    // Whether it is risky comes last, and has a reason of its own.
+    match check_deletable(by, Request { id: 0, path: path.to_vec(), grounds: grounds(o.force), risky: true }) {
+        .Err(.NotTarget) => if o.scan.worktrees && there(join(path, ".git")) {
+            .Some("is a git checkout, but not a worktree that can be deleted: it is the main one, or locked")
+        } else {
+            .Some("not one of the targets ${o.scan.target_names()} (use --force or -t)")
+        },
+        .Err(e) => .Some(if e is .RulesFail(_) | .Checkout | .Kept(_) { "${e.why()} (use --force)" } else { e.why() }),
+        .Ok(_) => if !o.force && risk_reason(path, o.scan.what.home) is .Some(_) { .Some(RISKY) } else { .None },
     }
 }
 
 priv fn grounds(any_folder: bool) -> Grounds { if any_folder { .AnyFolder } else { .BuildFolder } }
+
+/// A worktree is always checked as one, also with `--force`.
+priv fn Hit.grounds(h: Hit, any_folder: bool) -> Grounds {
+    if h.tree is .Some(t) { .Worktree { agreed: t.unsaved.clone() } } else { grounds(any_folder) }
+}
 
 /// What came of a delete. `trouble` and `gone` go by the place of a folder among the candidates.
 struct Outcome {
@@ -127,19 +190,22 @@ struct Outcome {
     background: bool,
 }
 
-/// Delete `candidates` and wait until that is done, or handed over to the background.
+/// Delete `candidates`, `would` bytes, and wait until that is done, or handed over to the background.
 priv fn delete_now(
-    o: Options, candidates: Vec<Hit>, any_folder: bool, leave: std.sync.Shared<std.sync.Atomic<bool>>, from: u64,
+    o: Options, by: LastCheck, candidates: Vec<Hit>, would: u64, any_folder: bool, leave: std.sync.Shared<std.sync.Atomic<bool>>, from: u64,
 ) -> Outcome
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let would = total_of(candidates)
     let done = Outcome {
         gone: [false for _ in candidates], trouble: [Option.None for _ in candidates],
         freed: 0, pending: 0, background: false,
     }
     let each: Vec<u64> = [0 for _ in candidates]
-    let how = Deleting { targets: o.scan.what.targets.clone(), at: o.at.clone(), background: o.background, stop_in_place: true }
-    let requests = [Request { id: i, path: candidates[i].path.clone(), grounds: grounds(any_folder) } for i in 0..candidates.len()]
+    let how = Deleting { by: by.clone(), at: o.at.clone(), background: o.background, stop_in_place: true }
+    let requests: Vec<Request> = []
+    for i in 0..candidates.len() {
+        let h = candidates[i]
+        requests.push(Request { id: i, path: h.path.clone(), grounds: h.grounds(any_folder), risky: o.force && h.risk is .Some(_) })
+    }
     let turns = std.sync.Shared.new(Turns.new(o.delete_threads()))
     let events: std.sync.Channel<Event> = std.sync.Channel.unbounded<Event>()
     let to = events.sink()
@@ -187,7 +253,7 @@ priv fn show(s: str) needs { std.sys.Stdio } {
 
 /// Delete `candidates` (already filtered and checked) and report. Returns the exit code.
 priv fn delete_and_report(
-    o: Options, candidates: Vec<Hit>, refused: Vec<Refused>, any_folder: bool,
+    o: Options, by: LastCheck, move candidates: Vec<Hit>, refused: Vec<Refused>, any_folder: bool,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
     needs {
@@ -195,12 +261,14 @@ priv fn delete_and_report(
         BulkSys, ModeSys, PathSys, JournalSys,
     } {
     let from = std.perf.now_ns()
-    let would = total_of(candidates)
+    inner_first(mut candidates)
+    let would: u64 = 0 // each has its own part now
+    for h in candidates { would += h.bytes }
     let dry_run = !(o.world is .Disk)
     let done = Outcome { gone: [], trouble: [], freed: 0, pending: 0, background: false }
     if !dry_run {
         busy.with { b => b.store(true, .SeqCst) }
-        done = delete_now(o, candidates, any_folder, leave, from)
+        done = delete_now(o, by, candidates, would, any_folder, leave, from)
     }
     let took_ms = (std.perf.now_ns() - from) / 1_000_000
     let failed = [i for i in 0..done.trouble.len() if done.trouble[i] is .Some(_)]
@@ -210,8 +278,13 @@ priv fn delete_and_report(
         for i in 0..candidates.len() {
             how.push(if i < done.trouble.len() && done.trouble[i] is .Some(e) { .Trouble(e.clone()) } else { .Success })
         }
-        let _ = say(npkill_document(candidates, how, took_ms))
-        return if code == 130 || !failed.is_empty() { code } else { 0 }
+        let all = candidates.clone()
+        for r in refused {
+            how.push(.Trouble(r.why.clone()))
+            all.push(Hit { path: r.path.clone(), bytes: 0, mtime: .None, risk: risk_reason(r.path, o.scan.what.home), tree: .None })
+        }
+        let _ = say(npkill_document(all, how, took_ms))
+        return code
     }
     let gone = [candidates[i].clone() for i in 0..done.gone.len() if done.gone[i]]
     let out = std.bytes.Bytes.new()
@@ -279,6 +352,28 @@ priv fn real_parent(path: [u8]) -> Vec<u8> needs { std.os.Libc, PathSys } {
     join(dir, name)
 }
 
+/// Whether `delete` may take the folder `path`, and what it is when it is a worktree.
+priv fn may_delete(o: Options, by: LastCheck, path: [u8]) -> Result<Option<HitTree>, str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    match worktree_to_delete(o, by, path) {
+        .Some(.Ok(t)) => .Ok(.Some(t)),
+        .Some(.Err(why)) => .Err(why),
+        .None => match refuse_reason(o, by, path) { .Some(why) => .Err(why), .None => .Ok(.None) },
+    }
+}
+
+/// Whatever was refused also keeps the folders around it.
+priv fn refuse_around(mut hits: Vec<Hit>, mut refused: Vec<Refused>) needs { std.os.Libc } {
+    let stay = [r.path.clone() for r in refused if there(r.path)]
+    let rest: Vec<Hit> = []
+    for h in hits {
+        let inside = [p.clone() for p in stay if within(p, h.path)]
+        if inside.is_empty() { rest.push(h.clone()); continue }
+        refused.push(Refused { path: h.path.clone(), why: "holds a folder that was refused: ${text(inside[0])}" })
+    }
+    hits = move rest
+}
+
 pub fn run_delete(
     o: Options, leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> u8
@@ -286,32 +381,48 @@ pub fn run_delete(
         std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.tasks.Tasks, std.os.Libc,
         BulkSys, ModeSys, PathSys, JournalSys,
     } {
+    let by = last_check(o, [real_parent(p) for p in o.paths], [], [])
     let ok: Vec<Vec<u8>> = []
+    let trees: Vec<Option<HitTree>> = [] // of `ok`
     let refused: Vec<Refused> = []
     for given in o.paths {
         let path = real_parent(given)
-        match refuse_reason(o, path) {
-            .Some(why) => refused.push(Refused { path: move path, why }),
-            .None => { if !ok.any({ p => same(p, path) }) { ok.push(move path) } },
+        if ok.any({ p => same(p, path) }) { continue }
+        match may_delete(o, by, path) {
+            .Err(why) => refused.push(Refused { path: move path, why }),
+            .Ok(tree) => { ok.push(move path); trees.push(tree) },
         }
     }
     // Sizes: from the size cache when the folder is unchanged, else measured.
-    let known = if o.scan.uses_cache() { load_sizes(o.scan.cache) } else { Map.new<Vec<u8>, Size>() }
+    let measured = if o.scan.uses_cache() { load_sizes(o.scan.cache) } else { Map.new<Vec<u8>, Size>() }
     let sizes: Vec<u64> = [0 for _ in ok]
     let todo: Vec<u64> = []
     for i in 0..ok.len() {
         let sig: u64 = if o.scan.uses_cache() { signature(ok[i]) } else { 0 }
-        match known.lookup(ok[i]) {
+        match measured.lookup(ok[i]) {
             .Some(s) if sig != 0 && s.sig == sig => { sizes[i] = s.bytes },
             _ => todo.push(i),
         }
     }
-    measure_each([ok[i].clone() for i in todo], o.scan) { k, bytes => sizes[todo[k]] = bytes }
-    let hits: Vec<Hit> = []
+    let nested = measure_each([ok[i].clone() for i in todo], o.scan) { k, bytes => sizes[todo[k]] = bytes }
+    by = last_check(o, ok, [], nested)
+    let hits: Vec<Hit> = [] // without an age: the projects are not searched for that
     for i in 0..ok.len() {
-        hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: project_mtime(ok[i]), risk: risk_reason(text(ok[i]), o.home) })
+        // Measuring took a while, and has shown which worktrees are in it.
+        if nested.any({ w => within(w, ok[i]) && !same(w, ok[i]) }) {
+            match may_delete(o, by, ok[i]) {
+                .Err(why) => { refused.push(Refused { path: ok[i].clone(), why }); continue },
+                .Ok(tree) => { trees[i] = tree },
+            }
+        }
+        let home = o.scan.what.home
+        let risk = if trees[i] is .Some(_) { worktree_risk(text(ok[i]), home) } else { risk_reason(ok[i], home) }
+        if risk is .Some(_) && !o.force { refused.push(Refused { path: ok[i].clone(), why: RISKY }); continue }
+        hits.push(Hit { path: ok[i].clone(), bytes: sizes[i], mtime: .None, risk, tree: trees[i].clone() })
     }
-    delete_and_report(o, hits, refused, o.force, leave, busy)
+    // Whoever forces it has named the folder.
+    if !o.force { refuse_around(mut hits, mut refused) }
+    delete_and_report(o, by, move hits, refused, o.force, leave, busy)
 }
 
 pub fn run_delete_all(
@@ -324,10 +435,24 @@ pub fn run_delete_all(
     fails { Usage } {
     if !o.yes && o.world is .Disk { fail Usage { message: "delete-all needs -y (or --dry-run to preview)" } }
     let c = collect_all(o)
+    let by = last_check(o, [h.path.clone() for h in c.hits], c.repos, c.nested)
     let safe: Vec<Hit> = []
     let refused: Vec<Refused> = []
     for h in c.hits {
-        if h.risk is .Some(_) && !o.force { refused.push(Refused { path: h.path.clone(), why: RISKY }) } else { safe.push(h.clone()) }
+        match keep_reason(o, by, h) {
+            .Some(why) => refused.push(Refused { path: h.path.clone(), why }),
+            .None => safe.push(h.clone()),
+        }
     }
-    delete_and_report(o, safe, refused, false, leave, busy)
+    refuse_around(mut safe, mut refused)
+    delete_and_report(o, by, move safe, refused, false, leave, busy)
+}
+
+/// Why `delete-all` leaves a result alone.
+priv fn keep_reason(o: Options, by: LastCheck, h: Hit) -> Option<str>
+    needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
+    if h.risk is .Some(_) && !o.force { return .Some(RISKY) }
+    // One --force for everything is no agreement to lose the work in each.
+    if h.unsaved() is .Some(what) { return .Some("unsaved work: $what (only `delete` with --force and its path deletes it)") }
+    kept_for_worktree(h.path, by.trees)
 }
