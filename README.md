@@ -16,9 +16,6 @@
 
 varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in [Blood](https://blood-lang.org) with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
 
-> [!NOTE]
-> varney is not released yet. [Build it](#getting-started), or run the Rust version with `npx purgeon`.
-
 ```
  varney  ~/code                                          ✓ scanned in 3.1 s
  ● Types ── ○ How much ── ○ Delete
@@ -49,15 +46,13 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), writ
 
 ## Getting started
 
-varney runs on macOS and Linux (arm64 and x64). The Linux programs of a release need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Build it with exactly Blood 0.0.23, since [Blood still changes between versions](#written-in-blood).
+Run it in the folder where you keep your projects:
 
 ```bash
-blood build varney.main -o varney
+npx varney
 ```
 
-Blood has no compiler for Intel Macs. Build the program for those on another Mac, with `--target x86_64-apple-darwin --lto full`.
-
-Then run it in the folder where you keep your projects:
+Or install it with `npm install -g varney`, and then:
 
 ```bash
 varney                           # this folder
@@ -69,6 +64,21 @@ varney --dry-run                 # pretend to delete
 ```
 
 `varney --help` lists every option and key.
+
+varney runs on macOS and Linux (arm64 and x64). The npm package needs Node 18 or newer. The programs for Linux need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Without Node, take the program for your system from the [latest release](https://github.com/vonzweigbergksamuel/varney/releases/latest).
+
+<details>
+<summary>Build it yourself</summary>
+
+Use exactly Blood 0.0.23, since [Blood still changes between versions](#written-in-blood).
+
+```bash
+blood build varney.main -o varney
+```
+
+Blood has no compiler for Intel Macs. Build the program for those on another Mac, with `--target x86_64-apple-darwin --lto full`.
+
+</details>
 
 ## The TUI
 
