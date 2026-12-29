@@ -1703,6 +1703,46 @@ echo closed >> '{log}'
                 os.chmod(closed, 0o755)
         self.assertTrue(exists(f"{theirs}/1-0/x.js"))
 
+    def test_a_folder_that_only_has_the_name_of_a_trash_is_left_alone(self):
+        fx = self.fx("no-marker")
+        mine = os.path.join(fx.trash, "mine.txt")
+        os.makedirs(fx.trash)
+        write(mine, "x")
+        # the one in the cache folder: another is made next to the project
+        a = fx.project("a")
+        j, code = fx.json("delete", "--background", a)
+        self.assertEqual((code, j["background"], exists(a)), (0, True, False))
+        self.assertFalse(exists(f"{fx.trash}/.purgeon-trash"), "marked: all of it will be deleted")
+        self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")))
+        self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+        # that one as well: deleted in place
+        a = fx.project("a")
+        notes = fx.file("a/.purgeon-trash/notes/a.txt")
+        j, code = fx.json("delete", "--background", a)
+        self.assertEqual((code, j["background"], exists(a)), (0, False, False))
+        self.assertEqual(fx.run("scan").returncode, 0)
+        self.assertEqual((listing(fx.trash), listing(fx.p("a/.purgeon-trash"))), (["mine.txt"], ["notes", "notes/a.txt"]))
+        self.assertTrue(exists(mine) and exists(notes))
+        # an empty one is used: a crash may have come before the marker
+        os.remove(mine)
+        write(f"{fx.trash}/._.purgeon-trash", "macOS makes these on some disks")
+        a = fx.project("a")
+        self.assertEqual(fx.json("delete", "--background", a)[0]["background"], True)
+        self.assertTrue(wait_until(lambda: listing(fx.trash) == ["._.purgeon-trash", ".purgeon-trash"]), listing(fx.trash))
+        os.remove(f"{fx.trash}/._.purgeon-trash")  # or the fixture waits for it
+
+    @needs_other_disk
+    def test_a_folder_with_the_name_of_a_trash_next_to_a_worktree_is_left_alone(self):
+        fx = self.other_disk("other-disk-no-marker")
+        w, = self.repository(fx, "disk/w")
+        mine = fx.file("disk/.purgeon-trash/mine.txt")
+        fx.file("disk/w/node_modules/x.js")
+        j, code = fx.json("delete", "--background", f"{w}/node_modules")
+        self.assertEqual((code, j["background"], exists(f"{w}/node_modules")), (0, True, False))
+        self.assertTrue(wait_gone(f"{w}/.purgeon-trash"))
+        self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+        self.assertEqual((read(mine), os.listdir(os.path.dirname(mine))), (b"xx", ["mine.txt"]))
+
     def test_leftovers_next_to_a_project_are_resumed_too(self):
         fx = self.fx("resume-sibling")
         keep = self.fx("resume-sibling-keep")

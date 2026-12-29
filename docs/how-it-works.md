@@ -28,7 +28,7 @@ varney is purgeon 0.1.1, rewritten in Blood, with more types of folders and git 
   - Branches stay in the repository.
 - **A git checkout is never a build folder**, whatever its name is: a worktree in `build`, or a repository in `vendor`, is not found by a scan, and `delete` refuses it without `--force`. (npkill would list it.)
 - **The pnpm store** (`-p pnpm`) is the one thing offered in a place that is otherwise off limits: `~/Library/pnpm/store`, `~/.local/share/pnpm/store` and `~/.pnpm-store`, when the scan covers them. It must look like a store, and one with a `links` folder is refused: projects and global tools (all of them since pnpm 11) are links into that, and would break. For such a store, use `pnpm store prune`.
-- Only folders named `.purgeon-trash` that hold a real marker file are ever emptied.
+- Only folders named `.purgeon-trash` that hold a real marker file are ever emptied. varney only puts that file in a folder that it has just made or that is empty. If you keep something in a folder with this name, it is left alone, and the trash goes somewhere else.
 - **There is no undo.** The trash is emptied right away.
 - Sizes count hard links like npkill does. Files that are also linked from a pnpm store count as freed, but take up space until the store is pruned. The other way round, a file in the store that a `node_modules` still links to takes up space until that is deleted too.
 

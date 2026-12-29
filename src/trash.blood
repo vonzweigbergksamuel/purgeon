@@ -43,16 +43,37 @@ pub fn TrashDir.open(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.o
     TrashDir { path: path.to_vec(), dir: move dir }
 }
 
-/// Open `path` as a trash folder, making it one first if needed.
+/// Open `path` as a trash folder, making it one first if needed. Only a folder that is new, or empty
+/// (a run may have ended before the marker), is made one: what somebody keeps in a folder with this
+/// name would be deleted.
 priv fn TrashDir.ensure(path: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
     make_folders(path)?
-    make_marker(path)?
+    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if !has_marker(dir) {
+        // Another varney marks it before it moves something in, so then there is a marker by now.
+        if !is_empty(dir)? && !has_marker(dir) { fail std.os.Errno { code: std.os.ENOTEMPTY } }
+        make_marker(dir)?
+    }
     TrashDir.open(path)?
 }
 
-priv fn make_marker(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
-    let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
-    defer std.os.DirFd.close_quiet(move dir)
+/// Whether it is a real one is for `TrashDir.open` to say.
+priv fn has_marker(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    try { let _ = dir.fstatat(TRASH, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Is there nothing in it but AppleDouble files?
+priv fn is_empty(dir: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let at = std.os.DirCursor.new()
+    while at.next(dir, mut buf, 4096)? is .Some(e) {
+        if !apple_double(buf.view_range(e.name_off, e.name_off + e.name_len)) { return false }
+    }
+    true
+}
+
+priv fn make_marker(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
     // O_EXCL never follows or overwrites anything that is already there
     let how = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
     let fd = try { dir.open_at_bytes(TRASH, how, 0o644)? } catch {
@@ -279,7 +300,7 @@ pub fn tidy(at: Place, path: [u8]) needs { std.os.Libc, BulkSys } {
     if gone { return }
     // something was moved in just now: keep it a trash folder
     let _ = try { register(at, path)?; true } catch { std.os.Errno { .. } => false }
-    let _ = try { make_marker(path)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { make_marker(t.dir)?; true } catch { std.os.Errno { .. } => false }
 }
 
 /// Delete `list` (entries of trash folders), big files first, unlocking read-only folders when
