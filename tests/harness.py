@@ -288,34 +288,30 @@ class Disk:
     def __init__(self, fx, rel, kind):
         self.at = fx.dir(rel)
         self.image = os.path.join(fx.root, rel.replace("/", "-") + ".dmg")
-        self.hdiutil("create", "-size", "20m", "-fs", kind, "-volname", "VAMPKILL", self.image)
+        self.hdiutil("create", "-ov", "-size", "20m", "-fs", kind, "-volname", "VAMPKILL", self.image)
         self.attach()
 
     def hdiutil(self, *args):
-        out = subprocess.run(["hdiutil", *args], capture_output=True, text=True, timeout=2 * WAIT)
-        if out.returncode != 0:
-            raise AssertionError(f"hdiutil {args}: {out.stderr}")
-        return out.stdout
+        """macOS looks at new disks itself, and then a command can find one busy for a moment: try again."""
+        def run():
+            self.out = subprocess.run(["hdiutil", *args], capture_output=True, text=True, timeout=2 * WAIT)
+            busy = self.out.returncode != 0 and "busy" in self.out.stderr
+            if busy:
+                time.sleep(0.2)
+            return not busy
+
+        wait_until(run)
+        if self.out.returncode != 0:
+            raise AssertionError(f"hdiutil {args}: {self.out.stderr}")
+        return self.out.stdout
 
     def attach(self):
         # the first line is the whole disk
         self.device = self.hdiutil("attach", self.image, "-nobrowse", "-mountpoint", self.at).split()[0]
 
     def detach(self):
-        """macOS may look at a new disk itself, and then it is busy for a moment: try again."""
-        why = []
-
-        def ejected():
-            try:
-                self.hdiutil("detach", "-force", self.device)
-                return True
-            except AssertionError as e:
-                why.append(e)
-                time.sleep(0.2)
-
         if self.device:
-            if not wait_until(ejected):
-                raise why[-1]
+            self.hdiutil("detach", "-force", self.device)
             self.device = None
 
 
