@@ -287,14 +287,17 @@ class Disk:
 
     def __init__(self, fx, rel, kind):
         self.at = fx.dir(rel)
-        image = os.path.join(fx.root, rel.replace("/", "-") + ".dmg")
-        self.hdiutil("create", "-size", "20m", "-fs", kind, "-volname", "PURGEON", image)
-        self.hdiutil("attach", image, "-nobrowse", "-mountpoint", self.at)
+        self.image = os.path.join(fx.root, rel.replace("/", "-") + ".dmg")
+        self.hdiutil("create", "-size", "20m", "-fs", kind, "-volname", "PURGEON", self.image)
+        self.attach()
 
     def hdiutil(self, *args):
         out = subprocess.run(["hdiutil", *args], capture_output=True, timeout=2 * WAIT)
         if out.returncode != 0:
             raise AssertionError(f"hdiutil {args}: {out.stderr}")
+
+    def attach(self):
+        self.hdiutil("attach", self.image, "-nobrowse", "-mountpoint", self.at)
 
     def detach(self):
         if os.path.ismount(self.at):
