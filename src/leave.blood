@@ -1,6 +1,6 @@
 /// Leaving early: Ctrl-C, a closed terminal, or `q` in the TUI. The flag says to stop waiting and
 /// to hand what is in the trash over to the background process.
-namespace varney
+namespace vampkill
 
 pub shareable extern service SignalSys {
     priv fn signal(sig: i32, handler: u64) -> u64 = "signal";

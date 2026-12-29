@@ -1,7 +1,7 @@
 /// The incremental planner, driven with the events that FSEvents delivers for each change, must
 /// give exactly what a full walk of the changed tree gives. tests/incremental.py checks the real
 /// journal on macOS.
-namespace varney
+namespace vampkill
 
 priv const A_FILE: u32 = 0x10000
 priv const MODIFIED: u32 = 0x1000

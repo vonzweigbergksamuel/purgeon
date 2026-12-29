@@ -2,7 +2,7 @@
 ///
 /// Each worker has its own stack of directories, so it goes depth first, and gives half of it
 /// away only when another worker has nothing to do.
-namespace varney
+namespace vampkill
 
 /// One directory to list. `path` ends in a NUL, and `path[leaf..]` is its own name, so that it
 /// can be opened relative to its parent.

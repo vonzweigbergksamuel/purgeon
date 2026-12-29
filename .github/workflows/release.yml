@@ -1,5 +1,5 @@
 # Release: push a tag `vX.Y.Z`, or `vX.Y.Z-rc.1` for a prerelease, that matches the version in package.blood.
-# Builds and tests varney on every platform and makes a GitHub release. It also publishes
+# Builds and tests vampkill on every platform and makes a GitHub release. It also publishes
 # to npm once the repository variable NPM_PUBLISH is "true".
 # On pull requests that touch the packaging, everything but the publishing runs.
 name: release
@@ -47,20 +47,20 @@ jobs:
         run: |
           mkdir dist
           # shellcheck disable=SC2086 # no flags, or several
-          blood build varney.main --target "$TARGET" $FLAGS -o dist/varney
+          blood build vampkill.main --target "$TARGET" $FLAGS -o dist/vampkill
           cp LICENSE README.md dist/
-          file dist/varney
-          tar -czf "varney-$TARGET.tar.gz" -C dist varney LICENSE README.md
+          file dist/vampkill
+          tar -czf "vampkill-$TARGET.tar.gz" -C dist vampkill LICENSE README.md
       - name: It starts on Ubuntu 24.04 (glibc 2.39)
         if: runner.os == 'Linux'
         run: |
-          needs=$(objdump -T dist/varney | grep -o 'GLIBC_[0-9][0-9.]*' | sort -V | tail -n 1)
+          needs=$(objdump -T dist/vampkill | grep -o 'GLIBC_[0-9][0-9.]*' | sort -V | tail -n 1)
           echo "needs ${needs:?no glibc version found}"
           [ "$(printf '%s\n' "$needs" GLIBC_2.39 | sort -V | tail -n 1)" = GLIBC_2.39 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
-          path: varney-*.tar.gz
+          path: vampkill-*.tar.gz
           if-no-files-found: error
 
   # The programs that will be released, against npkill, each on its own kind of machine.
@@ -87,7 +87,7 @@ jobs:
       - run: tar -xzf program/*.tar.gz -C program
       - name: Install the parity oracle (npkill, pinned, no install scripts)
         run: npm install --global --ignore-scripts npkill@1.0.0 && npkill --version
-      - run: ./ci.sh "$PWD/program/varney"
+      - run: ./ci.sh "$PWD/program/vampkill"
 
   # Built once: the files that are tried here are the ones in the release and on npm.
   npm-packages:

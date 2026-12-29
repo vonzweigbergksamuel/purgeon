@@ -8,7 +8,7 @@
 ///
 /// Folders without such a lockfile are never cached, and neither is anything but node_modules: a
 /// build changes `.next` or `target` without touching any lockfile.
-namespace varney
+namespace vampkill
 
 priv const LOCKS: [str; 4] = [".package-lock.json", ".modules.yaml", ".yarn-state.yml", ".yarn-integrity"]
 /// Where tools keep caches inside node_modules. They grow without an install, so everything in them
@@ -23,7 +23,7 @@ priv const PROJECT_LOCKS: [str; 6] = [
 @derive(Copy)
 pub struct Size { sig: u64, bytes: u64 }
 
-/// varney's own folder. The XDG spec: an empty or relative value counts as not set. The trash
+/// vampkill's own folder. The XDG spec: an empty or relative value counts as not set. The trash
 /// lives here too, so it must never depend on the current directory.
 pub fn cache_folder(xdg: str, home: str) -> Option<Vec<u8>> {
     if xdg.starts_with("/") { return .Some(join(xdg, "purgeon")) }

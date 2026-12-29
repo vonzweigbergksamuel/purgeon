@@ -6,12 +6,12 @@
 set -euo pipefail
 tag=${1:?usage: npm/publish.sh TAG}
 version=${tag#v}
-# A prerelease (v0.2.0-rc.1) is only installed by those who ask for varney@next.
+# A prerelease (v0.2.0-rc.1) is only installed by those who ask for vampkill@next.
 case $version in *-*) channel=next ;; *) channel=latest ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-gh release download "$tag" --repo vonzweigbergksamuel/varney --dir "$tmp"
+gh release download "$tag" --repo vonzweigbergksamuel/vampkill --dir "$tmp"
 cd "$tmp"
 shasum -a 256 -c SHA256SUMS
 
@@ -20,8 +20,8 @@ field() {
   [ -f "$1" ] || { echo "the release has no $1" >&2; return 1; }
   tar -xzOf "$1" package/package.json | node -p "const p = JSON.parse(fs.readFileSync(0)); $2"
 }
-main="varney-$version.tgz"
-# The packages `varney` needs come from its own list, and go first.
+main="vampkill-$version.tgz"
+# The packages `vampkill` needs come from its own list, and go first.
 needs=$(field "$main" 'Object.keys(p.optionalDependencies).map((n) => n.slice(1).replace("/", "-")).join(" ")')
 files=()
 for n in $needs; do files+=("$n-$version.tgz"); done

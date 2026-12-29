@@ -1,4 +1,4 @@
-# CI for varney. Safe by design: read-only token, pinned actions, a pinned and
+# CI for vampkill. Safe by design: read-only token, pinned actions, a pinned and
 # checksummed Blood compiler (.github/install-blood.sh), no secrets, no code from forks with write access.
 name: ci
 

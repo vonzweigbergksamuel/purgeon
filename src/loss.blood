@@ -1,6 +1,6 @@
 /// What deleting a worktree would lose, in parts: shown as text, and compared part by part with
 /// what the user has agreed to.
-namespace varney
+namespace vampkill
 
 @derive(Eq)
 pub struct Loss {

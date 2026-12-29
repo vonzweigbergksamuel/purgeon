@@ -3,7 +3,7 @@
 ///
 /// Everything happens relative to open directories, opened with O_NOFOLLOW, so swapping a folder
 /// on the way there cannot redirect it. Symlinks are unlinked, never followed.
-namespace varney
+namespace vampkill
 
 /// A folder to delete: its name in an open directory, which the caller keeps open.
 pub struct Doomed {
@@ -21,7 +21,7 @@ pub enum State { Open, Gone, Failed(str) }
 
 @derive(Copy)
 pub struct How {
-    /// Something already being gone is fine (trash: another varney may be helping).
+    /// Something already being gone is fine (trash: another vampkill may be helping).
     gone_ok: bool,
     /// Report the bytes of the files that were deleted.
     count: bool,

@@ -1,5 +1,5 @@
 /// Step 1: which types.
-namespace varney
+namespace vampkill
 
 /// Types that are chosen together in step 1.
 pub struct TypeGroup {

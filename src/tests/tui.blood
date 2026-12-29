@@ -1,5 +1,5 @@
 /// The TUI, without a terminal: what it shows, and what it would delete.
-namespace varney
+namespace vampkill
 
 priv const NOW: i64 = 1_800_000_000
 priv const DAY: i64 = 86_400

@@ -1,5 +1,5 @@
 /// Folders that apps may need.
-namespace varney
+namespace vampkill
 
 /// Where pnpm keeps its store below the home folder. Those places are off limits for all else, but a
 /// store that nothing links into is only downloads.

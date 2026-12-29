@@ -1,5 +1,5 @@
 /// The terminal around the TUI: its main loop, and who scans and deletes for it.
-namespace varney
+namespace vampkill
 
 /// Read the keyboard until it is closed. Ends with the program.
 priv fn read_keys(move out: std.sync.Sink<Event>) needs { std.os.Libc } {
@@ -180,5 +180,5 @@ priv fn Tui.goodbye(t: Tui) -> str {
         .Demo => " (demo: nothing was)", .DryRun => " (dry run)",
         .Disk => if pending { "; the rest is being freed in the background" } else { "" },
     }
-    "varney: deleted $n folder(s), freed ${human(t.freed())}$how.\n"
+    "vampkill: deleted $n folder(s), freed ${human(t.freed())}$how.\n"
 }

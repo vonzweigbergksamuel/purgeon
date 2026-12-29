@@ -2,11 +2,11 @@
 
 <img src="docs/logo.svg" alt="" width="112">
 
-# varney
+# vampkill
 
 **Find `node_modules` and other build folders, see how big they are, and delete the ones you choose. Fast.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/varney/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/varney/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/vampkill/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/vampkill/actions/workflows/ci.yml)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-C8102E?style=flat-square)](https://blood-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -14,10 +14,10 @@
 
 </div>
 
-varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in [Blood](https://blood-lang.org) with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
+vampkill is an alternative to [npkill](https://github.com/voidcosmos/npkill), written in [Blood](https://blood-lang.org) with no dependencies. Use the TUI yourself, or let a script or an agent drive it through JSON.
 
 ```
- varney  ~/code                                          ✓ scanned in 3.1 s
+ vampkill  ~/code                                        ✓ scanned in 3.1 s
  ● Types ── ○ How much ── ○ Delete
 
  What do you want to clean up?
@@ -33,7 +33,7 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), writ
 ```
 
 > [!TIP]
-> `varney --demo` opens the TUI on made-up folders. It does not look at, or delete, any file on your disk.
+> `vampkill --demo` opens the TUI on made-up folders. It does not look at, or delete, any file on your disk.
 
 ## Features
 
@@ -49,23 +49,23 @@ varney is an alternative to [npkill](https://github.com/voidcosmos/npkill), writ
 Run it in the folder where you keep your projects:
 
 ```bash
-npx varney
+npx vampkill
 ```
 
-Or install it with `npm install -g varney`, and then:
+Or install it with `npm install -g vampkill`, and then:
 
 ```bash
-varney                           # this folder
-varney ~/code                    # another folder
-varney -t node_modules           # only node_modules
-varney -p python,rust            # other languages; `varney -p` lists all profiles
-varney --older-than 90           # only projects untouched for 90 days or more
-varney --dry-run                 # pretend to delete
+vampkill                           # this folder
+vampkill ~/code                    # another folder
+vampkill -t node_modules           # only node_modules
+vampkill -p python,rust            # other languages; `vampkill -p` lists all profiles
+vampkill --older-than 90           # only projects untouched for 90 days or more
+vampkill --dry-run                 # pretend to delete
 ```
 
-`varney --help` lists every option and key.
+`vampkill --help` lists every option and key.
 
-varney runs on macOS and Linux (arm64 and x64). The npm package needs Node 18 or newer. The programs for Linux need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Without Node, take the program for your system from the [latest release](https://github.com/vonzweigbergksamuel/varney/releases/latest).
+vampkill runs on macOS and Linux (arm64 and x64). The npm package needs Node 18 or newer. The programs for Linux need glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13. Without Node, take the program for your system from the [latest release](https://github.com/vonzweigbergksamuel/vampkill/releases/latest).
 
 <details>
 <summary>Build it yourself</summary>
@@ -73,7 +73,7 @@ varney runs on macOS and Linux (arm64 and x64). The npm package needs Node 18 or
 Use exactly Blood 0.0.23, since [Blood still changes between versions](#written-in-blood).
 
 ```bash
-blood build varney.main -o varney
+blood build vampkill.main -o vampkill
 ```
 
 Blood has no compiler for Intel Macs. Build the program for those on another Mac, with `--target x86_64-apple-darwin --lto full`.
@@ -108,11 +108,11 @@ For the safe default, press <kbd>Enter</kbd> three times and then <kbd>y</kbd>. 
 ## Scripts and agents
 
 ```bash
-varney scan ~/code --json --min-size 100MB       # look; deletes nothing
-varney delete ~/code/shop/node_modules --json    # delete exactly these folders
-varney delete-all ~/code --dry-run               # what would go?
-varney delete-all ~/code -y                      # delete everything a scan finds
-varney scan ~/code -p worktrees --json           # git worktrees, and what is unsaved in them
+vampkill scan ~/code --json --min-size 100MB       # look; deletes nothing
+vampkill delete ~/code/shop/node_modules --json    # delete exactly these folders
+vampkill delete-all ~/code --dry-run               # what would go?
+vampkill delete-all ~/code -y                      # delete everything a scan finds
+vampkill scan ~/code -p worktrees --json           # git worktrees, and what is unsaved in them
 ```
 
 `scan` prints one JSON document (`--ndjson` prints one line per folder):
@@ -147,28 +147,28 @@ Deletes return when the space is free. With `--background` they return as soon a
 | `2` | wrong usage |
 | `130` | interrupted |
 
-For coding agents there is a ready-made skill in [`skills/varney`](skills/varney/SKILL.md). For Claude Code, copy that folder to `~/.claude/skills/`.
+For coding agents there is a ready-made skill in [`skills/vampkill`](skills/vampkill/SKILL.md). For Claude Code, copy that folder to `~/.claude/skills/`.
 
 ## Speed
 
 40 `node_modules` with 16,000 files (145 MB) on a MacBook with M4 Pro, best of 3:
 
-| | npkill 1.0.0 | varney | |
+| | npkill 1.0.0 | vampkill | |
 |---|---|---|---|
 | First scan | 0.21 s | **0.080 s** | 2.7x |
 | Rescan | 0.21 s | **0.054 s** | 4x |
 | Delete all, until the space is free | 0.97 s | **0.64 s** | 1.5x |
 | Delete all with `--background`, after a scan: folders gone, space **not** free yet | 0.97 s | **0.050 s** | 19x |
 
-A finished delete is not much faster, because every file has to be unlinked whichever tool does it. varney deletes the big files first instead, so most of the space can come back early.
+A finished delete is not much faster, because every file has to be unlinked whichever tool does it. vampkill deletes the big files first instead, so most of the space can come back early.
 
-Results depend on the disk and the system. varney was as fast as purgeon 0.1.1 here, which gained more on bigger trees. [All benchmarks](docs/benchmarks.md) has those numbers too, including one where npkill was faster, and how to run them yourself. [How varney works](docs/how-it-works.md) explains where the speed comes from.
+Results depend on the disk and the system. vampkill was as fast as purgeon 0.1.1 here, which gained more on bigger trees. [All benchmarks](docs/benchmarks.md) has those numbers too, including one where npkill was faster, and how to run them yourself. [How vampkill works](docs/how-it-works.md) explains where the speed comes from.
 
 ## Safety
 
 - **Symlinks are never followed.**
 - **Every folder is checked again** right before it is deleted.
-- **No half-deleted projects.** Each folder is first moved out of the project in one step, and then its space is freed. If you interrupt that, the next varney command finishes the job.
+- **No half-deleted projects.** Each folder is first moved out of the project in one step, and then its space is freed. If you interrupt that, the next vampkill command finishes the job.
 - **Folders that apps need are left out**, such as those inside `~/Library`, `.app` bundles and editor extensions.
 - **A git checkout is never taken for a build folder**, whatever its name is.
 - **Worktrees with unsaved work** are never picked by *Safe*. *Unsafe* and *Manual* ask first. On the command line, `delete` refuses them without `--force`, and `delete-all` always keeps them. A build folder with such a worktree in it is kept too.
@@ -176,28 +176,28 @@ Results depend on the disk and the system. varney was as fast as purgeon 0.1.1 h
 > [!NOTE]
 > If no trash folder can be used on a disk, the folder is deleted in place. Interrupting that can leave half a folder, which is then reported as failed.
 
-The exact rules are in [How varney works](docs/how-it-works.md#safety), and [Tests and CI](docs/testing.md) describes how they are tested.
+The exact rules are in [How vampkill works](docs/how-it-works.md#safety), and [Tests and CI](docs/testing.md) describes how they are tested.
 
 ## Written in Blood
 
-The varney program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/varney/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
+The vampkill program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/vampkill/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
 
 - **The safety check is hard to forget.** Moving a folder to the trash, or deleting it in place, takes a `Cleared`, and only the check can make one.
 - **A forgotten lock does not compile.** The lock on a batch in the trash is a `linear struct`, so the code has to let go of it.
 - **Functions say what they touch.** Everything that uses the disk, threads or other programs lists it under `needs`, where a reviewer can see it.
 
 > [!IMPORTANT]
-> Blood is at an early stage and changes between versions. varney is pinned to Blood 0.0.23, and its tests also compare it with the real npkill.
+> Blood is at an early stage and changes between versions. vampkill is pinned to Blood 0.0.23, and its tests also compare it with the real npkill.
 
-The name comes from *Varney the Vampire*, a Victorian penny dreadful. This one only drains disks.
+The name is npkill with a vampire in it. This one only drains disks. Release 0.2.0 was called varney.
 
 ## Coming from npkill
 
-npkill's profiles and most options are the same (varney adds `ruby`, `xcode`, `expo`, `astro` and `pnpm`, also to `-p all`), and the *Manual* list works like npkill's. What differs:
+npkill's profiles and most options are the same (vampkill adds `ruby`, `xcode`, `expo`, `astro` and `pnpm`, also to `-p all`), and the *Manual* list works like npkill's. What differs:
 
-| npkill 1.0 | varney |
+| npkill 1.0 | vampkill |
 |---|---|
-| `--delete-all -y` | `varney delete-all -y` |
+| `--delete-all -y` | `vampkill delete-all -y` |
 | `--json-stream` | `--ndjson` |
 | npkill's JSON format | add `--npkill-format` to `--json` or `--ndjson` |
 | `--older-than`: newest file in the whole project | the same, without build folders and other folders a scan skips; activity in the git repository counts too |

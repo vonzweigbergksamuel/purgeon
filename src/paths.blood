@@ -1,5 +1,5 @@
 /// Paths as bytes: file names need not be UTF-8.
-namespace varney
+namespace vampkill
 
 /// The last name in `p`. None when there is none to act on, as in `/` and `a/..`.
 pub fn leaf(p: [u8]) -> Option<Vec<u8>> {

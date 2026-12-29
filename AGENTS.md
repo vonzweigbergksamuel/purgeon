@@ -1,15 +1,15 @@
-# varney
+# vampkill
 
-The rewrite in Blood of purgeon, a tool that finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. Usage lives in `varney --help` and `README.md`.
+The rewrite in Blood of purgeon, a tool that finds build folders (`node_modules`, `target`, `.venv`, …), measures them, and deletes them. Usage lives in `vampkill --help` and `README.md`.
 
-purgeon 0.1.1 is the bar. The rewrite replaces the Rust code and nothing else: npm packages, releases, CI, benchmarks, npkill parity, the safety rules and the documentation stay, and have to work with varney. Read the Rust version with `git show v0.1.1:src/walk.rs`.
+purgeon 0.1.1 is the bar. The rewrite replaces the Rust code and nothing else: npm packages, releases, CI, benchmarks, npkill parity, the safety rules and the documentation stay, and have to work with vampkill. Read the Rust version with `git show v0.1.1:src/walk.rs`.
 
 ## Safety guardrail
 
-varney deletes data, so every test, benchmark and manual try runs against made-up trees in a fresh temporary folder that the run creates itself:
+vampkill deletes data, so every test, benchmark and manual try runs against made-up trees in a fresh temporary folder that the run creates itself:
 
 - Unit tests use `std.test.TempDir`. `tests/*.py` use `Case` in `tests/harness.py`, which makes its own folder with a marker file, and points `HOME` and `XDG_CACHE_HOME` into it. `bench/gen_fixture.py` refuses a folder without a `.purgeon-bench` file.
-- Point `delete`, `delete-all` and the TUI only at those folders. `varney --demo` touches no file at all.
+- Point `delete`, `delete-all` and the TUI only at those folders. `vampkill --demo` touches no file at all.
 - Scanning a real directory is read-only and is fine for timing.
 
 The deletion rules are the product's core promise. Keep them intact:
@@ -29,9 +29,9 @@ The deletion rules are the product's core promise. Keep them intact:
   - `batch`, `report`: the command line output. `tui/`, `term`, `demo`: the interactive mode.
   - `worktree`, `loss`, `project`, `risk`: git worktrees, what deleting one would lose, project age, folders that apps need.
   - `src/tests/`: the unit tests.
-- **Names are shared by the whole package.** All files are in the namespace `varney`, so a type or function name can only be used once. The exception is `varney.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
+- **Names are shared by the whole package.** All files are in the namespace `vampkill`, so a type or function name can only be used once. The exception is `vampkill.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
 - **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
-- **purgeon parity.** The options, the JSON and the exit codes start from purgeon 0.1.1. varney adds `-p worktrees` (with `branch` and `unsaved` in the JSON) and more profiles. It differs where purgeon was wrong: ages count every changed file, so `--ndjson` prints at the end and `delete` gives no age, and a refusal shows in `--npkill-format` and its exit code. The cache and trash folders are shared with it, so a new meaning of a file there needs a new name or version.
+- **purgeon parity.** The options, the JSON and the exit codes start from purgeon 0.1.1. vampkill adds `-p worktrees` (with `branch` and `unsaved` in the JSON) and more profiles. It differs where purgeon was wrong: ages count every changed file, so `--ndjson` prints at the end and `delete` gives no age, and a refusal shows in `--npkill-format` and its exit code. The cache and trash folders are shared with it, so a new meaning of a file there needs a new name or version.
 - **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Say when one is bound by the file system.
 
 ## Done means
@@ -42,7 +42,7 @@ The deletion rules are the product's core promise. Keep them intact:
 
 ### Issue tracker
 
-Issues live in GitHub Issues for `vonzweigbergksamuel/varney`, managed with `gh`. See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues for `vonzweigbergksamuel/vampkill`, managed with `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

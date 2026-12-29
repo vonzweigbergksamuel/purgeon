@@ -1,6 +1,6 @@
 /// What the unit tests share, and those of the command line, the walker and the report. All of
 /// them work in fresh temporary folders that they make themselves.
-namespace varney
+namespace vampkill
 
 struct Tree { dir: str }
 

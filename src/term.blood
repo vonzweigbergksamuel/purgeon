@@ -1,5 +1,5 @@
 /// Drawing styled lines of the right width, and reading keys. Knows nothing of folders.
-namespace varney
+namespace vampkill
 
 @derive(Copy, Eq)
 pub enum Look {

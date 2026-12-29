@@ -1,5 +1,5 @@
 /// What the threads report, to the batch modes and to the TUI.
-namespace varney
+namespace vampkill
 
 pub enum Event {
     /// A folder was found: its number, path, size-cache signature, and why deleting it is a risk.

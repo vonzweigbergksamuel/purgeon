@@ -1,5 +1,5 @@
 /// The modes without a TUI: `scan`, `delete` and `delete-all`.
-namespace varney
+namespace vampkill
 
 pub struct Collected {
     hits: Vec<Hit>,

@@ -2,7 +2,7 @@
 /// entries of a folder that has both are ever emptied.
 ///
 /// The names are purgeon's: a folder that one of them left behind is finished by the other.
-namespace varney
+namespace vampkill
 
 pub const TRASH: str = ".purgeon-trash"
 
@@ -17,7 +17,7 @@ priv const STUCK: str = "stuck: "
 /// `x` gets a companion `._x`. Entries of a trash folder never start so.
 priv const APPLE_DOUBLE: str = "._"
 
-/// Where varney keeps its own files, and how it starts itself again.
+/// Where vampkill keeps its own files, and how it starts itself again.
 pub struct Place {
     /// `~/.cache/purgeon`. None: there is no home folder.
     cache: Option<Vec<u8>>,
@@ -51,7 +51,7 @@ priv fn TrashDir.ensure(path: [u8]) -> TrashDir needs { std.os.Libc } fails { st
     let dir = std.os.DirFd.open_dir_nofollow_bytes(path)?
     defer std.os.DirFd.close_quiet(move dir)
     if !has_marker(dir) {
-        // Another varney marks it before it moves something in, so then there is a marker by now.
+        // Another vampkill marks it before it moves something in, so then there is a marker by now.
         if !is_empty(dir)? && !has_marker(dir) { fail std.os.Errno { code: std.os.ENOTEMPTY } }
         make_marker(dir)?
     }
@@ -243,7 +243,7 @@ priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc
 /// Rename the folder `c` into a trash folder on the same disk: the one in the cache folder, or else
 /// in the first of its `places` where that works (only if it can be remembered: a trash folder that
 /// nobody finishes would hide the space). `going`: all folders of this delete. Returns where it is now.
-pub fn move_in(at: Place, c: varney.cleared.Cleared, going: Map<Vec<u8>, bool>, mut batches: Vec<Batch>) -> Doomed
+pub fn move_in(at: Place, c: vampkill.cleared.Cleared, going: Map<Vec<u8>, bool>, mut batches: Vec<Batch>) -> Doomed
     needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
     let .Some(up) = parent(c.path) else { fail std.os.Errno { code: std.os.EINVAL } }
     let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
@@ -258,7 +258,7 @@ pub fn move_in(at: Place, c: varney.cleared.Cleared, going: Map<Vec<u8>, bool>, 
 }
 
 /// Rename the folder `c` into the trash folder `t`.
-priv fn move_to(at: Place, c: varney.cleared.Cleared, move t: TrashDir, mut batches: Vec<Batch>) -> Doomed
+priv fn move_to(at: Place, c: vampkill.cleared.Cleared, move t: TrashDir, mut batches: Vec<Batch>) -> Doomed
     needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
     let known: Option<u64> = .None
     for i in 0..batches.len() { if same(batches[i].trash, t.path) { known = .Some(i) } }
@@ -436,7 +436,7 @@ pub fn resume_leftovers(at: Place) needs { std.os.Libc, BulkSys, std.sys.Process
         if !empty {
             for line in t.note().lines() {
                 if !line.starts_with(STUCK) { continue }
-                std.sys.Stdio.eprintln("varney: some deleted folders in ${text(path)} still take up space (${line[STUCK.len()..]}); trying again")
+                std.sys.Stdio.eprintln("vampkill: some deleted folders in ${text(path)} still take up space (${line[STUCK.len()..]}); trying again")
                 break
             }
             // One background process per trash folder is enough.
@@ -447,7 +447,7 @@ pub fn resume_leftovers(at: Place) needs { std.os.Libc, BulkSys, std.sys.Process
     }
     if left.is_empty() { return }
     try { spawn_reaper(at, left)? } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("varney: could not start freeing the space of deleted folders: ${io_reason(kind)}"),
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vampkill: could not start freeing the space of deleted folders: ${io_reason(kind)}"),
     }
 }
 
@@ -520,7 +520,7 @@ pub fn TrashDir.empty(t: TrashDir, turns: std.sync.Shared<Turns>) -> Option<str>
             if move fd is .Some(f) {
                 let ours = lock(f.raw_fd())
                 locks.push_linear(move f)
-                if !ours { continue } // another varney is emptying it
+                if !ours { continue } // another vampkill is emptying it
             }
             mine.push(Doomed { id: 0, dir: t.dir.raw_fd(), name: e.name.clone(), path: move path })
         }

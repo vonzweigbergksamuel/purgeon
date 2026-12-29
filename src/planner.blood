@@ -1,5 +1,5 @@
 /// From what the journal says has changed to what has to be walked or measured again.
-namespace varney
+namespace vampkill
 
 /// A found folder as an earlier scan knew it.
 @derive(Copy, Eq)

@@ -1,6 +1,6 @@
 /// Small files, and what is on disk. Every function that asks about a path says what is there
 /// itself: a symlink is a symlink.
-namespace varney
+namespace vampkill
 
 priv const S_IFMT: u16 = 0xF000
 priv const S_IFDIR: u16 = 0x4000

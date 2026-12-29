@@ -1,5 +1,5 @@
 /// One result of a scan, as text and as JSON, and which results count.
-namespace varney
+namespace vampkill
 
 pub struct Hit {
     path: Vec<u8>,

@@ -1,5 +1,5 @@
 /// What counts as a build folder: targets, their rules, and the profiles that group them.
-namespace varney
+namespace vampkill
 
 /// One way for a folder to count. `inside` and `lacks` are only in the types that npkill does not
 /// know.

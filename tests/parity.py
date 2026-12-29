@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parity tests: npkill 1.0 is the oracle. Each test builds a fixture, runs npkill and varney
+"""Parity tests: npkill 1.0 is the oracle. Each test builds a fixture, runs npkill and vampkill
 on it, and compares what they report and delete. Most tests come from purgeon's tests/parity.rs.
 
 usage: tests/parity.py PROGRAM [TEST_NAME...]
@@ -28,7 +28,7 @@ class Parity(Case):
     def npkill(self, root, *args):
         return self.run_tool([NPKILL, "-d", root, *args, "--json"])
 
-    def varney(self, command, root, *args):
+    def vampkill(self, command, root, *args):
         return self.run_tool([PROGRAM, command, root, *args, "--json", "--npkill-format"])
 
     def compare(self, *args, root=None):
@@ -36,7 +36,7 @@ class Parity(Case):
         root = root or self.work
         theirs, ours = (
             {r["path"]: r for r in doc["results"]}
-            for doc in (self.npkill(root, *args), self.varney("scan", root, *args))
+            for doc in (self.npkill(root, *args), self.vampkill("scan", root, *args))
         )
         self.assertEqual(sorted(theirs), sorted(ours))
         for path, r in theirs.items():
@@ -141,13 +141,13 @@ class Parity(Case):
 
     def test_json_schema(self):
         self.project("a")
-        docs = self.npkill(self.work, "-t", "node_modules"), self.varney("scan", self.work, "-t", "node_modules")
+        docs = self.npkill(self.work, "-t", "node_modules"), self.vampkill("scan", self.work, "-t", "node_modules")
         for get in (lambda d: d, lambda d: d["meta"], lambda d: d["results"][0],
                     lambda d: d["results"][0]["riskAnalysis"]):
             self.assertEqual(*(sorted(get(d)) for d in docs))
 
     def test_delete_all_same_result(self):
-        trees = [self.p("for-npkill"), self.p("for-varney")]
+        trees = [self.p("for-npkill"), self.p("for-vampkill")]
         for t in trees:
             for i in range(6):
                 self.project(f"{t}/p{i}", 3, 3)
@@ -159,7 +159,7 @@ class Parity(Case):
         for dry in (True, False):
             args = ["-t", "node_modules", "-y"] + ["--dry-run"] * dry
             theirs = self.npkill(trees[0], "--delete-all", *args)
-            ours = self.varney("delete-all", trees[1], *args)
+            ours = self.vampkill("delete-all", trees[1], *args)
             found = [sorted(os.path.relpath(r["path"], t) for r in d["results"]) for d, t in zip((theirs, ours), trees)]
             self.assertEqual(*found)
             self.assertEqual(*map(listing, trees))

@@ -1,6 +1,6 @@
 /// `--demo`: the TUI over made-up folders. It is fed the same events as by a real scan and a real
 /// delete, but nothing here opens, lists or deletes a file.
-namespace varney
+namespace vampkill
 
 pub const DEMO_HOME: str = "/demo"
 pub const DEMO_ROOT: str = "/demo/code"

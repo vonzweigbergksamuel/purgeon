@@ -1,5 +1,5 @@
 /// How long ago somebody worked in a project.
-namespace varney
+namespace vampkill
 
 /// Safe leaves projects alone that were changed this recently.
 pub const RECENT_SECS: u64 = 604_800

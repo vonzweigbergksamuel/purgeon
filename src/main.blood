@@ -1,5 +1,5 @@
-/// varney, a very fast npkill alternative: reads the command line and runs the chosen mode.
-namespace varney
+/// vampkill, a very fast npkill alternative: reads the command line and runs the chosen mode.
+namespace vampkill
 
 pub fn main() -> u8 {
     provide {
@@ -67,6 +67,6 @@ priv fn run(leave: std.sync.Shared<std.sync.Atomic<bool>>, busy: std.sync.Shared
         }
     } catch {
         Info { text } => if say(text) { 0 } else { 1 },
-        Usage { message } => { std.sys.Stdio.eprintln("varney: $message\n\nRun `varney --help` for usage."); 2 },
+        Usage { message } => { std.sys.Stdio.eprintln("vampkill: $message\n\nRun `vampkill --help` for usage."); 2 },
     }
 }

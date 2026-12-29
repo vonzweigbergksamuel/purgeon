@@ -1,5 +1,5 @@
 /// Git worktrees: found, checked for unsaved work, and only then deleted.
-namespace varney
+namespace vampkill
 
 /// `main` with one commit, and worktrees of it on branches of their own.
 priv fn Tree.repo_with(t: Tree, trees: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts }

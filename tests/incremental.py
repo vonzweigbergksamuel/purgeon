@@ -357,7 +357,7 @@ class Incremental(Case):
         _, code = fx.json("delete", "-p", "worktrees", "--force", fx.p("w"))
         self.assertEqual((code, trees("incremental")), (0, []))
 
-    def test_an_index_of_an_older_varney_is_ignored(self):
+    def test_an_index_of_an_older_vampkill_is_ignored(self):
         fx = self.base("inc-format")
         fx.age()
         self.prime(fx)
