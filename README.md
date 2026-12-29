@@ -6,7 +6,7 @@
 
 **Find `node_modules` and other build folders, see how big they are, and delete the ones you choose. Fast.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/purgeon/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/purgeon/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/vonzweigbergksamuel/varney/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/vonzweigbergksamuel/varney/actions/workflows/ci.yml)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood-C8102E?style=flat-square)](https://blood-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -170,7 +170,7 @@ The exact rules are in [How varney works](docs/how-it-works.md#safety), and [Tes
 
 ## Written in Blood
 
-The varney program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/purgeon/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
+The varney program is written entirely in [Blood](https://blood-lang.org), a young systems language that is memory safe without a garbage collector. It started as [purgeon](https://github.com/vonzweigbergksamuel/varney/tree/v0.1.1), which was written in Rust. For a tool that deletes files, Blood's compiler is a good second pair of eyes:
 
 - **The safety check is hard to forget.** Moving a folder to the trash, or deleting it in place, takes a `Cleared`, and only the check can make one.
 - **A forgotten lock does not compile.** The lock on a batch in the trash is a `linear struct`, so the code has to let go of it.
