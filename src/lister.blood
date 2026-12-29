@@ -1,7 +1,7 @@
 /// Reads one folder: with `getattrlistbulk(2)` on macOS, a whole folder per system call, and
 /// with `getdents64(2)` and one `fstatat(2)` per file on Linux.
 /// The twin of `src/lister/macos.rs` in purgeon 0.1.1 (Rust), asking the kernel for the same attributes.
-namespace varney
+namespace vampkill
 
 @derive(Copy)
 @repr(C)

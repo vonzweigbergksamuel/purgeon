@@ -1,8 +1,8 @@
 /// The command line: `--help`, the options and how they are parsed.
-namespace varney
+namespace vampkill
 
 /// The same as in package.blood; ci.sh checks that.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 /// Folders a search does not enter, unless `--no-ignore-default` is given. The list of npkill 1.0.
 priv const IGNORED: [str; 29] = [
@@ -37,13 +37,13 @@ priv const IGNORED: [str; 29] = [
     "venv",
 ]
 
-priv const HELP: str = r#"varney — find and delete node_modules folders, fast.
+priv const HELP: str = r#"vampkill — find and delete node_modules folders, fast.
 
 USAGE
-  varney [DIR] [OPTIONS]                interactive TUI (when run in a terminal)
-  varney scan [DIR] [OPTIONS]           list folders + sizes (default when not a TTY)
-  varney delete PATH... [OPTIONS]       delete specific folders (agent-safe)
-  varney delete-all [DIR] -y            delete every folder found under DIR
+  vampkill [DIR] [OPTIONS]                interactive TUI (when run in a terminal)
+  vampkill scan [DIR] [OPTIONS]           list folders + sizes (default when not a TTY)
+  vampkill delete PATH... [OPTIONS]       delete specific folders (agent-safe)
+  vampkill delete-all [DIR] -y            delete every folder found under DIR
 
 WHAT TO FIND
   -p, --profiles A,B        Presets: node, python, rust, java, swift, dotnet, php,
@@ -66,7 +66,7 @@ WHAT TO FIND
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
       --no-cache            Re-measure everything (sizes of unchanged
-                            node_modules are normally reused from ~/.cache/purgeon; also
+                            node_modules are normally reused from ~/.cache/vampkill; also
                             turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)
@@ -95,16 +95,16 @@ DELETE OPTIONS
                             hands the rest over to the background)
 
 AGENT USAGE
-  varney scan ~/code --json --min-size 50MB
-  varney delete ~/code/a/node_modules ~/code/b/node_modules --json
+  vampkill scan ~/code --json --min-size 50MB
+  vampkill delete ~/code/a/node_modules ~/code/b/node_modules --json
   Exit codes: 0 ok · 1 some deletions failed / refused · 2 bad usage.
   Deletes return when the disk space is free; "freed_bytes" is what was really
   deleted. With --background, "pending_bytes" is still being freed.
   `delete` refuses anything that is not a real directory named like a TARGET, and
   paths flagged risky (inside ~/Library, .app bundles, global npm, editors)
   unless --force is given. Symlinks are never followed.
-  varney scan ~/code --json -p worktrees
-  varney delete ~/code/a-fix -p worktrees --json
+  vampkill scan ~/code --json -p worktrees
+  vampkill delete ~/code/a-fix -p worktrees --json
   "unsaved" says what deleting a worktree would lose (null = nothing). `delete`
   refuses those without --force, and delete-all always keeps them.
 
@@ -279,7 +279,7 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
         i += 1
         match a {
             "-h" | "--help" => fail Info { text: HELP },
-            "-V" | "--version" => fail Info { text: "varney $VERSION\n" },
+            "-V" | "--version" => fail Info { text: "vampkill $VERSION\n" },
             "-t" | "--target" | "--targets" => {
                 o.scan.what.targets = [Target.plain(n) for n in names(value(raw, mut i, a)?)]
                 if o.scan.what.targets.is_empty() { fail Usage { message: "empty --targets" } }
@@ -298,7 +298,7 @@ pub fn parse(raw: Vec<Vec<u8>>, at: Setting) -> Options fails { Usage, Info } {
                 for p in names(text(given(raw, mut i, a)?)) {
                     if p == WORKTREES { o.scan.worktrees = true; continue }
                     let more = profile_targets(p)
-                    if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `varney -p`)" } }
+                    if more.is_empty() { fail Usage { message: "unknown profile '$p' (see `vampkill -p`)" } }
                     for t in move more { add_target(mut o.scan.what.targets, move t) }
                 }
                 if o.scan.what.targets.is_empty() && !o.scan.worktrees { fail Usage { message: "empty --profiles" } }

@@ -7,14 +7,14 @@ blood test                     # 62 unit tests (the incremental planner, worktre
 tests/cli.py PROGRAM [TEST...] # 108 tests of the command line, deleting, the background process and the TUI
 tests/incremental.py PROGRAM   # 23 macOS tests against the real FSEvents journal
 tests/parity.py PROGRAM        # 10 parity tests against npkill 1.0.0 as the oracle (needs npkill)
-bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: varney vs npkill vs rm -rf
+bench/bench.sh small|large [N] # cold scan, warm rescan, delete-all, --background: vampkill vs npkill vs rm -rf
 bench/tui_deletes.py [N]       # N folders deleted one by one in the TUI, against one batch, rm -rf and npkill
 bench/space_curve.py PROJECT   # how soon the space comes back, on a copy of a real project
 ```
 
 - **Every test builds its own fixture trees** in a fresh temporary folder, with `HOME` and `XDG_CACHE_HOME` inside it, so no test ever reads your real files or cache. (The tests that need a second disk mount a small disk image in that folder on macOS. On Linux they put the cache in a folder of its own in `/dev/shm`.)
 - **The tests started as those of purgeon 0.1.1**, ported: `tests/*.py` from its `tests/*.rs`, and `src/tests/` from its unit tests.
-- **The parity tests** run npkill and varney on the same fixture and compare the folders found, the sensitivity flags, the sizes, the JSON schema, and the tree that is left after `delete-all`.
+- **The parity tests** run npkill and vampkill on the same fixture and compare the folders found, the sensitivity flags, the sizes, the JSON schema, and the tree that is left after `delete-all`.
 - **Safety tests:**
   - deletion never follows symlinks (content behind a symlink survives);
   - hard links survive;

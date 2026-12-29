@@ -1,12 +1,12 @@
 /// A whole scan: the walker together with the size cache, the change journal and project ages.
-namespace varney
+namespace vampkill
 
 pub struct Scan {
     /// where to search, without symlinks on the way there
     root: Vec<u8>,
     what: Search,
     threads: u64,
-    /// varney's own folder
+    /// vampkill's own folder
     cache: Option<Vec<u8>>,
     no_cache: bool,
     /// always walk the whole tree, ignore the change journal

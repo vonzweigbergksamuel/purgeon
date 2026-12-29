@@ -1,5 +1,5 @@
 /// Git worktrees: found, checked for unsaved work, and only then deleted.
-namespace varney
+namespace vampkill
 
 /// `main` with one commit, and worktrees of it on branches of their own.
 priv fn Tree.repo_with(t: Tree, trees: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts }
@@ -22,7 +22,7 @@ priv fn Tree.trees(t: Tree, what: Search, root: str, repo: str) -> Vec<str> need
 
 test "finds linked worktrees and nothing else" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["w1", "sub/w2", "locked", "skip/w3", "moved"])?
@@ -57,7 +57,7 @@ priv fn Tree.loses(t: Tree, rel: str) -> Option<str>
 
 test "knows what a worktree would lose" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["clean", "new", "edited", "commit", "alone", "merge", "broken", "module"])?
@@ -115,7 +115,7 @@ test "a yes covers what it was about, and less of it" {
 
 test "a build folder stays for the worktrees in it" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["main/build/deep/w", "other/build/v"])?
@@ -172,7 +172,7 @@ test "a build folder stays for the worktrees in it" {
 
 test "looking at a worktree runs no command from its repository" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["w"])?
@@ -207,7 +207,7 @@ priv fn Tree.last_check(t: Tree, rel: str, agreed: Vec<Loss>) -> str
 
 test "a repository inside a worktree counts as unsaved work" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["outer", "plain"])?
@@ -257,7 +257,7 @@ test "a repository inside a worktree counts as unsaved work" {
 
 test "worktrees are checked again right before they go" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["ok", "edited", "agreed", "locked"])?
@@ -281,7 +281,7 @@ test "worktrees are checked again right before they go" {
 
 test "a checkout is never a build folder" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.repo_with(["main/build", "main/plain"])?

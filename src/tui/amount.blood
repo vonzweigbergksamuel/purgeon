@@ -1,5 +1,5 @@
 /// Step 2: how much of it.
-namespace varney
+namespace vampkill
 
 @derive(Copy, Eq)
 pub enum Amount { Safe, Unsafe, Manual }

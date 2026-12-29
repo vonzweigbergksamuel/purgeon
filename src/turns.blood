@@ -4,7 +4,7 @@
 /// starts a delete with its own threads; without a common limit, 24 folders deleted one by one
 /// meant 384 threads in unlink(2), more than 10x slower than one delete of all 24. Each disk has
 /// its own turns, so a slow or hanging one does not hold up the others.
-namespace varney
+namespace vampkill
 
 /// Default number of threads that delete on one disk (`-j` overrides it). unlink(2) mostly waits
 /// on the file system, so on Linux more threads than CPUs keep it busy. macOS serializes much of

@@ -1,5 +1,5 @@
 /// Step 3: the list of folders.
-namespace varney
+namespace vampkill
 
 /// The columns of the list that fit; a width of 0 leaves the column out.
 @derive(Copy)
@@ -156,7 +156,7 @@ priv fn Tui.empty_body(t: Tui, cols: u64) -> Vec<str> {
     [
         t.styled(cols, "1", "   Nothing to clean up here."),
         t.styled(cols, "2", "   Looked for $names"),
-        t.styled(cols, "2", "   Try another folder, or every profile: varney ~/code -p all"),
+        t.styled(cols, "2", "   Try another folder, or every profile: vampkill ~/code -p all"),
     ]
 }
 

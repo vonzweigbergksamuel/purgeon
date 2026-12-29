@@ -871,22 +871,26 @@ class Cli(Case):
             j, code = fx.json(*args)
             self.assertEqual((code, paths(j["refused"])), (1, [modules]), args)
 
-    def test_a_size_from_purgeon_is_not_taken(self):
-        # It would not say whether there is a worktree in the folder.
-        fx = self.fx("cache-purgeon")
+    def test_the_folders_of_purgeon_are_left_alone(self):
+        # The tool this one comes from. It may be installed too, and empties its own trash.
+        fx = self.fx("purgeon")
         modules = fx.project("a")
-
-        def stamp(h, path):
-            st = os.lstat(path)
-            for v in (st.st_mtime_ns // 10**9 << 32) ^ (st.st_mtime_ns % 10**9), st.st_size:
-                h = (h ^ v) * 0x100_0000_01B3 % 2**64
-            return h
-
-        theirs = stamp((stamp(0xCBF2_9CE4_8422_2325, modules) ^ 1) * 0x100_0000_01B3 % 2**64, f"{modules}/.package-lock.json")
-        os.makedirs(f"{fx.cache}/purgeon")
-        write(f"{fx.cache}/purgeon/sizes.tsv", f"{theirs}\t1\t{modules}\n")
+        for trash in fx.p("a/.purgeon-trash"), f"{fx.cache}/purgeon/.purgeon-trash":
+            os.makedirs(f"{trash}/1-0/node_modules/x")
+            write(f"{trash}/.purgeon-trash", "purgeon\n")
+            write(f"{trash}/1-0/node_modules/x/index.js", "x" * 5000)
+        os.makedirs(f"{fx.cache}/purgeon/trashes")
+        write(f"{fx.cache}/purgeon/trashes/1", fx.p("a/.purgeon-trash"))
+        write(f"{fx.cache}/purgeon/sizes.tsv", f"1\t1\t{modules}\n")
+        theirs = lambda: (listing(f"{fx.cache}/purgeon"), listing(fx.p("a/.purgeon-trash")))
+        before = theirs()
         j, _ = fx.json("scan")
-        self.number(j["total_bytes"], du_files(modules))
+        self.assertEqual(paths(j["results"]), [modules])
+        j, code = fx.json("delete-all", "-y")
+        self.assertEqual((paths(j["deleted"]), code), ([modules], 0))
+        self.assertTrue(exists(f"{fx.cache}/vampkill"))
+        fx.json("scan")
+        self.assertEqual(theirs(), before)
 
     def test_the_size_cache_hides_no_worktree(self):
         fx = self.fx("wt-cached")
@@ -1143,12 +1147,12 @@ exec "{shutil.which("git")}" "$@"
         self.assertFalse(exists(a))
         self.assertTrue(exists(fx.p("a/package.json")) and exists(b))
         # … moved into the trash folder in the (fixture) cache, which has a marker file …
-        self.assertTrue(os.path.isfile(f"{fx.trash}/.purgeon-trash"))
+        self.assertTrue(os.path.isfile(f"{fx.trash}/.vampkill-trash"))
         # … and the detached reaper empties it.
         self.assertTrue(wait_trash_empty(fx.trash), "trash not emptied")
         self.assertTrue(exists(b) and du_files(b) > 0)
         # no trash folder is ever left next to the project in this case
-        self.assertFalse(exists(fx.p("a/.purgeon-trash")))
+        self.assertFalse(exists(fx.p("a/.vampkill-trash")))
 
     def test_delete_all_in_background(self):
         fx = self.fx("bg-all")
@@ -1190,7 +1194,7 @@ exec "{shutil.which("git")}" "$@"
             self.number(j["pending_bytes"], 0)
             self.assertFalse(exists(a))
             self.assertTrue(exists(fx.p("a/package.json")))
-            self.assertFalse(exists(fx.p("a/.purgeon-trash")))
+            self.assertFalse(exists(fx.p("a/.vampkill-trash")))
 
     def test_many_folders_with_few_file_handles(self):
         # Open files must not grow with the number of folders (macOS allows 256 by default).
@@ -1287,7 +1291,7 @@ exec "{shutil.which("git")}" "$@"
         a = fx.project("a", 3, 5)
         # left over from an interrupted delete: a real run would finish the job
         os.makedirs(f"{fx.trash}/1-0")
-        write(f"{fx.trash}/.purgeon-trash", "")
+        write(f"{fx.trash}/.vampkill-trash", "")
         write(f"{fx.trash}/1-0/file", "x")
 
         def everything():
@@ -1534,24 +1538,24 @@ echo closed >> '{log}'
             out = fx.run("delete", a, "--json", env={"XDG_CACHE_HOME": setting})
             self.assertEqual(out.returncode, 0)
             self.assertFalse(exists(a))
-            self.assertFalse(exists(fx.p("purgeon")) or exists(fx.p("rel")))
-            trash = f"{fx.home}/.cache/purgeon/.purgeon-trash"
+            self.assertFalse(exists(fx.p("vampkill")) or exists(fx.p("rel")))
+            trash = f"{fx.home}/.cache/vampkill/.vampkill-trash"
             self.assertTrue(os.path.isdir(trash))
             self.assertEqual(trash_entries(trash), [])
 
     def test_paths_need_not_be_utf8(self):
         fx = self.fx("bytes")
-        trash = fx.dir("ok/.purgeon-trash")
-        fx.file("ok/.purgeon-trash/.purgeon-trash", 5)
-        fx.file("ok/.purgeon-trash/1-old/x.js", 10)
-        odd = fx.p(os.fsdecode(b"bad\xff/.purgeon-trash"))
+        trash = fx.dir("ok/.vampkill-trash")
+        fx.file("ok/.vampkill-trash/.vampkill-trash", 5)
+        fx.file("ok/.vampkill-trash/1-old/x.js", 10)
+        odd = fx.p(os.fsdecode(b"bad\xff/.vampkill-trash"))
         # (macOS refuses to create such a folder; naming it must still not stop the reaper)
         try:
             os.makedirs(f"{odd}/1-old")
         except OSError:
             self.assertTrue(MACOS)
         else:
-            write(f"{odd}/.purgeon-trash", "marker")
+            write(f"{odd}/.vampkill-trash", "marker")
         out = fx.run("__reap", odd, trash)
         self.assertEqual(out.returncode, 0, out)
         self.assertFalse(exists(trash) or exists(odd))
@@ -1559,9 +1563,9 @@ echo closed >> '{log}'
     def test_apple_double_files_do_not_keep_a_trash_folder(self):
         # On disks without extended attributes, macOS puts `._x` next to `x`.
         fx = self.fx("apple-double")
-        t = fx.dir("a/.purgeon-trash")
-        fx.file("a/.purgeon-trash/.purgeon-trash", 5)
-        fx.file("a/.purgeon-trash/._.purgeon-trash", 5)
+        t = fx.dir("a/.vampkill-trash")
+        fx.file("a/.vampkill-trash/.vampkill-trash", 5)
+        fx.file("a/.vampkill-trash/._.vampkill-trash", 5)
         os.makedirs(fx.trashes)
         write(f"{fx.trashes}/1", t)
         self.assertEqual(fx.run("scan").returncode, 0)
@@ -1577,7 +1581,7 @@ echo closed >> '{log}'
             self.assertEqual(code, 0, j)
             self.assertFalse(exists(a))
             self.assertTrue(exists(f"{disk.at}/a/package.json"))
-            self.assertTrue(wait_gone(fx.p("disk/a/.purgeon-trash")), "left")
+            self.assertTrue(wait_gone(fx.p("disk/a/.vampkill-trash")), "left")
             self.assertEqual(os.listdir(fx.trashes), [])
 
     def test_unusable_cache_folder_means_delete_in_place(self):
@@ -1593,7 +1597,7 @@ echo closed >> '{log}'
         self.assertEqual(code, 0)
         self.assertIs(j["background"], False)
         self.number(j["freed_bytes"], size)
-        self.assertFalse(exists(a) or exists(fx.p("a/.purgeon-trash")))
+        self.assertFalse(exists(a) or exists(fx.p("a/.vampkill-trash")))
         self.assertTrue(exists(fx.p("a/package.json")) and exists(b))
         self.assertEqual(read(bogus), b"x")
 
@@ -1609,8 +1613,8 @@ echo closed >> '{log}'
             self.assertIs(j["background"], bool(mode))
             self.assertFalse(exists(a))
             self.assertTrue(exists(fx.p("a/package.json")))
-            self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")), "sibling trash not removed")
-            self.assertEqual(os.listdir(f"{cache}/purgeon/trashes"), [], "still remembered")
+            self.assertTrue(wait_gone(fx.p("a/.vampkill-trash")), "sibling trash not removed")
+            self.assertEqual(os.listdir(f"{cache}/vampkill/trashes"), [], "still remembered")
 
     def other_disk(self, name):
         """A fixture whose folder `disk` is on another disk than the cache."""
@@ -1627,7 +1631,7 @@ echo closed >> '{log}'
     def nothing_left(self, fx):
         """No trash folder on the other disk, and none remembered."""
         def left():
-            return [f for f in listing(fx.p("disk")) if ".purgeon-trash" in f] + os.listdir(fx.trashes)
+            return [f for f in listing(fx.p("disk")) if ".vampkill-trash" in f] + os.listdir(fx.trashes)
         self.assertTrue(wait_until(lambda: not left()), left())
 
     @needs_other_disk
@@ -1685,9 +1689,9 @@ echo closed >> '{log}'
     def test_a_trash_that_cannot_be_next_to_the_worktree_is_next_to_the_folder(self):
         fx = self.other_disk("other-disk-closed")
         self.repository(fx, "disk/closed/w", "disk/theirs/v")
-        theirs = fx.dir("disk/theirs/.purgeon-trash")
-        fx.file("disk/theirs/.purgeon-trash/.purgeon-trash", 5)
-        fx.file("disk/theirs/.purgeon-trash/1-0/x.js", 5)
+        theirs = fx.dir("disk/theirs/.vampkill-trash")
+        fx.file("disk/theirs/.vampkill-trash/.vampkill-trash", 5)
+        fx.file("disk/theirs/.vampkill-trash/1-0/x.js", 5)
         # one where nothing can be made, and one with a trash folder that belongs to somebody else
         for closed, w in (fx.p("disk/closed"), "disk/closed/w"), (theirs, "disk/theirs/v"):
             a = os.path.dirname(fx.file(f"{w}/node_modules/x.js"))
@@ -1697,7 +1701,7 @@ echo closed >> '{log}'
                     self.skipTest("root can write everywhere")
                 j, code = fx.json("delete", "--background", a)
                 self.assertEqual((code, j["background"], exists(a)), (0, True, False), w)
-                self.assertTrue(wait_gone(fx.p(f"{w}/.purgeon-trash")), w)
+                self.assertTrue(wait_gone(fx.p(f"{w}/.vampkill-trash")), w)
                 self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
             finally:
                 os.chmod(closed, 0o755)
@@ -1712,34 +1716,34 @@ echo closed >> '{log}'
         a = fx.project("a")
         j, code = fx.json("delete", "--background", a)
         self.assertEqual((code, j["background"], exists(a)), (0, True, False))
-        self.assertFalse(exists(f"{fx.trash}/.purgeon-trash"), "marked: all of it will be deleted")
-        self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")))
+        self.assertFalse(exists(f"{fx.trash}/.vampkill-trash"), "marked: all of it will be deleted")
+        self.assertTrue(wait_gone(fx.p("a/.vampkill-trash")))
         self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
         # that one as well: deleted in place
         a = fx.project("a")
-        notes = fx.file("a/.purgeon-trash/notes/a.txt")
+        notes = fx.file("a/.vampkill-trash/notes/a.txt")
         j, code = fx.json("delete", "--background", a)
         self.assertEqual((code, j["background"], exists(a)), (0, False, False))
         self.assertEqual(fx.run("scan").returncode, 0)
-        self.assertEqual((listing(fx.trash), listing(fx.p("a/.purgeon-trash"))), (["mine.txt"], ["notes", "notes/a.txt"]))
+        self.assertEqual((listing(fx.trash), listing(fx.p("a/.vampkill-trash"))), (["mine.txt"], ["notes", "notes/a.txt"]))
         self.assertTrue(exists(mine) and exists(notes))
         # an empty one is used: a crash may have come before the marker
         os.remove(mine)
-        write(f"{fx.trash}/._.purgeon-trash", "macOS makes these on some disks")
+        write(f"{fx.trash}/._.vampkill-trash", "macOS makes these on some disks")
         a = fx.project("a")
         self.assertEqual(fx.json("delete", "--background", a)[0]["background"], True)
-        self.assertTrue(wait_until(lambda: listing(fx.trash) == ["._.purgeon-trash", ".purgeon-trash"]), listing(fx.trash))
-        os.remove(f"{fx.trash}/._.purgeon-trash")  # or the fixture waits for it
+        self.assertTrue(wait_until(lambda: listing(fx.trash) == ["._.vampkill-trash", ".vampkill-trash"]), listing(fx.trash))
+        os.remove(f"{fx.trash}/._.vampkill-trash")  # or the fixture waits for it
 
     @needs_other_disk
     def test_a_folder_with_the_name_of_a_trash_next_to_a_worktree_is_left_alone(self):
         fx = self.other_disk("other-disk-no-marker")
         w, = self.repository(fx, "disk/w")
-        mine = fx.file("disk/.purgeon-trash/mine.txt")
+        mine = fx.file("disk/.vampkill-trash/mine.txt")
         fx.file("disk/w/node_modules/x.js")
         j, code = fx.json("delete", "--background", f"{w}/node_modules")
         self.assertEqual((code, j["background"], exists(f"{w}/node_modules")), (0, True, False))
-        self.assertTrue(wait_gone(f"{w}/.purgeon-trash"))
+        self.assertTrue(wait_gone(f"{w}/.vampkill-trash"))
         self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
         self.assertEqual((read(mine), os.listdir(os.path.dirname(mine))), (b"xx", ["mine.txt"]))
 
@@ -1749,21 +1753,21 @@ echo closed >> '{log}'
         precious = keep.file("precious.txt", 100)
         os.makedirs(fx.trashes)
         # an interrupted run's trash next to a project
-        t = fx.dir("a/.purgeon-trash")
-        fx.file("a/.purgeon-trash/.purgeon-trash", 5)
-        fx.file("a/.purgeon-trash/111-0/lib/x.js", 5000)
+        t = fx.dir("a/.vampkill-trash")
+        fx.file("a/.vampkill-trash/.vampkill-trash", 5)
+        fx.file("a/.vampkill-trash/111-0/lib/x.js", 5000)
         os.symlink(precious, f"{t}/111-0/link")
         write(f"{fx.trashes}/1", t)
         # a remembered path that is not a trash folder is never touched …
         fx.file("b/node_modules/x.js", 10)
         write(f"{fx.trashes}/2", fx.p("b/node_modules"))
         # … one that is gone is forgotten, one on a disk that is not mounted is kept
-        write(f"{fx.trashes}/3", fx.p("b/.purgeon-trash"))
-        os.rmdir(fx.dir("b/.purgeon-trash"))
-        write(f"{fx.trashes}/4", fx.p("unmounted/c/.purgeon-trash"))
+        write(f"{fx.trashes}/3", fx.p("b/.vampkill-trash"))
+        os.rmdir(fx.dir("b/.vampkill-trash"))
+        write(f"{fx.trashes}/4", fx.p("unmounted/c/.vampkill-trash"))
         # (its folder is as it was before, so nobody has removed the trash from it)
         os.utime(fx.dir("mount-point"), (1_600_000_000, 1_600_000_000))
-        write(f"{fx.trashes}/5", fx.p("mount-point/.purgeon-trash"))
+        write(f"{fx.trashes}/5", fx.p("mount-point/.vampkill-trash"))
         self.assertEqual(fx.run("scan").returncode, 0)
         self.assertTrue(wait_gone(t), "leftovers not resumed")
         self.assertEqual(len(read(precious)), 100)
@@ -1775,9 +1779,9 @@ echo closed >> '{log}'
     def test_a_trash_at_the_root_of_a_disk_is_remembered_while_it_is_not_mounted(self):
         fx = self.fx("unmounted")
         disk = self.disk(fx, "disk", "APFS")
-        t = fx.dir("disk/.purgeon-trash")
-        fx.file("disk/.purgeon-trash/.purgeon-trash", 5)
-        fx.file("disk/.purgeon-trash/111-0/lib/x.js", 5000)
+        t = fx.dir("disk/.vampkill-trash")
+        fx.file("disk/.vampkill-trash/.vampkill-trash", 5)
+        fx.file("disk/.vampkill-trash/111-0/lib/x.js", 5000)
         os.makedirs(fx.trashes)
         write(f"{fx.trashes}/1", t)
         disk.detach()
@@ -1787,7 +1791,7 @@ echo closed >> '{log}'
         self.assertEqual(fx.run("scan", fx.home).returncode, 0)
         self.assertTrue(wait_gone(t), "not finished")
         # one that somebody removes is forgotten, also when that leaves an empty folder
-        t = fx.dir("disk/a/.purgeon-trash")
+        t = fx.dir("disk/a/.vampkill-trash")
         write(f"{fx.trashes}/1", t)
         os.rmdir(t)
         self.assertEqual(fx.run("scan", fx.home).returncode, 0)
@@ -1796,9 +1800,9 @@ echo closed >> '{log}'
     def test_an_earlier_failure_to_free_space_is_announced(self):
         fx = self.fx("announce")
         t = fx.trash
-        marker = f"{t}/.purgeon-trash"
+        marker = f"{t}/.vampkill-trash"
         os.makedirs(f"{t}/1-old")
-        write(marker, "purgeon\nstuck: disk on fire\n")
+        write(marker, "vampkill\nstuck: disk on fire\n")
         self.assertIn(b"still take up space (disk on fire)", fx.run("scan").stderr)
         # it worked this time, so the note goes away
         self.assertTrue(wait_trash_empty(t))
@@ -1807,36 +1811,36 @@ echo closed >> '{log}'
 
     def test_scans_never_report_or_enter_trash_folders(self):
         fx = self.fx("skip-trash")
-        t = fx.dir("a/.purgeon-trash")
-        write(f"{t}/.purgeon-trash", "marker")
-        fx.project("a/.purgeon-trash/123", 1, 1)
-        fx.dir("a/.purgeon-trash/node_modules")
+        t = fx.dir("a/.vampkill-trash")
+        write(f"{t}/.vampkill-trash", "marker")
+        fx.project("a/.vampkill-trash/123", 1, 1)
+        fx.dir("a/.vampkill-trash/node_modules")
         j, _ = fx.json("scan", "-t", "node_modules", "--no-ignore-default")
         self.number(j["count"], 0)
 
     def test_reaper_never_touches_a_folder_without_the_marker(self):
         fx = self.fx("reap-safety")
         # right name, no marker
-        no_mark = fx.dir("x/.purgeon-trash")
-        fx.file("x/.purgeon-trash/keep/a.js", 10)
+        no_mark = fx.dir("x/.vampkill-trash")
+        fx.file("x/.vampkill-trash/keep/a.js", 10)
         # marker, wrong name
         wrong = fx.dir("y/trash")
-        fx.file("y/trash/.purgeon-trash", 5)
+        fx.file("y/trash/.vampkill-trash", 5)
         fx.file("y/trash/keep/b.js", 10)
         # marker is a symlink to a file, not a file
-        fake = fx.dir("z/.purgeon-trash")
+        fake = fx.dir("z/.vampkill-trash")
         real_file = fx.file("z/realfile", 5)
-        os.symlink(real_file, f"{fake}/.purgeon-trash")
-        fx.file("z/.purgeon-trash/keep/c.js", 10)
+        os.symlink(real_file, f"{fake}/.vampkill-trash")
+        fx.file("z/.vampkill-trash/keep/c.js", 10)
         # the trash folder itself is a symlink to a real trash folder
         real = fx.dir("w/real")
-        fx.file("w/real/.purgeon-trash", 5)
+        fx.file("w/real/.vampkill-trash", 5)
         fx.file("w/real/keep/d.js", 10)
-        link = fx.p("w/.purgeon-trash")
+        link = fx.p("w/.vampkill-trash")
         os.symlink(real, link)
         for d in (no_mark, wrong, fake, link):
             self.assertEqual(fx.run("__reap", d).returncode, 0, d)
-        for f in ("x/.purgeon-trash/keep/a.js", "y/trash/keep/b.js", "z/.purgeon-trash/keep/c.js",
+        for f in ("x/.vampkill-trash/keep/a.js", "y/trash/keep/b.js", "z/.vampkill-trash/keep/c.js",
                   "z/realfile", "w/real/keep/d.js"):
             self.assertTrue(exists(fx.p(f)), f)
 
@@ -1844,11 +1848,11 @@ echo closed >> '{log}'
         fx = self.fx("reap-links")
         keep = self.fx("reap-links-keep")
         precious = keep.file("precious/data.txt", 100)
-        t = fx.dir("t/.purgeon-trash")
-        write(f"{t}/.purgeon-trash", "marker")
+        t = fx.dir("t/.vampkill-trash")
+        write(f"{t}/.vampkill-trash", "marker")
         os.symlink(keep.p("precious"), f"{t}/1-dirlink")
         os.symlink(precious, f"{t}/2-filelink")
-        fx.file("t/.purgeon-trash/3-dir/x.js", 10)
+        fx.file("t/.vampkill-trash/3-dir/x.js", 10)
         os.symlink(keep.p("precious"), f"{t}/3-dir/inner-link")
         # the way a run with `-j 1` starts it
         self.assertEqual(fx.run("__reap", "-j", "1", t).returncode, 0)
@@ -1910,13 +1914,13 @@ echo closed >> '{log}'
         precious = keep.file("precious.txt", 100)
         t = fx.trash
         os.makedirs(f"{t}/111-old/pkg/lib")
-        write(f"{t}/.purgeon-trash", "marker")
+        write(f"{t}/.vampkill-trash", "marker")
         write(f"{t}/111-old/pkg/lib/a.js", b"x" * 5000)
         os.symlink(precious, f"{t}/111-old/pkg/link")
         # any normal command notices the leftovers and starts a reaper
         self.assertEqual(fx.run("scan").returncode, 0)
         self.assertTrue(wait_trash_empty(t), "leftovers not resumed")
-        self.assertTrue(os.path.isfile(f"{t}/.purgeon-trash"), "marker must stay")
+        self.assertTrue(os.path.isfile(f"{t}/.vampkill-trash"), "marker must stay")
         self.assertEqual(len(read(precious)), 100)
 
     def test_dry_run_never_moves_anything_to_the_trash(self):
@@ -1932,7 +1936,7 @@ echo closed >> '{log}'
         fx = self.fx("cache")
         a = fx.project("a", 2, 2)
         j, _ = fx.json("scan", "-t", "node_modules")
-        self.assertTrue(exists(f"{fx.cache}/purgeon/sizes.tsv"))
+        self.assertTrue(exists(f"{fx.cache}/vampkill/sizes.tsv"))
         first = j["total_bytes"]
         # Change contents without touching any signature input: cached (stale) size is reused …
         write(f"{a}/pkg0/lib/f0.js", b"y" * 200_000)

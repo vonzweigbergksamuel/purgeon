@@ -15,7 +15,7 @@ if not (os.path.isfile(PROGRAM) and os.access(PROGRAM, os.X_OK)):
 MACOS = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
 WAIT = 60  # seconds, for what a busy machine may take
-MARKER = ".purgeon-fixture"
+MARKER = ".vampkill-fixture"
 
 # A shell starts background jobs with Ctrl-C ignored, a child inherits that, and the program
 # respects it. A handler (unlike "ignore") is not inherited, so tests can interrupt.
@@ -64,7 +64,7 @@ def write(path, data):
 def trash_entries(trash):
     """What is in a trash folder besides its marker file (nothing if there is no such folder)."""
     try:
-        return [n for n in os.listdir(trash) if n != ".purgeon-trash"]
+        return [n for n in os.listdir(trash) if n != ".vampkill-trash"]
     except OSError:
         return []
 
@@ -118,15 +118,15 @@ class Fixture:
     `home`, `cache` and `tmp`. Made by `Case.fx`, which also removes it."""
 
     def __init__(self, name, parent=None):
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix=f"purgeon-tests-{name}-", dir=parent))
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix=f"vampkill-tests-{name}-", dir=parent))
         write(os.path.join(self.root, MARKER), "safe to delete")
         self.work, self.home, self.cache, self.tmp = (
             os.path.join(self.root, d) for d in ("work", "home", "cache", "tmp")
         )
         for d in (self.work, self.home, self.tmp):  # the program makes `cache` itself
             os.mkdir(d)
-        self.trash = os.path.join(self.cache, "purgeon", ".purgeon-trash")
-        self.trashes = os.path.join(self.cache, "purgeon", "trashes")
+        self.trash = os.path.join(self.cache, "vampkill", ".vampkill-trash")
+        self.trashes = os.path.join(self.cache, "vampkill", "trashes")
         self.children, self.terms = [], []
         # Without git's variables: GIT_DIR, which is set in a git hook, points at a real repository.
         self.env = {k: v for k, v in os.environ.items()
@@ -288,34 +288,30 @@ class Disk:
     def __init__(self, fx, rel, kind):
         self.at = fx.dir(rel)
         self.image = os.path.join(fx.root, rel.replace("/", "-") + ".dmg")
-        self.hdiutil("create", "-size", "20m", "-fs", kind, "-volname", "PURGEON", self.image)
+        self.hdiutil("create", "-ov", "-size", "20m", "-fs", kind, "-volname", "VAMPKILL", self.image)
         self.attach()
 
     def hdiutil(self, *args):
-        out = subprocess.run(["hdiutil", *args], capture_output=True, text=True, timeout=2 * WAIT)
-        if out.returncode != 0:
-            raise AssertionError(f"hdiutil {args}: {out.stderr}")
-        return out.stdout
+        """macOS looks at new disks itself, and then a command can find one busy for a moment: try again."""
+        def run():
+            self.out = subprocess.run(["hdiutil", *args], capture_output=True, text=True, timeout=2 * WAIT)
+            busy = self.out.returncode != 0 and "busy" in self.out.stderr
+            if busy:
+                time.sleep(0.2)
+            return not busy
+
+        wait_until(run)
+        if self.out.returncode != 0:
+            raise AssertionError(f"hdiutil {args}: {self.out.stderr}")
+        return self.out.stdout
 
     def attach(self):
         # the first line is the whole disk
         self.device = self.hdiutil("attach", self.image, "-nobrowse", "-mountpoint", self.at).split()[0]
 
     def detach(self):
-        """macOS may look at a new disk itself, and then it is busy for a moment: try again."""
-        why = []
-
-        def ejected():
-            try:
-                self.hdiutil("detach", "-force", self.device)
-                return True
-            except AssertionError as e:
-                why.append(e)
-                time.sleep(0.2)
-
         if self.device:
-            if not wait_until(ejected):
-                raise why[-1]
+            self.hdiutil("detach", "-force", self.device)
             self.device = None
 
 

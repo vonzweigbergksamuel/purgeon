@@ -1,5 +1,5 @@
 /// Deleting: the last check of what may go, then move to the trash and free the space.
-namespace varney
+namespace vampkill
 
 /// Why a folder may be deleted, and so what must still hold right before it goes.
 @derive(Eq)
@@ -133,7 +133,7 @@ pub fn delete_folders(
         }
         let inside = [p.clone() for p in stays if within(p, r.path)]
         // The results may be from a search that ran a while ago.
-        let checked: Result<varney.cleared.Cleared, NotDeletable> = if inside.is_empty() { varney.cleared.check(how.by, r) }
+        let checked: Result<vampkill.cleared.Cleared, NotDeletable> = if inside.is_empty() { vampkill.cleared.check(how.by, r) }
             else { .Err(.Kept("holds a folder that was not deleted: ${text(inside[0])}")) }
         let ok = match checked {
             .Ok(c) => c,
@@ -171,7 +171,7 @@ pub fn delete_folders(
         for i in open {
             match trouble {
                 .None => tell(out, .Pending { id: moved[i].id }),
-                .Some(e) => fail_one(out, moved[i].id, "${text(from[i])}: moved to the trash, but the background process that frees its space could not start ($e); the next varney run tries again"),
+                .Some(e) => fail_one(out, moved[i].id, "${text(from[i])}: moved to the trash, but the background process that frees its space could not start ($e); the next vampkill run tries again"),
             }
         }
     }
@@ -185,7 +185,7 @@ priv fn delete_in_place(
     how: Deleting, requests: Vec<Request>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) -> Vec<Vec<u8>> needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
-    let together: Vec<varney.cleared.Cleared> = []
+    let together: Vec<vampkill.cleared.Cleared> = []
     for r in requests { if !(r.grounds is .Worktree { .. }) && still_cleared(how, r, leave, out) is .Some(c) { together.push(c) } }
     remove_in_place(how, together, turns, leave, out)
     for r in requests { if r.grounds is .Worktree { .. } && still_cleared(how, r, leave, out) is .Some(c) { remove_in_place(how, [c], turns, leave, out) } }
@@ -193,17 +193,17 @@ priv fn delete_in_place(
 }
 
 /// The check right before a delete in place. None: it stays, and the reason is told.
-priv fn still_cleared(how: Deleting, r: Request, leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>) -> Option<varney.cleared.Cleared>
+priv fn still_cleared(how: Deleting, r: Request, leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>) -> Option<vampkill.cleared.Cleared>
     needs { std.sys.Threads, std.tasks.Tasks, std.os.Libc, BulkSys, PathSys, std.sys.Process } {
     if how.stop_in_place && left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); return .None }
-    match varney.cleared.check(how.by, r) {
+    match vampkill.cleared.check(how.by, r) {
         .Ok(c) => .Some(c),
         .Err(why) => { fail_one(out, r.id, "${text(r.path)}: ${why.changed()}"); .None },
     }
 }
 
 priv fn remove_in_place(
-    how: Deleting, checked: Vec<varney.cleared.Cleared>, turns: std.sync.Shared<Turns>,
+    how: Deleting, checked: Vec<vampkill.cleared.Cleared>, turns: std.sync.Shared<Turns>,
     leave: std.sync.Shared<std.sync.Atomic<bool>>, out: std.sync.Sink<Event>,
 ) needs { std.sys.Threads, std.os.Libc, BulkSys, std.sys.Process } {
     let list: Vec<Doomed> = []

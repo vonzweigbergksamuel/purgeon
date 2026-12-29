@@ -1,7 +1,7 @@
 /// The interactive mode. `Tui` decides what is offered, chosen and asked about, and draws it. It
 /// never deletes anything itself: folders come in as events (`Tui.apply`), and what has to go is
 /// left in `orders`, for `run_tui`.
-namespace varney
+namespace vampkill
 
 @derive(Eq)
 pub enum Status {

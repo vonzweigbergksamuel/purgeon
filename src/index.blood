@@ -1,7 +1,7 @@
 /// An index of the folders one scan found, so the next scan only has to look at what the file
 /// system's change journal (macOS FSEvents) says has changed since.
 ///
-/// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the volume's
+/// One file per root + options: `cache/vampkill/index-<fnv>.tsv`. The header holds the volume's
 /// journal UUID, the journal event id captured *before* the walk, the time of the last full walk
 /// and the root; then one `mount \t path` line per mount point below the root and one
 /// `bytes \t mtime \t signature \t path` line per folder. For the ages of projects it also
@@ -12,10 +12,10 @@
 /// days ago, and none of `--no-index`, `--no-cache`, `--no-size` is given. Anything the replay
 /// cannot account for (dropped events, ids wrapped, root moved, mounts, a very busy disk) means a full
 /// walk.
-namespace varney
+namespace vampkill
 
 priv const MAX_AGE_SECS: i64 = 259_200
-priv const MAGIC: str = "purgeon-index\t5"
+priv const MAGIC: str = "vampkill-index\t5"
 
 pub struct Index {
     stamp: Stamp,
@@ -48,7 +48,7 @@ priv fn mix_bytes(before: u64, part: [u8]) -> u64 {
 
 /// Everything that changes which folders a scan finds.
 priv fn Scan.fingerprint(s: Scan) -> u64 {
-    let h = mix_bytes(mix_bytes(0xcbf2_9ce4_8422_2325, "varney $MAGIC"), s.root)
+    let h = mix_bytes(mix_bytes(0xcbf2_9ce4_8422_2325, "vampkill $MAGIC"), s.root)
     for t in s.what.targets { h = mix_bytes(h, t.describe()) }
     for e in s.what.excludes { h = mix_bytes(h, "-E $e") }
     for e in s.what.ignored { h = mix_bytes(h, "-I $e") }
@@ -169,7 +169,7 @@ pub fn Scan.plan(s: Scan, now: Stamp) -> Option<Planned>
     let age = now_secs() - x.walked // below 0: from the future
     if x.stamp.uuid != now.uuid || x.stamp.mounts != now.mounts || !same(x.root, s.root) { return .None }
     if x.stamp.event_id > now.event_id || age < 0 || age > MAX_AGE_SECS { return .None }
-    // Fewer events to replay: varney's own trash, and ~/Library (never walked).
+    // Fewer events to replay: vampkill's own trash, and ~/Library (never walked).
     let real_cache = try { real(cache)? } catch { std.os.Errno { .. } => cache.clone() }
     let exclude: Vec<Vec<u8>> = [join(real_cache, TRASH)]
     let library = bytes(s.what.home_library)

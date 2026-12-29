@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """How fast does disk space come back? Polls free space while node_modules is deleted.
-usage: space_curve.py PROJECT_DIR [RUNS] [LABEL=PURGEON_BINARY ...]
+usage: space_curve.py PROJECT_DIR [RUNS] [LABEL=VAMPKILL_BINARY ...]
 PROJECT_DIR (with a node_modules, e.g. a real `npm i --ignore-scripts`) is only copied.
 Every delete runs on that copy, in a fresh mktemp folder that also holds the cache and trash.
 Free space is a whole-disk number: keep the disk quiet."""
@@ -12,9 +12,9 @@ if not os.path.isdir(f"{src}/node_modules"):
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # still clean up
 runs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-bins = dict(a.split("=", 1) for a in sys.argv[3:]) or {"varney": f"{here}/varney"}
-base = tempfile.mkdtemp(prefix="purgeon-curve.")
-run, trash = f"{base}/run", f"{base}/cache/purgeon/.purgeon-trash"
+bins = dict(a.split("=", 1) for a in sys.argv[3:]) or {"vampkill": f"{here}/vampkill"}
+base = tempfile.mkdtemp(prefix="vampkill-curve.")
+run, trash = f"{base}/run", f"{base}/cache/vampkill/.vampkill-trash"
 env = dict(os.environ, XDG_CACHE_HOME=f"{base}/cache", HOME=f"{base}/home")
 cmds = {k: [os.path.abspath(b), "delete-all", run, "-t", "node_modules", "-y", "--json"] for k, b in bins.items()}
 cmds["rm -rf"] = ["rm", "-rf", f"{run}/p/node_modules"]

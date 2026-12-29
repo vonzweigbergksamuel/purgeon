@@ -2,11 +2,11 @@
 
 Each metric is reported on its own. Some are limited by the file system, and those are not 100x faster and never will be.
 
-## varney
+## vampkill
 
-`bench/bench.sh small 3` on a MacBook (M4 Pro, internal SSD): 40 node_modules, 16k small files, 145 MB, best of 3. varney has not been measured on bigger trees or on Linux yet.
+`bench/bench.sh small 3` on a MacBook (M4 Pro, internal SSD): 40 node_modules, 16k small files, 145 MB, best of 3. vampkill has not been measured on bigger trees or on Linux yet.
 
-| metric | npkill 1.0.0 | varney | `rm -rf` | speedup |
+| metric | npkill 1.0.0 | vampkill | `rm -rf` | speedup |
 |---|---|---|---|---|
 | cold scan (search + sizes) | 0.21 s | **0.080 s** | – | 2.7x |
 | warm rescan, change journal | 0.21 s | **0.054 s** | – | 4x |

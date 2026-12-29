@@ -1,5 +1,5 @@
 /// What the keys do in the list, and in every step.
-namespace varney
+namespace vampkill
 
 pub fn Tui.handle_keys(mut t: Tui, sent: [u8]) {
     for key in parse_keys(sent) {

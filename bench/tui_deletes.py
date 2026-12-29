@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Folders deleted one by one in the TUI (space, down, space, ...) against one batch.
-usage: tui_deletes.py [FOLDERS=24] [RUNS=3] [LABEL=PURGEON_BINARY ...]
+usage: tui_deletes.py [FOLDERS=24] [RUNS=3] [LABEL=VAMPKILL_BINARY ...]
 Seconds until every folder is gone and all of its space is free. Pressing the keys takes
 0.06 s per folder, so the time after the last key is shown too. The batch is timed as a whole
 command, against `rm -rf` (no search) and npkill, if installed, on the same files.
@@ -12,13 +12,13 @@ FILES, LIMIT = 1500, 120
 nums = [int(a) for a in sys.argv[1:] if "=" not in a]
 folders, runs = (nums + [24, 3][len(nums):])[:2]
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-bins = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a) or {"varney": f"{here}/varney"}
+bins = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a) or {"vampkill": f"{here}/vampkill"}
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # still clean up
-base = tempfile.mkdtemp(prefix="purgeon-tui.")
-sentinel = f"{base}/.purgeon-bench"
+base = tempfile.mkdtemp(prefix="vampkill-tui.")
+sentinel = f"{base}/.vampkill-bench"
 open(sentinel, "w").close()
 run, cache = f"{base}/run", f"{base}/cache"
-trash = f"{cache}/purgeon/.purgeon-trash"
+trash = f"{cache}/vampkill/.vampkill-trash"
 env = dict(os.environ, XDG_CACHE_HOME=cache, HOME=f"{base}/home", TERM="xterm-256color")
 
 
@@ -40,7 +40,7 @@ def in_projects():
 
 
 def busy():
-    return bool(in_projects()) or os.path.isdir(trash) and any(e != ".purgeon-trash" for e in os.listdir(trash))
+    return bool(in_projects()) or os.path.isdir(trash) and any(e != ".vampkill-trash" for e in os.listdir(trash))
 
 
 def one_by_one(exe):
@@ -89,7 +89,7 @@ def batch(*cmd):
     return time.time() - t0, None
 
 
-def purgeon(exe):
+def one_batch(exe):
     return batch(exe, "delete-all", run, "-t", "node_modules", "-y", "--json", "--no-index")
 
 
@@ -102,7 +102,7 @@ def npkill(exe):
 
 
 rows = [(label, os.path.abspath(exe), name, how) for label, exe in bins.items()
-        for name, how in (("one by one in the TUI", one_by_one), ("one batch (delete-all)", purgeon))]
+        for name, how in (("one by one in the TUI", one_by_one), ("one batch (delete-all)", one_batch))]
 rows.append(("rm -rf", None, "one batch, no search", rm))
 if shutil.which("npkill"):
     rows.append(("npkill", shutil.which("npkill"), "one batch", npkill))

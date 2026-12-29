@@ -2,7 +2,7 @@
 /// nowhere else, so each is checked with git, and again right before it is deleted. Known by git's
 /// own link in both directions, never by name. The main checkout and locked worktrees are never
 /// offered.
-namespace varney
+namespace vampkill
 
 @derive(Eq)
 pub struct Worktree {

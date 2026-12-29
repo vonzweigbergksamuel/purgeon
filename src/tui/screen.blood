@@ -1,5 +1,5 @@
 /// The whole screen: what is around the body of a step.
-namespace varney
+namespace vampkill
 
 /// The part of `lines` that fits in `h`, with line `at` in it.
 pub fn part_of(lines: Vec<str>, at: u64, h: u64) -> Vec<str> {
@@ -95,7 +95,7 @@ priv fn Tui.title(t: Tui, cols: u64) -> str {
         r.put("32", "✓ ${if t.journal { "rescanned" } else { "scanned" }} in ${short_time(t.took_ms)}")
     }
     let l = t.left_side(r, cols)
-    l.put("1;35", " varney")
+    l.put("1;35", " vampkill")
     l.put("", "  ${cut_left(t.full_path(t.o.scan.root), less(l.room(), 2))}")
     both_ends(l, r, cols)
 }

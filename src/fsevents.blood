@@ -1,6 +1,6 @@
 /// macOS keeps a journal of what has changed on a disk (FSEvents). This reads the part since an
 /// earlier scan. Other systems have no such journal, and always get a full walk.
-namespace varney
+namespace vampkill
 
 // FSEvents event flags (FSEvents.h). The planner itself does not depend on the system.
 pub const MUST_SCAN_SUB_DIRS: u32 = 0x1
@@ -100,10 +100,10 @@ pub shareable extern service JournalSys {
     @target(os: "macos")
     priv fn poll(mut one: PollOne, n: u32, timeout_ms: i32) -> i32 = "poll";
     @target(os: "macos")
-    @c_symbol("varney_journal_event")
+    @c_symbol("vampkill_journal_event")
     priv fn on_events() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
     @target(os: "macos")
-    @c_symbol("varney_nothing")
+    @c_symbol("vampkill_nothing")
     priv fn nothing() -> std.ffi.CFn<fn(u64) -> ()>
 }
 
@@ -120,7 +120,7 @@ pub shareable extern service CallbackSys {
 /// Pass the events on through the pipe `info`: flags, length of the path, path. When the other end
 /// is closed, nobody needs them any more.
 @target(os: "macos")
-@c_fn("varney_journal_event")
+@c_fn("vampkill_journal_event")
 fn journal_event(_stream: u64, info: u64, n: u64, paths: u64, flags: u64, _ids: u64) {
     provide { CallbackSys, std.Unsafe } {
         let out = std.bytes.Bytes.new()
@@ -143,7 +143,7 @@ fn journal_event(_stream: u64, info: u64, n: u64, paths: u64, flags: u64, _ids: 
 }
 
 @target(os: "macos")
-@c_fn("varney_nothing")
+@c_fn("vampkill_nothing")
 fn journal_idle(_context: u64) { }
 
 /// Where the journal of the disk of `root` is now. None: it has none, or this is not macOS.
@@ -298,7 +298,7 @@ priv const JOURNAL_BUSY: u64 = 20_000
 /// Did too much happen on the disk between two event ids to rely on what was read between them?
 pub fn too_busy(from: u64, to: u64) -> bool { to < from || to - from >= JOURNAL_BUSY }
 
-/// It ends with a barrier: a file created in varney's cache folder after the history is done. Its
+/// It ends with a barrier: a file created in vampkill's cache folder after the history is done. Its
 /// event comes after those of the changes made before this call, unless the disk is too busy.
 priv fn replay_journal(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8]) -> Option<Vec<Change>>
     needs { std.os.Libc, JournalSys, PathSys, std.sys.Clock } {
@@ -328,7 +328,7 @@ priv fn replay_journal(root: [u8], since: u64, exclude: Vec<Vec<u8>>, cache: [u8
                 JournalSys.CFRelease(array)
             }
         }
-        let queue = JournalSys.dispatch_queue_create(c"varney.fsevents", 0)
+        let queue = JournalSys.dispatch_queue_create(c"vampkill.fsevents", 0)
         JournalSys.FSEventStreamSetDispatchQueue(stream, queue)
         let from = JournalSys.FSEventsGetCurrentEventId()
         let started = JournalSys.FSEventStreamStart(stream) != 0
