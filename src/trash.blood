@@ -138,10 +138,12 @@ pub fn hex16(n: u64) -> str {
     out
 }
 
-priv fn register(at: Place, trash: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+/// False: it was remembered already.
+priv fn register(at: Place, trash: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let .Some(file) = registered(at, trash) else { fail std.os.Errno { code: std.os.ENOENT } }
-    if read_file(file) is .Some(old) && same(old, trash) { return }
+    if read_file(file) is .Some(old) && same(old, trash) { return false }
     write_whole(file, trash)?
+    true
 }
 
 priv fn unregister(at: Place, trash: [u8]) needs { std.os.Libc } {
@@ -190,19 +192,20 @@ pub fn Batch.close(move b: Batch) needs { std.os.Libc } {
     std.os.DirFd.close_quiet(std.os.DirFd.from_raw(dir))
 }
 
-/// A trash folder on the same disk as `p` (rename cannot cross disks): the one in the cache
-/// folder, or else one next to `p` (only if it can be remembered: a trash folder that nobody
-/// finishes would hide the space).
-priv fn dir_for(at: Place, p: [u8]) -> TrashDir needs { std.os.Libc } fails { std.os.Errno } {
-    let .Some(up) = parent(p) else { fail std.os.Errno { code: std.os.EINVAL } }
-    let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
-    if home_trash(at) is .Some(home) {
-        if on_disk(home, device) is .Some(t) { return t }
+/// Where a trash folder for `p` can be when the one in the cache folder is on another disk, best
+/// first: next to the folders around `p` that go too, from the outermost in, and last next to `p`.
+/// Those are the ones in `going`, and linked worktrees, which may go later. A trash folder inside
+/// one would count as unsaved work, or be moved along with it and be remembered for ever. Stops at
+/// the edge of the disk, as rename cannot cross disks.
+priv fn places(p: [u8], device: u64, going: Map<Vec<u8>, bool>) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let at = p.to_vec()
+    while parent(at) is .Some(up) && lstat(up) is .Some(st) && std.sys.stat_dev(st) == device {
+        if same(at, p) || going.contains(at) || is_linked(at) { out.push(join(up, TRASH)) }
+        at = up
     }
-    let path = join(up, TRASH)
-    register(at, path)?
-    errdefer unregister(at, path)
-    TrashDir.ensure(path)?
+    out.reverse()
+    out
 }
 
 priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc } {
@@ -213,10 +216,32 @@ priv fn on_disk(path: [u8], device: u64) -> Option<TrashDir> needs { std.os.Libc
     .None
 }
 
-/// Rename the folder `c` into a trash folder, in this delete's batch there. Returns where it is now.
-pub fn move_in(at: Place, c: varney.cleared.Cleared, mut batches: Vec<Batch>) -> Doomed
+/// Rename the folder `c` into a trash folder on the same disk: the one in the cache folder, or else
+/// in the first of its `places` where that works (only if it can be remembered: a trash folder that
+/// nobody finishes would hide the space). `going`: all folders of this delete. Returns where it is now.
+pub fn move_in(at: Place, c: varney.cleared.Cleared, going: Map<Vec<u8>, bool>, mut batches: Vec<Batch>) -> Doomed
     needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
-    let t = dir_for(at, c.path)?
+    let .Some(up) = parent(c.path) else { fail std.os.Errno { code: std.os.EINVAL } }
+    let device = std.sys.stat_dev(std.os.lstat_bytes(up)?)
+    if home_trash(at) is .Some(home) {
+        if on_disk(home, device) is .Some(t) { return move_to(at, c, move t, mut batches)? }
+    }
+    let why = std.os.ENOENT
+    for path in places(c.path, device, going) {
+        let new = register(at, path)?
+        try {
+            let to = move_to(at, c, TrashDir.ensure(path)?, mut batches)?
+            // A delete that ended just now may have forgotten it.
+            let _ = try { register(at, path)? } catch { std.os.Errno { .. } => false }
+            return to
+        } catch { std.os.Errno { code } => { why = code; if new { unregister(at, path) } } }
+    }
+    fail std.os.Errno { code: why }
+}
+
+/// Rename the folder `c` into the trash folder `t`.
+priv fn move_to(at: Place, c: varney.cleared.Cleared, move t: TrashDir, mut batches: Vec<Batch>) -> Doomed
+    needs { std.os.Libc, BulkSys, std.sys.Clock } fails { std.os.Errno } {
     let known: Option<u64> = .None
     for i in 0..batches.len() { if same(batches[i].trash, t.path) { known = .Some(i) } }
     let i = match known {
@@ -256,7 +281,7 @@ pub fn tidy(at: Place, path: [u8]) needs { std.os.Libc, BulkSys } {
     let gone = try { std.os.rmdir_bytes(path)?; true } catch { std.os.Errno { .. } => !there(path) }
     if gone { return }
     // something was moved in just now: keep it a trash folder
-    let _ = try { register(at, path)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { register(at, path)? } catch { std.os.Errno { .. } => false }
     let _ = try { make_marker(path)?; true } catch { std.os.Errno { .. } => false }
 }
 

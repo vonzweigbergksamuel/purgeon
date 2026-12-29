@@ -6,11 +6,12 @@ usage: tests/cli.py PROGRAM [TEST_NAME...]"""
 import os, shlex, shutil, signal, subprocess, tempfile, time, unittest
 
 from harness import (
-    LINUX, MACOS, PROGRAM, WAIT, Case, Term, du_files, exists, main, parse, paths, read, trash_entries,
+    LINUX, MACOS, PROGRAM, WAIT, Case, Term, du_files, exists, listing, main, parse, paths, read, trash_entries,
     wait_gone, wait_trash_empty, wait_until, write,
 )
 
 MODES = (), ("--background",)
+needs_other_disk = unittest.skipUnless(MACOS or os.path.isdir("/dev/shm"), "needs hdiutil (macOS) or /dev/shm")
 
 
 def order(j):
@@ -1610,6 +1611,97 @@ echo closed >> '{log}'
             self.assertTrue(exists(fx.p("a/package.json")))
             self.assertTrue(wait_gone(fx.p("a/.purgeon-trash")), "sibling trash not removed")
             self.assertEqual(os.listdir(f"{cache}/purgeon/trashes"), [], "still remembered")
+
+    def other_disk(self, name):
+        """A fixture whose folder `disk` is on another disk than the cache."""
+        fx = self.fx(name)
+        if MACOS:
+            self.disk(fx, "disk", "APFS")
+        else:
+            fx.dir("disk")
+            there = self.fx(f"{name}-cache", parent="/dev/shm")
+            fx.cache, fx.trash, fx.trashes = there.cache, there.trash, there.trashes
+            fx.env["XDG_CACHE_HOME"] = fx.cache
+        return fx
+
+    def nothing_left(self, fx):
+        """No trash folder on the other disk, and none remembered."""
+        def left():
+            return [f for f in listing(fx.p("disk")) if ".purgeon-trash" in f] + os.listdir(fx.trashes)
+        self.assertTrue(wait_until(lambda: not left()), left())
+
+    @needs_other_disk
+    def test_a_worktree_on_another_disk_goes_with_its_build_folders(self):
+        fx = self.other_disk("other-disk-wt")
+        self.repository(fx)
+        other = self.other_repository(fx, "other")
+        trees = {"disk/a": "main", "disk/a/node_modules/in": other, "disk/b": "main"}
+        folders = "disk/a/node_modules", "disk/a/sub/node_modules", "disk/b/node_modules"
+        for command in ("delete-all", "-y"), ("delete", *map(fx.p, [*trees, *folders])):
+            for mode in MODES:
+                for w, repo in trees.items():
+                    fx.git(repo, "worktree", "add", "-q", "--detach", fx.p(w))
+                for f in folders:
+                    fx.file(f"{f}/p/x.js", 5000)
+                j, code = fx.json(*command, "-p", "node,worktrees", *mode)
+                self.assertEqual((code, j["failed"], len(j["deleted"])), (0, [], 6), (command, mode))
+                self.assertIs(j["background"], bool(mode))  # moved, not deleted in place
+                self.assertFalse(exists(fx.p("disk/a")) or exists(fx.p("disk/b")))
+                self.nothing_left(fx)
+
+    @needs_other_disk
+    def test_a_folder_on_another_disk_goes_with_the_one_around_it(self):
+        fx = self.other_disk("other-disk-in")
+        for mode in MODES:
+            inner = fx.project("disk/a/b")
+            j, code = fx.json("delete", "--force", inner, fx.p("disk/a"), *mode)
+            self.assertEqual((code, j["failed"], len(j["deleted"])), (0, [], 2), mode)
+            self.assertIs(j["background"], bool(mode))
+            self.nothing_left(fx)
+
+    @needs_other_disk
+    def test_a_worktree_goes_while_the_space_of_its_build_folder_is_being_freed(self):
+        def attempt():
+            fx = self.other_disk("other-disk-kill")
+            w, = self.repository(fx, "disk/w")
+            for i in range(2000):
+                fx.file(f"disk/w/node_modules/p{i % 40}/{i}.js")
+            child = fx.start("delete", f"{w}/node_modules", "--no-size", "-j", "1")
+            self.assertTrue(wait_gone(f"{w}/node_modules"))
+            child.kill()
+            child.wait()
+            if not os.listdir(fx.trashes):
+                return False
+            # this finishes the other one in the background
+            j, code = fx.json("delete", "-p", "worktrees", w)
+            self.assertEqual((code, j["refused"], j["failed"]), (0, [], []))
+            self.assertFalse(exists(w))
+            self.nothing_left(fx)
+            return True
+
+        self.in_time(attempt)
+
+    @needs_other_disk
+    def test_a_trash_that_cannot_be_next_to_the_worktree_is_next_to_the_folder(self):
+        fx = self.other_disk("other-disk-closed")
+        self.repository(fx, "disk/closed/w", "disk/theirs/v")
+        theirs = fx.dir("disk/theirs/.purgeon-trash")
+        fx.file("disk/theirs/.purgeon-trash/.purgeon-trash", 5)
+        fx.file("disk/theirs/.purgeon-trash/1-0/x.js", 5)
+        # one where nothing can be made, and one with a trash folder that belongs to somebody else
+        for closed, w in (fx.p("disk/closed"), "disk/closed/w"), (theirs, "disk/theirs/v"):
+            a = os.path.dirname(fx.file(f"{w}/node_modules/x.js"))
+            os.chmod(closed, 0o555)
+            try:
+                if os.access(closed, os.W_OK):
+                    self.skipTest("root can write everywhere")
+                j, code = fx.json("delete", "--background", a)
+                self.assertEqual((code, j["background"], exists(a)), (0, True, False), w)
+                self.assertTrue(wait_gone(fx.p(f"{w}/.purgeon-trash")), w)
+                self.assertTrue(wait_until(lambda: not os.listdir(fx.trashes)), "still remembered")
+            finally:
+                os.chmod(closed, 0o755)
+        self.assertTrue(exists(f"{theirs}/1-0/x.js"))
 
     def test_leftovers_next_to_a_project_are_resumed_too(self):
         fx = self.fx("resume-sibling")

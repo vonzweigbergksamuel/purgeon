@@ -122,6 +122,8 @@ pub fn delete_folders(
     let from: Vec<Vec<u8>> = [] // where each of `moved` was
     let batches = Vec.new_linear<Batch>()
     let stays = how.by.stay.clone()
+    let going = Map.new<Vec<u8>, bool>()
+    for r in requests { going.insert(r.path.clone(), true) }
     for r in requests {
         if left(leave) { fail_one(out, r.id, "${text(r.path)}: interrupted, not deleted"); continue }
         if in_place.any({ c => within(c.path, r.path) }) {
@@ -141,7 +143,7 @@ pub fn delete_folders(
                 continue
             },
         }
-        match try move_in(how.at, ok, mut batches) {
+        match try move_in(how.at, ok, going, mut batches) {
             .Ok(d) => {
                 moved.push(move d)
                 from.push(r.path.clone())
