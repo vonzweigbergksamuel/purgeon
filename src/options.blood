@@ -66,7 +66,7 @@ WHAT TO FIND
                             scan, rescans only look at what the file system's
                             change journal (FSEvents) says has changed
       --no-cache            Re-measure everything (sizes of unchanged
-                            node_modules are normally reused from ~/.cache/purgeon; also
+                            node_modules are normally reused from ~/.cache/vampkill; also
                             turns the change journal off)
   -s, --sort size|path|age|none
                             Sort order (default: size)

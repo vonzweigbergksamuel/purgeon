@@ -8,7 +8,7 @@ purgeon 0.1.1 is the bar. The rewrite replaces the Rust code and nothing else: n
 
 vampkill deletes data, so every test, benchmark and manual try runs against made-up trees in a fresh temporary folder that the run creates itself:
 
-- Unit tests use `std.test.TempDir`. `tests/*.py` use `Case` in `tests/harness.py`, which makes its own folder with a marker file, and points `HOME` and `XDG_CACHE_HOME` into it. `bench/gen_fixture.py` refuses a folder without a `.purgeon-bench` file.
+- Unit tests use `std.test.TempDir`. `tests/*.py` use `Case` in `tests/harness.py`, which makes its own folder with a marker file, and points `HOME` and `XDG_CACHE_HOME` into it. `bench/gen_fixture.py` refuses a folder without a `.vampkill-bench` file.
 - Point `delete`, `delete-all` and the TUI only at those folders. `vampkill --demo` touches no file at all.
 - Scanning a real directory is read-only and is fine for timing.
 
@@ -16,7 +16,7 @@ The deletion rules are the product's core promise. Keep them intact:
 
 - Symlinks are never followed.
 - `delete` refuses anything that is not a real target folder, and refuses risky paths unless `--force` is given.
-- Only folders named `.purgeon-trash` that contain the marker file are emptied.
+- Only folders named `.vampkill-trash` that contain the marker file are emptied.
 
 ## Conventions
 
@@ -31,7 +31,7 @@ The deletion rules are the product's core promise. Keep them intact:
   - `src/tests/`: the unit tests.
 - **Names are shared by the whole package.** All files are in the namespace `vampkill`, so a type or function name can only be used once. The exception is `vampkill.cleared`: `priv` fields can be set by a whole namespace, and only the check there may make a `Cleared`, which a delete requires.
 - **npkill parity.** npkill 1.0.0 is the oracle. `tests/parity.py` runs the real npkill (`npm i -g --ignore-scripts npkill@1.0.0`) against the same fixtures.
-- **purgeon parity.** The options, the JSON and the exit codes start from purgeon 0.1.1. vampkill adds `-p worktrees` (with `branch` and `unsaved` in the JSON) and more profiles. It differs where purgeon was wrong: ages count every changed file, so `--ndjson` prints at the end and `delete` gives no age, and a refusal shows in `--npkill-format` and its exit code. The cache and trash folders are shared with it, so a new meaning of a file there needs a new name or version.
+- **purgeon parity.** The options, the JSON and the exit codes start from purgeon 0.1.1. vampkill adds `-p worktrees` (with `branch` and `unsaved` in the JSON) and more profiles. It differs where purgeon was wrong: ages count every changed file, so `--ndjson` prints at the end and `delete` gives no age, and a refusal shows in `--npkill-format` and its exit code. The cache and trash folders are its own (`~/.cache/vampkill`, `.vampkill-trash`). Those of purgeon are never read, searched or emptied. A new meaning of a file in the cache needs a new name or version.
 - **Honest benchmarks.** Report each metric on its own: cold scan, warm rescan, command time, and time until disk space is actually freed. Say when one is bound by the file system.
 
 ## Done means

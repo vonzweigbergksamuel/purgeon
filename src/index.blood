@@ -1,7 +1,7 @@
 /// An index of the folders one scan found, so the next scan only has to look at what the file
 /// system's change journal (macOS FSEvents) says has changed since.
 ///
-/// One file per root + options: `cache/purgeon/index-<fnv>.tsv`. The header holds the volume's
+/// One file per root + options: `cache/vampkill/index-<fnv>.tsv`. The header holds the volume's
 /// journal UUID, the journal event id captured *before* the walk, the time of the last full walk
 /// and the root; then one `mount \t path` line per mount point below the root and one
 /// `bytes \t mtime \t signature \t path` line per folder. For the ages of projects it also
@@ -15,7 +15,7 @@
 namespace vampkill
 
 priv const MAX_AGE_SECS: i64 = 259_200
-priv const MAGIC: str = "purgeon-index\t5"
+priv const MAGIC: str = "vampkill-index\t5"
 
 pub struct Index {
     stamp: Stamp,

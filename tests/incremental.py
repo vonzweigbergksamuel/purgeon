@@ -15,7 +15,7 @@ def results(j):
 
 
 def index_files(fx):
-    folder = f"{fx.cache}/purgeon"
+    folder = f"{fx.cache}/vampkill"
     return [f"{folder}/{n}" for n in os.listdir(folder) if n.startswith("index-")]
 
 
@@ -363,7 +363,7 @@ class Incremental(Case):
         self.prime(fx)
         file, = index_files(fx)
         head, body = read_index(file)
-        self.assertEqual(head[:2], ["purgeon-index", "5"])
+        self.assertEqual(head[:2], ["vampkill-index", "5"])
         # Version 3 named the folders with lately changed files, without the time.
         head[1] = "3"
         write_index(file, head, body + f"changed\t{fx.work}/a\n")

@@ -325,7 +325,7 @@ pub enum Class {
 /// both ask this, so they cannot disagree. Everything used here must be part of the fingerprint
 /// of an index.
 pub fn classify(what: Search, dir: std.os.DirFd, name: [u8], path: [u8]) -> Class needs { std.os.Libc } {
-    if same(name, TRASH) || one_of(name, what.excludes) { return .Skip }
+    if same(name, TRASH) || same(name, PURGEON_TRASH) || one_of(name, what.excludes) { return .Skip }
     // A target whose rules fail is a normal folder. So is a git checkout with the name of a
     // build folder: it is somebody's work.
     for t in what.targets {

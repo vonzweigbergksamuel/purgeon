@@ -1,16 +1,16 @@
-/// Trash folders are named `.purgeon-trash` and hold a marker file of the same name. Only
+/// Trash folders are named `.vampkill-trash` and hold a marker file of the same name. Only
 /// entries of a folder that has both are ever emptied.
-///
-/// The names are purgeon's: a folder that one of them left behind is finished by the other.
 namespace vampkill
 
-pub const TRASH: str = ".purgeon-trash"
+pub const TRASH: str = ".vampkill-trash"
+/// That of purgeon, the tool this one comes from. It empties its own: here it is only never searched.
+pub const PURGEON_TRASH: str = ".purgeon-trash"
 
 pub shareable extern service ModeSys {
     priv fn fchmodat(dir: i32, name: std.ffi.CStr, mode: u32, flag: i32) -> i32 fails { std.os.Errno } = "fchmodat";
 }
 
-priv const NOTE: str = "purgeon: everything else in this folder is being deleted\n"
+priv const NOTE: str = "vampkill: everything else in this folder is being deleted\n"
 /// Second line of the marker file when the reaper had to give up.
 priv const STUCK: str = "stuck: "
 /// Where macOS keeps extended attributes on disks without them (exFAT, some network disks): file
@@ -19,7 +19,7 @@ priv const APPLE_DOUBLE: str = "._"
 
 /// Where vampkill keeps its own files, and how it starts itself again.
 pub struct Place {
-    /// `~/.cache/purgeon`. None: there is no home folder.
+    /// `~/.cache/vampkill`. None: there is no home folder.
     cache: Option<Vec<u8>>,
     /// this program
     exe: Option<str>,

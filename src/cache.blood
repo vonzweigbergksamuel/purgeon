@@ -1,10 +1,9 @@
-/// Sizes of unchanged node_modules folders are remembered between runs, in the file that purgeon
-/// uses: `~/.cache/purgeon/sizes.tsv`.
+/// Sizes of unchanged node_modules folders are remembered between runs, in
+/// `~/.cache/vampkill/sizes.tsv`.
 ///
 /// The signature is the mtime of the folder and of the scopes in it (`@types`), plus the mtime of the
 /// lockfile the package manager writes *inside* node_modules on every install (npm, pnpm, yarn).
-/// It is never one of purgeon: a size in this file also says that no git worktree was seen in the
-/// folder, which purgeon does not look for. So each measures again what the other has measured.
+/// A size in this file also says that no git worktree was seen in the folder.
 ///
 /// Folders without such a lockfile are never cached, and neither is anything but node_modules: a
 /// build changes `.next` or `target` without touching any lockfile.
@@ -26,8 +25,8 @@ pub struct Size { sig: u64, bytes: u64 }
 /// vampkill's own folder. The XDG spec: an empty or relative value counts as not set. The trash
 /// lives here too, so it must never depend on the current directory.
 pub fn cache_folder(xdg: str, home: str) -> Option<Vec<u8>> {
-    if xdg.starts_with("/") { return .Some(join(xdg, "purgeon")) }
-    if home.starts_with("/") { return .Some(join(join(home, ".cache"), "purgeon")) }
+    if xdg.starts_with("/") { return .Some(join(xdg, "vampkill")) }
+    if home.starts_with("/") { return .Some(join(join(home, ".cache"), "vampkill")) }
     .None
 }
 
@@ -88,7 +87,7 @@ priv fn scopes_in(dir: [u8]) -> Option<u64> needs { std.os.Libc } {
     .Some(sum)
 }
 
-/// What a signature stands for. Another number when that changes; purgeon has none.
+/// What a signature stands for. Another number when that changes.
 priv const SIGNATURE: u64 = 2
 
 /// 0 = "don't cache". Only node_modules with a lockfile somewhere get a signature.

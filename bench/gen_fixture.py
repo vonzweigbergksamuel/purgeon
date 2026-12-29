@@ -4,8 +4,8 @@ usage: gen_fixture.py DIR PROJECTS PKGS_PER_PROJECT FILES_PER_PKG"""
 import os, random, sys
 
 root, projects, pkgs, files = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-if not os.path.exists(os.path.join(root, ".purgeon-bench")):
-    sys.exit("refusing: target has no .purgeon-bench sentinel")
+if not os.path.exists(os.path.join(root, ".vampkill-bench")):
+    sys.exit("refusing: target has no .vampkill-bench sentinel")
 rnd = random.Random(42)
 for p in range(projects):
     proj = os.path.join(root, f"team{p % 8}", f"project{p}")

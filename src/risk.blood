@@ -15,7 +15,7 @@ pub fn risk_reason(path: [u8], home: str) -> Option<str> needs { std.os.Libc } {
     place_risk(text(path), home)
 }
 
-/// The sensitivity rules of npkill 1.0, and three more that say (purgeon).
+/// The sensitivity rules of npkill 1.0, and three more that say (vampkill).
 pub fn place_risk(path: str, home: str) -> Option<str> { risk_of(path, home, false) }
 
 /// The pnpm store in ~/Library, when a scan of `root` should report it. ~/Library itself is not
@@ -62,9 +62,9 @@ priv fn risk_of(path: str, home: str, worktree: bool) -> Option<str> {
     if s.contains("program files/") || s.contains("program files (x86)/") {
         return .Some("Inside Program Files folder")
     }
-    if s.contains(".app/") { return .Some("Inside an .app bundle (purgeon)") }
-    if s.contains("/extensions/") { return .Some("Editor extension folder (purgeon)") }
-    if s.contains("/lib/node_modules") { return .Some("Global npm packages (purgeon)") }
+    if s.contains(".app/") { return .Some("Inside an .app bundle (vampkill)") }
+    if s.contains("/extensions/") { return .Some("Editor extension folder (vampkill)") }
+    if s.contains("/lib/node_modules") { return .Some("Global npm packages (vampkill)") }
     .None
 }
 

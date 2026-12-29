@@ -25,14 +25,14 @@ VAMPKILL=${VAMPKILL:-$HERE/vampkill}
 NPKILL=${NPKILL:-$(command -v npkill || true)}
 [ -x "$VAMPKILL" ] || (cd "$HERE" && blood build vampkill.main -o vampkill)
 
-BENCH=$(mktemp -d "${TMPDIR:-/tmp}/purgeon-bench.XXXXXX")
-touch "$BENCH/.purgeon-bench"
+BENCH=$(mktemp -d "${TMPDIR:-/tmp}/vampkill-bench.XXXXXX")
+touch "$BENCH/.vampkill-bench"
 export XDG_CACHE_HOME="$BENCH/.cache"     # never read/write the real cache or trash
-TRASH="$XDG_CACHE_HOME/purgeon/.purgeon-trash"
-cleanup() { case "$BENCH" in */purgeon-bench.*) wait_freed; rm -rf "$BENCH" ;; esac; }
+TRASH="$XDG_CACHE_HOME/vampkill/.vampkill-trash"
+cleanup() { case "$BENCH" in */vampkill-bench.*) wait_freed; rm -rf "$BENCH" ;; esac; }
 trap cleanup EXIT
 
-TEMPLATE="$BENCH/template"; mkdir -p "$TEMPLATE"; touch "$TEMPLATE/.purgeon-bench"
+TEMPLATE="$BENCH/template"; mkdir -p "$TEMPLATE"; touch "$TEMPLATE/.vampkill-bench"
 python3 -I "$HERE/bench/gen_fixture.py" "$TEMPLATE" $P $K $F
 NFILES=$(find "$TEMPLATE" -type f | wc -l | tr -d ' ')
 NM=$(find "$TEMPLATE" -name node_modules -type d -prune | wc -l | tr -d ' ')
@@ -40,7 +40,7 @@ echo "fixture: $NM node_modules, $NFILES files ($(du -sh "$TEMPLATE" | cut -f1))
 
 R="$BENCH/run"
 now() { python3 -c 'import time;print(time.time())'; }
-trash_busy() { [ -d "$TRASH" ] && [ -n "$(ls -A "$TRASH" | grep -vx '.purgeon-trash' || true)" ]; }
+trash_busy() { [ -d "$TRASH" ] && [ -n "$(ls -A "$TRASH" | grep -vx '.vampkill-trash' || true)" ]; }
 wait_freed() { while trash_busy; do sleep 0.01; done; }
 fresh() { wait_freed; rm -rf "$R" "$XDG_CACHE_HOME"; cp -R "$TEMPLATE" "$R"; sync; }
 check_deleted() {   # all node_modules gone, every project file still there

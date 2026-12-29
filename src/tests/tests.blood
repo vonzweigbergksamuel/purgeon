@@ -78,14 +78,14 @@ fn Tree.scan(t: Tree, args: Vec<str>) -> Vec<str>
 
 test "finds outer targets with their size and skips everything else" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.file("app/node_modules/a/index.js", 5000)?
         t.file("app/node_modules/a/node_modules/b/index.js", 1)?
         t.file("checkout/node_modules/.git", 1)?
         t.file("editor/.vscode/x/node_modules/f", 1)?
-        t.file(".purgeon-trash/node_modules/f", 1)?
+        t.file(".vampkill-trash/node_modules/f", 1)?
         t.file("other/target/f", 1)?
         std.sys.Fs.make_dir_all(t.p("empty/node_modules"))?
         std.sys.Fs.symlink("../app/node_modules", t.p("other/node_modules"))?
@@ -98,7 +98,7 @@ test "finds outer targets with their size and skips everything else" {
 
 test "each size is told before the last folder is measured" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.file("first/f", 1)?
@@ -199,7 +199,7 @@ test "a path that is not UTF-8 survives as an argument" {
 
 test "the size cache keeps what other scans measured" {
     provide { std.sys.Host, std.os.Libc, BulkSys } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let cache: Option<Vec<u8>> = .Some(bytes(tmp.path()))
         let one: Vec<Measured> = [Measured { path: bytes("/a/x"), size: Size { sig: 7, bytes: 1 } }]

@@ -66,7 +66,7 @@ priv fn Tree.base(t: Tree, name: str) -> Tree needs { std.sys.Fs } fails { std.s
 
 test "a rescan walks only what was made, changed or removed" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let all = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = all.what("node")?
@@ -116,7 +116,7 @@ test "a rescan walks only what was made, changed or removed" {
 
 test "a rescan follows renames" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let all = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = all.what("node")?
@@ -159,7 +159,7 @@ test "a rescan follows renames" {
 
 test "a rescan checks the rules of a target again" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let all = Tree { dir: std.os.physical_path(tmp.path())? }
 
@@ -202,7 +202,7 @@ test "a rescan checks the rules of a target again" {
 
 test "a Gemfile two folders up makes a bundle" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = t.what("ruby")?
@@ -218,7 +218,7 @@ test "a Gemfile two folders up makes a bundle" {
 
 test "a rescan sees that a pnpm store is one, or is linked to" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = t.what("pnpm")?
@@ -237,7 +237,7 @@ test "a rescan sees that a pnpm store is one, or is linked to" {
 
 test "a rescan knows what a full walk leaves out" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let all = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = all.what("node")?
@@ -276,7 +276,7 @@ priv fn touch_old(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 test "a rescan walks what the journal is not sure of" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let all = Tree { dir: std.os.physical_path(tmp.path())? }
         let what = all.what("node")?
@@ -336,7 +336,7 @@ test "only what still holds is known about edited files" {
 
 test "the index comes back as it was written" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }.base("tree")?
         let o = t.options([])?
@@ -411,7 +411,7 @@ priv fn Tree.young(t: Tree, start: Start, what: Search) -> Vec<str> needs { std.
 
 test "an edited source file makes a project young" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         for p in ["edited", "ds", "hit", "still", "repo/a", "repo/b", "commit/a"] {
@@ -445,7 +445,7 @@ test "an edited source file makes a project young" {
 
 test "nothing is known about a folder whose permissions were changed" {
     provide { std.sys.Host, std.os.Libc, BulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }.base("tree")?
         t.project("a/src/inner", 1)?
@@ -487,7 +487,7 @@ priv fn Tree.closed_in(t: Tree, start: Start, what: Search) -> Vec<str> needs { 
 
 test "only folders that a scan gets into count" {
     provide { std.sys.Host, std.os.Libc } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.project("a", 1)?

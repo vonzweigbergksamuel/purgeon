@@ -3,12 +3,12 @@
 on it, and compares what they report and delete. Most tests come from purgeon's tests/parity.rs.
 
 usage: tests/parity.py PROGRAM [TEST_NAME...]
-npkill is taken from $PURGEON_NPKILL or PATH; without it the tests fail."""
+npkill is taken from $VAMPKILL_NPKILL or PATH; without it the tests fail."""
 import os, shutil, sys, unittest
 
 from harness import PROGRAM, Case, du, listing, main, parse
 
-NPKILL = os.environ.get("PURGEON_NPKILL") or shutil.which("npkill")
+NPKILL = os.environ.get("VAMPKILL_NPKILL") or shutil.which("npkill")
 if not NPKILL:
     sys.exit("npkill not found: npm install --global --ignore-scripts npkill@1.0.0")
 

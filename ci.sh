@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 want=0.0.23
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
 tmp=$(mktemp -d)
-trap '[ -f "$tmp/.purgeon-bench" ] && rm -rf "$tmp"' EXIT
-touch "$tmp/.purgeon-bench"
+trap '[ -f "$tmp/.vampkill-bench" ] && rm -rf "$tmp"' EXIT
+touch "$tmp/.vampkill-bench"
 vampkill=${1:-}
 if [ -z "$vampkill" ]; then
   blood -V | grep -qF "$want" || { echo "needs Blood $want, found: $(blood -V)"; exit 1; }

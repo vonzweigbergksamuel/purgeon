@@ -25,7 +25,7 @@ priv fn delete_in(
 
 test "a trash folder swapped for a symlink redirects nothing" {
     provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let old = "p/$TRASH/1-old"
@@ -64,7 +64,7 @@ fn Tree.checked(t: Tree, targets: Vec<Target>, rel: str, grounds: Grounds) -> Op
 
 test "folders are checked again right before deleting" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let modules = t.project("a", 1)?
@@ -90,7 +90,7 @@ test "folders are checked again right before deleting" {
 test "opening a folder never follows a symlink" {
     // One system call decides, so there is no moment to swap in a symlink.
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.file("real/x.js", 10)?
@@ -106,7 +106,7 @@ test "opening a folder never follows a symlink" {
 
 test "a background process that cannot start is reported" {
     provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let modules = t.project("a", 2)?
@@ -122,7 +122,7 @@ test "a background process that cannot start is reported" {
 
 test "nothing goes from around a folder that had to stay" {
     provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         for p in ["a", "b", "c", "a/node_modules/stays", "c/node_modules/stays"] { let _ = t.project(p, 1)? }
@@ -151,7 +151,7 @@ test "nothing goes from around a folder that had to stay" {
 
 test "the last check asks again whether apps need the folder" {
     provide { std.sys.Host, std.os.Libc, BulkSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         t.file(".pnpm-store/v10/files/ab/x", 10)?
@@ -168,7 +168,7 @@ test "the last check asks again whether apps need the folder" {
 
 test "a delete frees each folder and leaves the rest alone" {
     provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let requests: Vec<Request> = []
@@ -192,7 +192,7 @@ test "a delete frees each folder and leaves the rest alone" {
 
 test "leaving hands over a folder with a read-only subfolder, instead of calling it a failure" {
     provide { std.sys.Host, std.os.Libc, BulkSys, ModeSys, PathSys, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("purgeon-tests-")?
+        let tmp = std.r#test.TempDir.with_prefix("vampkill-tests-")?
         defer std.r#test.TempDir.close(move tmp)?
         let t = Tree { dir: std.os.physical_path(tmp.path())? }
         let requests: Vec<Request> = []
