@@ -30,8 +30,8 @@ if (!version) throw new Error("no version in package.blood");
 const common = {
   version,
   license: "MIT",
-  homepage: "https://github.com/vonzweigbergksamuel/purgeon#readme",
-  repository: { type: "git", url: "git+https://github.com/vonzweigbergksamuel/purgeon.git" },
+  homepage: "https://github.com/vonzweigbergksamuel/varney#readme",
+  repository: { type: "git", url: "git+https://github.com/vonzweigbergksamuel/varney.git" },
   publishConfig: { access: "public" },
 };
 

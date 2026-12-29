@@ -11,7 +11,7 @@ case $version in *-*) channel=next ;; *) channel=latest ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-gh release download "$tag" --repo vonzweigbergksamuel/purgeon --dir "$tmp"
+gh release download "$tag" --repo vonzweigbergksamuel/varney --dir "$tmp"
 cd "$tmp"
 shasum -a 256 -c SHA256SUMS
 

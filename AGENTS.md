@@ -42,7 +42,7 @@ The deletion rules are the product's core promise. Keep them intact:
 
 ### Issue tracker
 
-Issues live in GitHub Issues for `vonzweigbergksamuel/purgeon`, managed with `gh`. See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues for `vonzweigbergksamuel/varney`, managed with `gh`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
